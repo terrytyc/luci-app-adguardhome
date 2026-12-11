@@ -66,6 +66,7 @@ expect_result() {
 		exit 1
 	fi
 	[ "$(wc -l <"$calls")" = "$before" ]
+	[ "${3:-}" != builtin-only ] || return 0
 	rc=0
 	legacy_adguard_uid_process_exists || rc=$?
 	if [ "$rc" != "$expected" ]; then
@@ -82,13 +83,20 @@ for record in \
 	'Name:\tother\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n' \
 	'  Uid: 1000 1000 1000 1000  \n' \
 	'Uid: 1000 1000 1000 1000' \
-	'Uid: 1000 1000 1000 1000\r\n' \
-	'\r\vUid:\t\f1000\r\r1000\v1000\f1000\r\n' \
 	'Uid: 000853 000853 000853 000853\n' \
 	'Uid: 1000 1000 1000 1000\nUid: 853 853 853 853\n'; do
 	new_tree
 	status_record 10 10 "$record"
 	expect_result 1 "$record"
+done
+# Non-procfs whitespace is intentionally accepted by the builtin scanner.
+# AWK's default field splitting differs across versions for CR, VT and FF.
+for record in \
+	'Uid: 1000 1000 1000 1000\r\n' \
+	'\r\vUid:\t\f1000\r\r1000\v1000\f1000\r\n'; do
+	new_tree
+	status_record 10 10 "$record"
+	expect_result 1 "$record" builtin-only
 done
 for record in \
 	'Uid: 853 0 0 0\n' \

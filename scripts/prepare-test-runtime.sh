@@ -22,12 +22,12 @@ fetch() {
 # Rootfs checksum: https://downloads.openwrt.org/releases/25.12.0/targets/x86/64/
 fetch rootfs.tar.gz 11c2f26b9d48c02cbdb3b63d499e1f6413ed62bcdbbea78937b12279b95acb1e \
 	https://downloads.openwrt.org/releases/25.12.0/targets/x86/64/openwrt-25.12.0-x86-64-rootfs.tar.gz
-fetch apk-tools-static.apk 2edccd3267ce540f8d2371a0f394e84b40d8348ecc28425309e6d07079ed1259 \
-	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/apk-tools-static-3.0.8-r0.apk
-fetch digest.apk 1bb1a001ab2dcb7fed204ecf2c7ac27485dd1771d52a8564581f3725b4e38c74 \
-	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/ucode-mod-digest-2026.01.16~85922056-r2.apk
-fetch adguardhome.apk c0f6cc7135a7e69470111fe7507431d3632cd087f0732011556601301d4b7bcc \
-	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/adguardhome-0.107.79-r1.apk
+fetch apk-tools-static.apk fcae260cc4d023fa49bb1f525e9acfd784fdce79d1f32aaf2d794835ada02932 \
+	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/apk-tools-static-3.0.12-r0.apk
+fetch digest.apk 0748956f7fc2198c7bba9f8426894b8fa97a83e1c25b438c36ac9cc30dcaa9f8 \
+	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/ucode-mod-digest-2026.07.09~b885dd0f-r5.apk
+fetch adguardhome.apk b9bbe98c15d1833e7b3f3017ced5a496bc299b67745e08860ea61569c33cdfdc \
+	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/adguardhome-1.0.1-r1.apk
 fetch flock.apk 2beb095dd74e47e6545af914d4a19d3f575fa1dd597882aa31624055050d82f3 \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/flock-2.41.5-r1.apk
 

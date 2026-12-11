@@ -71,7 +71,7 @@ mkdir "$temporary/download"
 	die 'publication action pins are missing'
 grep -Fq 'alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40' "$workflow" ||
 	die 'feed container is not pinned by digest'
-grep -Fq 'apk add --no-cache openssl=3.5.8-r0' "$workflow" ||
+grep -Fq 'apk add --no-cache openssl=3.5.10-r0' "$workflow" ||
 	die 'feed OpenSSL dependency is not pinned'
 [[ $(grep -Fc 'permissions:' "$workflow") == 3 ]] || die 'workflow permissions are not job-scoped'
 grep -Fq 'branches: [main]' "$repo/.github/workflows/test.yml" || die 'tests must run on main pushes'
