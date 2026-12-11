@@ -129,6 +129,10 @@ assert.match(css, /\.adguardhome-yaml-editor::before\s*\{[^}]*z-index:\s*1;[^}]*
 	'the fixed gutter must paint its neutral tint over the opaque editor background');
 assert.match(css, /\.adguardhome-yaml-line\s*\{[^}]*display:\s*block;[^}]*background:\s*transparent/);
 assert.match(css, /\.adguardhome-yaml-line\.active\s*\{[^}]*background:\s*rgba\(80, 120, 220, \.08\)/);
+assert.match(css, /\.adguardhome-view \.adguardhome-editor\s*\{[^}]*left:\s*var\(--adguardhome-yaml-gutter\);[^}]*width:\s*calc\(100% - var\(--adguardhome-yaml-gutter\)\);[^}]*padding:\s*\.75rem;/,
+	'the native caret must share the highlight origin after SDK CSS compression');
+assert.doesNotMatch(css, /padding[^:]*:[^;]*calc\([^;]*--adguardhome-yaml-gutter/,
+	'the SDK compressor cannot preserve a calculated gutter in padding');
 assert.match(css, /\.adguardhome-editor\s*\{[^}]*color:\s*transparent;[^}]*caret-color:\s*var\(--primary-color-high,\s*var\(--primary,\s*#3b6fd8\)\);[^}]*-webkit-text-fill-color:\s*transparent/,
 	'the transparent textarea needs an explicit theme caret color with a visible fallback');
 assert.doesNotMatch(css, /caret-color:\s*(?:inherit|currentColor|transparent)\s*;/i,

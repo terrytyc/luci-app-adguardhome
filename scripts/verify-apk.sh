@@ -132,6 +132,17 @@ version_file=$main_root/usr/share/luci-app-adguardhome/version
 	[ "$(cat "$version_file")" = "$expected_version" ] ||
 	die 'main APK embedded version does not match package metadata'
 
+# Check the shipped CSS, since SDK compression can change valid source padding.
+awk 'BEGIN { RS = "}" }
+	{ gsub(/[[:space:]]/, "") }
+	/^\.adguardhome-view\.adguardhome-editor\{/ {
+		if (index($0, "left:var(--adguardhome-yaml-gutter)") &&
+		    index($0, "width:calc(100%-var(--adguardhome-yaml-gutter))")) found = 1
+	}
+	END { exit !found }
+' "$main_root/www/luci-static/resources/adguardhome/style.css" ||
+	die 'main APK YAML caret and highlight gutter are misaligned'
+
 for hook in pre-install post-install pre-deinstall post-deinstall pre-upgrade post-upgrade; do
 	extract_script "$main_metadata" "$hook" >"$temporary/main-$hook" ||
 		die "main APK is missing its $hook hook"

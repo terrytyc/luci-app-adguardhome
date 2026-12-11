@@ -214,10 +214,12 @@
 .adguardhome-view .adguardhome-editor {
 	z-index: 3;
 	inset: 0;
-	width: 100%;
+	left: var(--adguardhome-yaml-gutter);
+	width: calc(100% - var(--adguardhome-yaml-gutter));
 	height: 100%;
 	min-width: 0;
-	padding: .75rem .75rem .75rem calc(var(--adguardhome-yaml-gutter) + .75rem);
+	/* Keep the gutter out of padding: the SDK CSS compressor drops its calc(). */
+	padding: .75rem;
 	overflow: auto;
 	border: 0;
 	outline: 0;
