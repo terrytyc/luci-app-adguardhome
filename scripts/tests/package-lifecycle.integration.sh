@@ -184,6 +184,22 @@ run /etc/init.d/AdGuardHome install_check || fail 'disabled fresh install failed
 ! run /etc/init.d/adguardhome running || fail 'disabled fresh install started the core'
 printf 'ok - native fresh disabled install executes defaults and real installation verification\n'
 
+# Restore an older root-only YAML after installation, then enable for the first
+# time. Exercise the real core migrator, ujail, atomic install and service start.
+installed_schema=$(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml")
+cp "$root/usr/share/luci-app-adguardhome/default.yaml" "$root/etc/AdGuardHome/AdGuardHome.yaml"
+chown 0:0 "$root/etc/AdGuardHome/AdGuardHome.yaml"
+chmod 0600 "$root/etc/AdGuardHome/AdGuardHome.yaml"
+run /sbin/uci set adguardhome.config.enabled=1
+run /sbin/uci set adguardhome.luci.redirect=none
+run /sbin/uci commit adguardhome
+run /etc/init.d/AdGuardHome start > "$temporary/restored-start.log" 2>&1 || fail 'restored old YAML did not start'
+run /etc/init.d/AdGuardHome install_check || fail 'restored old YAML failed verification'
+[[ $(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml") == "$installed_schema" ]] ||
+	fail 'restored YAML schema was not migrated to the installed core version'
+run /etc/init.d/AdGuardHome stop > "$temporary/restored-stop.log" 2>&1 || fail 'restored fixture did not stop'
+printf 'ok - fresh installation starts a restored root-only YAML through the real schema migrator\n'
+
 # Enable the existing installation, then upgrade with actual pre/post scripts.
 # The old core is stopped, replaced by the real coordinator and verified once.
 run /sbin/uci set adguardhome.config.enabled=1
