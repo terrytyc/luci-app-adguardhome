@@ -1934,8 +1934,33 @@ check_core_config() {
 	# Only the root-owned snapshot is parsed while repairing access for an
 	# external ACME/certs key.  Staged RPC candidates never take that mutating
 	# path.
+	check_core_config_file "$config_file" "" "" 1 && return 0
+	migrate_active_config || return 1
 	check_core_config_file "$config_file" "" "" 1
 }
+
+migrate_active_config() (
+	local candidate expected_hash
+	# Old schemas need a writable migration sandbox before read-only validation.
+	# Never replace the configuration of a running core.
+	official_running && exit 1
+	if [ ! -e "$NORMALIZER_RUNTIME_DIR" ] && [ ! -L "$NORMALIZER_RUNTIME_DIR" ]; then
+		(umask 077; mkdir "$NORMALIZER_RUNTIME_DIR") || exit 1
+	fi
+	normalizer_lock_directory_is_private || exit 1
+	umask 077
+	upgrade_directory="$(mktemp -d /tmp/AdGuardHome-upgrade.XXXXXX)" || exit 1
+	trap 'rm -rf "$upgrade_directory"' EXIT
+	candidate="${upgrade_directory}/AdGuardHome.yaml"
+	snapshot_config_file "$config_file" "$candidate" "" "" || exit 1
+	expected_hash="$SNAPSHOT_CONFIG_HASH"
+	if ! normalize_installer_config "$candidate"; then
+		log_error "Unable to migrate AdGuard Home YAML with the installed core; original configuration retained"
+		exit 1
+	fi
+	install_config_candidate "$candidate" "$expected_hash" "" "" || exit 1
+	log_error "Updated AdGuard Home YAML using the installed core configuration migrator"
+)
 
 valid_config_candidate_path() {
 	local value="$1"
@@ -1992,14 +2017,14 @@ adguard_uid_process_exists() {
 	return 1
 }
 
-# Installer migrations are the only place where an old schema must be written
-# by the official core before it becomes active.  Keep the disposable tree
+# Old schemas must be migrated by the official core before activation during
+# installation or stopped-core startup.  Keep the disposable tree
 # behind a root-only parent and expose only its root-group-writable config/work
 # children inside a dedicated ujail mount namespace.  The lowered child has
 # uid 853 and primary gid 0 solely so it can write the root-group staging
 # children.  No other uid-853 process may coexist, so none can reach the
-# root-only outer directory through the child's procfs views.  Runtime and RPC
-# validation continue to use the read-only sandbox above.
+# root-only outer directory through the child's procfs views.  RPC validation
+# and validation of current schemas use the read-only sandbox above.
 normalize_installer_config() (
 	local candidate="$1" source_fd original_hash
 	local validation_dir validation_config_dir validation_work validation
