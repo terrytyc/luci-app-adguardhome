@@ -48,7 +48,7 @@ cp /bin/bash "$root/bin/bash"
 cp /usr/bin/rsync "$root/usr/bin/rsync"
 while IFS= read -r library; do
 	cp -L --parents "$library" "$root"
-done < <(ldd /bin/bash /usr/bin/rsync | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// { print $1 }')
+done < <(ldd /bin/bash /usr/bin/rsync | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// && $1 !~ /:$/ { print $1 }')
 for applet in setsid sha256sum du find head; do ln -s /bin/busybox-static "$root/usr/bin/$applet"; done
 ln -s /bin/busybox "$root/sbin/start-stop-daemon"
 mknod "$root/dev/null" c 1 3
