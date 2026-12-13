@@ -43,11 +43,12 @@ chroot "$root" /bin/busybox-static --install -s /bin
 rm -f "$root/bin/busybox" "$root/bin/sh" "$root/bin/bash"
 cp "$runtime/bin/busybox" "$root/bin/busybox"
 ln -s busybox "$root/bin/sh"
-# Only the test driver uses host bash; supervised helpers use the target libc.
+# Host bash drives the test; host rsync also brings its glibc dependencies.
 cp /bin/bash "$root/bin/bash"
+cp /usr/bin/rsync "$root/usr/bin/rsync"
 while IFS= read -r library; do
 	cp -L --parents "$library" "$root"
-done < <(ldd /bin/bash | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// { print $1 }')
+done < <(ldd /bin/bash /usr/bin/rsync | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// { print $1 }')
 for applet in setsid sha256sum du find head; do ln -s /bin/busybox-static "$root/usr/bin/$applet"; done
 ln -s /bin/busybox "$root/sbin/start-stop-daemon"
 mknod "$root/dev/null" c 1 3
@@ -230,15 +231,13 @@ apply_settings 0 0
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'unchanged apply changed user YAML'
 printf 'ok - native unchanged RPC apply preserves core and monitor PIDs\n'
 
-# An unchanged RAM file must retain the disk file timestamp, proving that the
-# lowered write-back skips its cp even when RAM and disk timestamps differ.
+# An unchanged RAM file must retain its disk metadata and inode.
 printf 'unchanged\n' > "$root/etc/AdGuardHome/data/incremental-sentinel"
-cp "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
-touch -t 202001010000 "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
+cp -p "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
 chown 853:853 "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
-disk_time=$(stat -c %Y "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel")
+disk_time=$(stat -c '%i:%y:%z' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel")
 run /etc/init.d/AdGuardHome memory_writeback > "$temporary/incremental.log" 2>&1 || fail 'incremental write-back failed'
-[[ $(stat -c %Y "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel") == "$disk_time" ]] || fail 'incremental write-back rewrote unchanged bytes'
+[[ $(stat -c '%i:%y:%z' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel") == "$disk_time" ]] || fail 'incremental write-back rewrote unchanged bytes'
 [[ $(core_pid) == "$core_before" && $(monitor_pid) == "$monitor_before" ]] || fail 'incremental write-back restarted a service'
 printf 'ok - native live incremental write-back skips unchanged files without restarting services\n'
 

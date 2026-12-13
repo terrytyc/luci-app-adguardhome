@@ -28,7 +28,7 @@ printf 'src-link local %s\n' "$repo" >>"$sdk/feeds.conf"
 (
 	cd -- "$sdk"
 	./scripts/feeds update base packages luci local
-	./scripts/feeds install -p packages adguardhome
+	./scripts/feeds install -p packages adguardhome rsync
 	./scripts/feeds install -p luci luci-base csstidy
 	./scripts/feeds install -p local luci-app-adguardhome
 	make defconfig

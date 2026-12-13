@@ -61,6 +61,7 @@ run_bounded() {
 			[ "${TEST_FAIL_SCAN:-0}" != 1 ] || [ "$4" != "$MEMORY_DATA_DIR" ] || return 1
 		fi
 		[ "$executable" != /bin/cp ] || [ "${TEST_FAIL_COPY:-0}" != 1 ] || return 1
+		[ "$operation" != AGHMemorySave ] || [ "${TEST_FAIL_COPY:-0}" != 1 ] || return 1
 		[ "$operation" != AGHDataPrune ] || [ "${TEST_FAIL_PRUNE:-0}" != 1 ] || return 1
 		if [ "$executable" = /bin/sh ]; then
 			set -- busybox ash "$@"

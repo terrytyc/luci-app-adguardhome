@@ -115,6 +115,8 @@ metadata_has_list_item "$main_metadata" depends dnsmasq ||
 	die 'main APK lost its dnsmasq dependency'
 metadata_has_list_item "$main_metadata" depends firewall4 ||
 	die 'main APK lost its firewall4 dependency'
+metadata_has_list_item "$main_metadata" depends rsync ||
+	die 'main APK lost its rsync dependency'
 metadata_has_list_item "$i18n_metadata" depends luci-app-adguardhome ||
 	die 'zh-cn APK lost its luci-app-adguardhome dependency'
 metadata_has_list_item "$main_metadata" replaces luci-app-AdGuardHome ||

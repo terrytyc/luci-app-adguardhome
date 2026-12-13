@@ -1661,31 +1661,31 @@ memory_copy_live_data_locked() (
 	uid853_mounted_tree_is_writable "$target" || exit 1
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
-		-n AGHMemorySave -x /usr/bin/find -- \
+		-n AGHMemoryCheck -x /usr/bin/find -- \
 		"$source" -xdev -mindepth 1 -exec /bin/sh -c '
 			source="$1"
 			target="$2"
 			shift 2
-			umask 077
 			for path do
 				relative="${path#"$source"/}"
 				[ "$relative" != "$path" ] || exit 1
 				destination="$target/$relative"
 				[ ! -L "$path" ] && [ ! -L "$destination" ] || exit 1
+				[ -f "$path" ] || [ -d "$path" ] || exit 1
+				[ -e "$destination" ] || continue
 				if [ -d "$path" ]; then
-					[ -d "$destination" ] || mkdir "$destination" || exit 1
-					continue
-				fi
-				[ -f "$path" ] || exit 1
-				if [ -e "$destination" ]; then
+					[ -d "$destination" ] || exit 1
+				else
 					[ -f "$destination" ] || exit 1
-					comparison=0
-					cmp -s "$path" "$destination" || comparison=$?
-					case "$comparison" in 0) continue ;; 1) ;; *) exit 1 ;; esac
 				fi
-				cp -p "$path" "$destination" || exit 1
 			done
 		' sh "$source" "$target" '{}' + || exit 1
+	# Local rsync defaults to whole-file copies; both flags are required to
+	# reuse unchanged blocks without rewriting them into a temporary file.
+	run_bounded 120 2 \
+		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
+		-n AGHMemorySave -x /usr/bin/rsync -- \
+		-rtpc --inplace --no-whole-file --max-delete=0 -- "$source/" "$target/" || exit 1
 	run_bounded 5 1 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHDataMode -x /bin/chmod -- 0700 "$target" || exit 1

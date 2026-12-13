@@ -26,8 +26,8 @@ fetch apk-tools-static.apk fcae260cc4d023fa49bb1f525e9acfd784fdce79d1f32aaf2d794
 	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/apk-tools-static-3.0.12-r0.apk
 fetch digest.apk 0748956f7fc2198c7bba9f8426894b8fa97a83e1c25b438c36ac9cc30dcaa9f8 \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/ucode-mod-digest-2026.07.09~b885dd0f-r5.apk
-fetch adguardhome.apk b9bbe98c15d1833e7b3f3017ced5a496bc299b67745e08860ea61569c33cdfdc \
-	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/adguardhome-1.0.1-r1.apk
+fetch adguardhome.apk 22d89cee1a9cbb613db153f68ca69d7aede87cd9f6ebc595fe1323ec1b8638de \
+	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/adguardhome-1.0.1-r2.apk
 fetch flock.apk 2beb095dd74e47e6545af914d4a19d3f575fa1dd597882aa31624055050d82f3 \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/flock-2.41.5-r1.apk
 
