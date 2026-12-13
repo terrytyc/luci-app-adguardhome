@@ -1,0 +1,285 @@
+// SPDX-License-Identifier: Apache-2.0
+'use strict';
+
+// Run with Node + Playwright. AGH_BROWSERS defaults to webkit,msedge.
+// Optional AGH_ARGON_DIR contains argon-base.css and argon-admin.css.
+// AGH_LEGACY_CSS and AGH_APK_CSS accept local, unmodified style.css files.
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const crypto = require('node:crypto');
+const playwright = require('playwright');
+
+const resources = path.resolve(__dirname, '../../luci-app-adguardhome/htdocs/luci-static/resources');
+const read = filename => fs.readFileSync(filename, 'utf8');
+const sources = {
+	view: read(path.join(resources, 'view/adguardhome/yaml.js')),
+	operation: read(path.join(resources, 'adguardhome/operation.js')),
+};
+const css = read(path.join(resources, 'adguardhome/style.css'));
+const hash = content => crypto.createHash('sha256').update(content).digest('hex');
+const version = hash(css.replace(/\r\n/g, '\n')).slice(0, 12);
+const argon = process.env.AGH_ARGON_DIR ? [ 'argon-base.css', 'argon-admin.css' ]
+	.map(name => read(path.join(process.env.AGH_ARGON_DIR, name))) : [];
+const styles = [
+	[ 'source', css ],
+	[ 'legacy', process.env.AGH_LEGACY_CSS ? read(process.env.AGH_LEGACY_CSS)
+		: css + '\n.adguardhome-view .adguardhome-editor { left: 0; width: 100%; }' ],
+];
+if (process.env.AGH_APK_CSS)
+	styles.push([ 'apk', read(process.env.AGH_APK_CSS) ]);
+
+// Exercise the real load, render, input and stylesheet callbacks. Only LuCI
+// helpers and the read RPC are stubbed. All requests stay inside Playwright.
+async function mount(page, stylesheet) {
+	const requests = [];
+	await page.route('**/*', route => {
+		const url = new URL(route.request().url());
+		if (url.hostname === 'luci.invalid' && url.pathname === '/adguardhome/style.css') {
+			requests.push(url.search);
+			return route.fulfill({ contentType: 'text/css', body: stylesheet });
+		}
+		return route.abort();
+	});
+	await page.setContent('<!doctype html><base href="https://luci.invalid/">' +
+		'<meta name="viewport" content="width=device-width,initial-scale=1">' +
+		'<body data-page="admin-services-adguardhome-yaml"><main id="view"></main></body>');
+	for (const content of argon)
+		await page.addStyleTag({ content });
+	await page.evaluate(async sources => {
+		const E = (name, attrs = {}, children = []) => {
+			const node = document.createElement(name);
+			for (const [ key, value ] of Object.entries(attrs)) {
+				if (typeof value === 'function')
+					node.addEventListener(key, value);
+				else if (value != null)
+					node.setAttribute(key, value);
+			}
+			node.append(...(Array.isArray(children) ? children : [ children ]));
+			return node;
+		};
+		const L = { resource: value => value, hasViewPermission: () => true };
+		const ui = { createHandlerFn: () => () => {} };
+		const extend = { extend: definition => definition };
+		const rpc = { declare: ({ method }) => async () => {
+			if (method !== 'get_yaml')
+				throw new Error('Unexpected RPC ' + method);
+			return { content: 'dns:\n  port: 53335\n', sha256: 'a'.repeat(64), path: '/fixture/AdGuardHome.yaml' };
+		} };
+		const operation = new Function('baseclass', 'ui', 'L', 'E', '_', sources.operation)(
+			extend, ui, L, E, text => text);
+		const app = window.app = new Function('view', 'rpc', 'operation', 'ui', 'L', 'E', '_', sources.view)(
+			extend, rpc, operation, ui, L, E, text => text);
+		const root = app.render(await app.load());
+		const ready = new Promise((resolve, reject) => {
+			root.querySelector('link').addEventListener('load', resolve);
+			root.querySelector('link').addEventListener('error', () => reject(new Error('CSS failed')));
+		});
+		document.querySelector('#view').append(root);
+		await ready;
+		window.frame = () => new Promise(resolve => requestAnimationFrame(resolve));
+		await window.frame();
+		await window.frame();
+	}, sources);
+	assert.deepEqual(requests, [ '?v=' + version ]);
+}
+
+async function checkMode(page, native, mobile) {
+	const mode = await page.evaluate(() => {
+		const { yamlEditor: editor, yamlLineNumbers: gutter, yamlHighlight: layer } = app;
+		const computed = getComputedStyle(editor);
+		return {
+			native: app.yamlPlainText,
+			gutter: gutter.getBoundingClientRect().width > 0 || !!gutter.textContent,
+			highlight: layer.getBoundingClientRect().width > 0 || !!layer.childElementCount,
+			visible: ![ computed.color, computed.webkitTextFillColor ].includes('rgba(0, 0, 0, 0)'),
+			font: parseFloat(computed.fontSize),
+		};
+	});
+	assert.equal(mode.native, native);
+	assert.equal(mode.gutter, !native);
+	assert.equal(mode.highlight, !native);
+	assert.equal(mode.visible, native);
+	if (mobile)
+		assert.ok(mode.font >= 16);
+}
+
+async function checkCaret(page, mobile) {
+	// Click just beyond the last glyph of line ten. On a mismatched overlay
+	// this position can resolve to a different column than the visible text.
+	const point = await page.evaluate(async () => {
+		const editor = app.yamlEditor;
+		const lines = Array.from({ length: 60 }, (_, i) => i === 9 ? '    port: 6060' : '# example');
+		editor.value = lines.join('\n');
+		app.refreshYamlEditor();
+		editor.focus();
+		editor.setSelectionRange(0, 0);
+		editor.scrollIntoView({ block: 'center' });
+		const style = getComputedStyle(editor);
+		const lineHeight = parseFloat(style.lineHeight);
+		editor.scrollTop = 6 * lineHeight;
+		await window.frame();
+		app.syncYamlEditorScroll();
+		if (!app.yamlPlainText) {
+			const range = document.createRange();
+			range.selectNodeContents(app.yamlHighlight.children[9]);
+			const box = range.getBoundingClientRect();
+			return { x: box.right + 1, y: box.top + box.height / 2 };
+		}
+		const glyph = document.createElement('span');
+		Object.assign(glyph.style, { position: 'fixed', visibility: 'hidden', whiteSpace: 'pre',
+			fontFamily: style.fontFamily, fontSize: style.fontSize, fontWeight: style.fontWeight });
+		glyph.textContent = lines[9];
+		document.body.append(glyph);
+		const width = glyph.getBoundingClientRect().width;
+		glyph.remove();
+		const box = editor.getBoundingClientRect();
+		return {
+			x: box.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft) + width + 1,
+			y: box.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop) + 9.5 * lineHeight - editor.scrollTop,
+		};
+	});
+	if (mobile)
+		await page.touchscreen.tap(point.x, point.y);
+	else
+		await page.mouse.click(point.x, point.y);
+	await page.keyboard.insertText('X');
+	assert.equal(await page.evaluate(() => app.yamlEditor.value.split('\n')[9]), '    port: 6060X');
+	await page.evaluate(() => app.reloadYaml());
+}
+
+async function checkDraft(page, mobile, native) {
+	const editor = page.locator('textarea');
+	if (mobile)
+		await editor.tap();
+	else
+		await editor.click();
+	await editor.press('Control+End');
+	await page.keyboard.insertText('safe: <img>\n');
+	await page.evaluate(() => window.frame());
+	assert.match(await editor.inputValue(), /safe: <img>\n$/);
+	assert.equal(await page.locator('.adguardhome-yaml-highlight img').count(), 0);
+	if (!native)
+		assert.equal(await page.locator('.adguardhome-yaml-line').nth(2).textContent(), 'safe: <img>');
+	await editor.press('Control+z');
+	await page.evaluate(() => window.frame());
+	assert.equal(await editor.inputValue(), 'dns:\n  port: 53335\n');
+	if (!native) {
+		assert.equal(await page.locator('.adguardhome-yaml-line').count(), 3);
+		const correct = await page.evaluate(async () => {
+			const { yamlEditor: editor, yamlHighlight: layer } = app;
+			const first = layer.firstElementChild, last = layer.lastElementChild;
+			editor.setRangeText('  note: 初稿\n', 5, 5, 'end');
+			editor.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste' }));
+			await window.frame();
+			editor.setRangeText('修订', 13, 15, 'end');
+			editor.dispatchEvent(new InputEvent('input', { inputType: 'insertCompositionText', isComposing: true }));
+			await window.frame();
+			return layer.childElementCount === 4 && layer.children[1].textContent === '  note: 修订' &&
+				layer.children[2].textContent === '  port: 53335' &&
+				layer.firstElementChild === first && layer.lastElementChild === last &&
+				layer.querySelectorAll('.active').length === 1;
+		});
+		assert.equal(correct, true, 'multiline paste and composition must preserve unaffected rows');
+	}
+	const snapshot = await page.evaluate(async () => {
+		const editor = window.original = app.yamlEditor;
+		editor.value = Array.from({ length: 96 }, (_, i) => 'key_' + i + ': ' + 'test'.repeat(55)).join('\n');
+		editor.dispatchEvent(new InputEvent('input', { inputType: 'insertFromPaste' }));
+		await window.frame();
+		editor.setSelectionRange(4700, 4710, 'backward');
+		editor.scrollTop = 340;
+		editor.scrollLeft = 130;
+		app.syncYamlEditorScroll();
+		await window.frame();
+		window.snapshot = () => [ editor === app.yamlEditor, editor.value, editor.selectionStart, editor.selectionEnd,
+			editor.selectionDirection, editor.scrollLeft, editor.scrollTop, app.hasDraft() ];
+		return window.snapshot();
+	});
+	assert.ok(snapshot[5] > 0 && snapshot[6] > 0 && snapshot[7]);
+	await page.evaluate(async () => {
+		window.dispatchEvent(new Event('orientationchange'));
+		await window.frame();
+	});
+	await checkMode(page, native, mobile);
+	if (!native) {
+		// A late theme override moves only one text origin. The check must
+		// account for scrolling, preserve the existing textarea and fall back.
+		await page.evaluate(async () => {
+			app.yamlHighlight.style.paddingLeft = '60px';
+			window.dispatchEvent(new Event('resize'));
+			await window.frame();
+		});
+		await checkMode(page, true, false);
+	}
+	assert.deepEqual(await page.evaluate(() => window.snapshot()), snapshot);
+}
+
+async function benchmark(page) {
+	for (const count of [ 100, 1000, 5000, 5001 ]) {
+		const result = await page.evaluate(async count => {
+			const { yamlEditor: editor, yamlHighlight: layer } = app;
+			editor.value = Array.from({ length: count }, (_, i) => '  - item_' + i + ': true').join('\n');
+			app.refreshYamlEditor();
+			const first = layer.firstElementChild, last = layer.lastElementChild;
+			const layout = () => layer.offsetHeight + editor.offsetHeight;
+			const timings = [];
+			for (let i = 0; i < 19; i++) {
+				await window.frame();
+				editor.setRangeText(i % 2 ? 'a' : 'b', 10, 11, 'end');
+				layout();
+				const start = performance.now();
+				app.refreshYamlEditor();
+				layout();
+				if (i >= 4)
+					timings.push(performance.now() - start);
+			}
+			timings.sort((a, b) => a - b);
+			return {
+				count, medianMs: +timings[7].toFixed(2), maxMs: +timings.at(-1).toFixed(2),
+				native: app.yamlPlainText, rows: layer.childElementCount,
+				reused: first === layer.firstElementChild && last === layer.lastElementChild,
+			};
+		}, count);
+		assert.equal(result.native, count > 5000);
+		assert.equal(result.rows, count > 5000 ? 0 : count);
+		assert.equal(result.reused, true, 'one-character edits must preserve existing row nodes');
+		console.log(JSON.stringify(result));
+	}
+	await page.evaluate(() => app.reloadYaml());
+}
+
+async function run(name) {
+	const browser = await (name === 'msedge' ? playwright.chromium.launch({ channel: name })
+		: playwright[name].launch());
+	try {
+		console.log(JSON.stringify({ name, version: browser.version(), argon: argon.map(hash) }));
+		for (const [ label, stylesheet ] of styles) {
+			for (const [ width, height, mobile ] of [ [ 1280, 860, false ], [ 390, 844, true ], [ 1024, 768, true ] ]) {
+				const page = await browser.newPage({
+					viewport: { width, height }, hasTouch: mobile, isMobile: mobile, deviceScaleFactor: mobile ? 2 : 1,
+				});
+				const errors = [];
+				page.on('pageerror', error => errors.push(error.message));
+				console.log(JSON.stringify({ label, width, hash: hash(stylesheet) }));
+				await mount(page, stylesheet);
+				const native = mobile || label === 'legacy';
+				await checkMode(page, native, mobile);
+				if (!native)
+					await benchmark(page);
+				await checkCaret(page, mobile);
+				await checkDraft(page, mobile, native);
+				assert.deepEqual(errors, []);
+				await page.close();
+			}
+		}
+	} finally {
+		await browser.close();
+	}
+}
+
+(async () => {
+	for (const name of (process.env.AGH_BROWSERS || 'webkit,msedge').split(','))
+		await run(name);
+	console.log('YAML editor browser scenarios passed');
+})().catch(error => { console.error(error); process.exitCode = 1; });

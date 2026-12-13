@@ -91,26 +91,31 @@ ports_reject() {
 		printf 'malformed/ambiguous DNS was accepted\n' >&2
 		exit 1
 	fi
-	if [ "$(reader_result legacy_load_runtime_dns_port)" != "$(reader_result load_runtime_dns_port)" ]; then
-		printf 'rejection fixture differs from the original reader\n' >&2
-		exit 1
-	fi
+	[ "$(reader_result load_runtime_dns_port)" = 1:unset ]
 }
 ports_match '53335 3000' 'http:\n  address: 0.0.0.0:3000\ndns:\n  port: 53335\n'
-# Older BusyBox awk converts leading-zero strings as octal; newer builds
-# use decimal. Compare against the host's primitive conversion and the frozen
-# reader below, rather than requiring one particular BusyBox build's behavior.
-leading_dns="$(awk -v value=053335 'BEGIN { printf "%d", value + 0 }')"
-leading_53="$(awk -v value=00053 'BEGIN { printf "%d", value + 0 }')"
-ports_match "$leading_dns 3000" 'dns: # managed\n    port: "053335" # DNS\nhttp:\n    address: "[::]:03000" # UI\n'
-ports_match "$leading_53 3000" "dns:\n  port: '00053'\nhttp:\n  address: '[::1]:3000'\n"
+# YAML and BusyBox awk versions can assign different values to 053335.
+# Every reader must reject ambiguous scalars before converting to a number.
+ports_match '53335 3000' 'dns: # managed\n    port: "53335" # DNS\nhttp:\n    address: "[::]:3000" # UI\n'
+ports_match '53 3000' "dns:\n  port: '53'\nhttp:\n  address: '[::1]:3000'\n"
 ports_match '53335 3000' 'dns:\n    port: 1\n  port: 53335\nhttp:\n    address: 0.0.0.0:9\n  address: 0.0.0.0:3000\n'
 ports_match '53335 0' 'dns:\n  port: 53335\n  nested:\n    port: 53\nhttp:\n  address: missing-port\n'
 ports_match '53335 0' 'dns:\n  port: 53335\n'
-ports_match '53335 0' 'dns:\n  port: 53335\nhttp:\n  address: 0.0.0.0:53335\n  address: 0.0.0.0:3000\n'
-ports_match '53335 0' 'http:\n  address: 0.0.0.0:53335\ndns:\n  port: 53335\nhttp:\n  address: 0.0.0.0:3000\n'
+ports_match '53335 0' 'dns:\n  port: 53335\ntls:\n  port_https: 0\n  port_dns_over_tls: 853\n'
 ports_match '53335 3000' 'dns:\n # shallow comment\n    port: 53335\nhttp:\n # another comment\n    address: 0.0.0.0:3000\n'
 for fixture in \
+	'dns:\n  port: 053335\n' \
+	'dns:\n  port: "053335"\n' \
+	'dns:\n  port: 00008\n' \
+	'dns:\n  port: 00053\n' \
+	'dns:\n  port: 53335\nhttp:\n  address: "[::]:03000"\n' \
+	'dns:\n  port: 53335\ntls:\n  port_dns_over_tls: 0853\n' \
+	'dns:\n  port: 53335\ntls:\n  port_https: 0443\n' \
+	'dns:\n  port: 53335\ntls: {port_https: 0443}\n' \
+	'dns:\n  port: 53335\n"tls":\n  port_https: 0443\n' \
+	'dns:\n  port: 53335\ntls:\n  <<: *alias\n' \
+	'dns:\n  port: 53335\nhttp:\n  address: 0.0.0.0:53335\n  address: 0.0.0.0:3000\n' \
+	'http:\n  address: 0.0.0.0:53335\ndns:\n  port: 53335\nhttp:\n  address: 0.0.0.0:3000\n' \
 	'dns:\n  port: 0\n' \
 	'dns:\n  port: 65536\n' \
 	'dns:\n  port: 0100000\n' \
@@ -131,18 +136,11 @@ full_reader_match() {
 	[ "$(reader_result legacy_load_runtime_dns_port "$mode")" = "$expected" ]
 	[ "$(reader_result load_runtime_dns_port "$mode")" = "$expected" ]
 }
-full_reader_match "0:$leading_dns" none 053335 03000
-full_reader_match 1:3000 none 3000 03000
-full_reader_match 0:1536 none 1536 03000
+full_reader_match 1:3000 none 3000 3000
+full_reader_match 0:1536 none 1536 3000
 full_reader_match 0:53335 none 53335 3000
-full_reader_match 1:53335 none 53335 053335
-full_reader_match "1:$leading_dns" none 053335 "$leading_dns"
-full_reader_match "0:$leading_53" none 00053 3000
-leading_53_rc=0
-[ "$leading_53" != 53 ] || leading_53_rc=1
-full_reader_match "$leading_53_rc:$leading_53" redirect 00053 3000
 full_reader_match 1:53 redirect 53 3000
-full_reader_match 0:8 none 00008 3000
+full_reader_match 0:8 none 8 3000
 
 # The general selector remains available to editing/TLS code, including its
 # unique-section/key and indentation rules.

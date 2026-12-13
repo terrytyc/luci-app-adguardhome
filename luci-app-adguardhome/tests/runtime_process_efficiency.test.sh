@@ -139,9 +139,15 @@ if run_locked locked_action >/dev/null 2>&1; then
 fi
 [ "$(grep -c '^action$' "$calls")" = 3 ]
 
-# Exercise the FD prefilter against real procfs metadata, including regular
+# The full suite supplies the actual target ucode interpreter.
+if [ -z "${UCODE:-}" ]; then
+	printf 'ok - lock and mount checks (real socket scan requires target ucode)\n'
+	exit 0
+fi
+# Exercise the FD scan against real procfs metadata, including regular
 # files, pipes, O_PATH socket nodes and a sibling's foreign listener.
 socket_check="${test_tmp}/socket-check"
+function_body "$init_file" socket_inodes | sed 's|/usr/bin/ucode -e|target_ucode -e|' >"$socket_check"
 for name in official_socket_snapshot official_owns_socket pid_is_supervised_descendant \
 	official_owns_ipv4_reachable_socket official_memory_data_mount_visible dns_port_listening; do
 	function_body "$init_file" "$name" >>"$socket_check"
@@ -155,6 +161,11 @@ MEMORY_ACTIVE=0 redirect_mode=dnsmasq-upstream
 official_pid() { printf '%s\n' "$own_pid"; }
 pidof() { printf '%s %s\n' "$own_pid" "$foreign_pid"; }
 readlink() { printf 'readlink\n' >>"$calls"; busybox readlink "$@"; }
+target_ucode() {
+	printf 'scan\n' >>"$calls"
+	"$UCODE_LOADER" --library-path "$UCODE_LIBRARY_PATH" "$UCODE" \
+		-L "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode" "$@"
+}
 : >"$calls"
 official_socket_snapshot
 [ "$OFFICIAL_SOCKET_PIDS" = " $own_pid" ]
@@ -175,9 +186,9 @@ set -- $OFFICIAL_SOCKET_INODES
 [ "$#" = "$socket_count" ] && [ "$socket_count" -ge 2 ]
 [ "$fd_count" -gt "$socket_count" ]
 case "$OFFICIAL_SOCKET_INODES" in *" ${path_inode} "*) exit 1 ;; esac
-# One executable lookup, the actual sockets, and one O_PATH node which -S
-# admits but the retained socket:[inode] parser must discard.
-reader_count=$((socket_count + 2))
+# One executable lookup and a single batched scan, independent of FD count.
+reader_count=1
+[ "$(grep -cx scan "$calls")" = 1 ]
 [ "$(grep -cx readlink "$calls")" = "$reader_count" ]
 dns_port="$own_port"
 dns_port_listening
@@ -187,8 +198,8 @@ if dns_port_listening; then
 	exit 1
 fi
 [ "$(grep -cx readlink "$calls")" = "$((reader_count * 3))" ]
-printf 'ok - real mixed FD scan: %s readers reduced to %s, O_PATH and foreign listener rejected\n' \
-	"$fd_count" "$((reader_count - 1))"
+[ "$(grep -cx scan "$calls")" = 3 ]
+printf 'ok - one scan for %s FDs, O_PATH and foreign listener rejected\n' "$fd_count"
 SH
 python3 - "$test_tmp" "$socket_check" <<'PY'
 import json, os, subprocess, sys

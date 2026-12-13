@@ -43,13 +43,13 @@ chroot "$root" /bin/busybox-static --install -s /bin
 rm -f "$root/bin/busybox" "$root/bin/sh" "$root/bin/bash"
 cp "$runtime/bin/busybox" "$root/bin/busybox"
 ln -s busybox "$root/bin/sh"
-# Host bash drives the test; host rsync also brings its glibc dependencies.
+# Host bash drives the test. Use the target applets and musl rsync for data.
 cp /bin/bash "$root/bin/bash"
-cp /usr/bin/rsync "$root/usr/bin/rsync"
+cp "$runtime/usr/bin/rsync" "$root/usr/bin/rsync"
 while IFS= read -r library; do
 	cp -L --parents "$library" "$root"
-done < <(ldd /bin/bash /usr/bin/rsync | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// && $1 !~ /:$/ { print $1 }')
-for applet in setsid sha256sum du find head; do ln -s /bin/busybox-static "$root/usr/bin/$applet"; done
+done < <(ldd /bin/bash | awk '$2 == "=>" && $3 ~ /^\// { print $3 } $1 ~ /^\// && $1 !~ /:$/ { print $1 }')
+for applet in setsid sha256sum du find head xargs; do ln -s /bin/busybox "$root/usr/bin/$applet"; done
 ln -s /bin/busybox "$root/sbin/start-stop-daemon"
 mknod "$root/dev/null" c 1 3
 mknod "$root/dev/urandom" c 1 9
@@ -120,6 +120,22 @@ cat > "$temporary/apply.uc" <<'UC'
 import * as uloop from 'uloop';
 let methods = loadfile('/usr/share/rpcd/ucode/luci.adguardhome', { raw_mode: true })()['luci.adguardhome'];
 uloop.init();
+if (ARGV[0] == 'template') {
+	let yaml = methods.get_yaml.call();
+	let reset = methods.reset_yaml.call({ args: { sha256: yaml.sha256 } });
+	if (!reset.content) die(sprintf('Template load failed: %J', reset.error));
+	let submit = methods.set_yaml.call({ args: { sha256: yaml.sha256, content: reset.content } });
+	if (!submit.accepted) die(sprintf('Template submission failed: %J', submit));
+	for (let i = 0; i < 450; i++) {
+		let timer = uloop.timer(100, function() { uloop.end(); });
+		uloop.run();
+		let status = methods.get_yaml_update.call({ args: { token: submit.token } });
+		if (status.error || (status.state == 'done' && !status.ok))
+			die(sprintf('Template migration failed: %J', status));
+		if (status.state == 'done') exit(0);
+	}
+	die('Template worker did not finish');
+}
 let settings = methods.get_settings.call();
 settings.force_restart = ARGV[0] == '1';
 let job = methods.set_settings.call({ args: settings });
@@ -188,6 +204,10 @@ printf 'ok - native fresh disabled install executes defaults and real installati
 # Restore an older root-only YAML after installation, then enable for the first
 # time. Exercise the real core migrator, ujail, atomic install and service start.
 installed_schema=$(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml")
+[[ $installed_schema == 35 ]] || fail 'unexpected target schema'
+apply_settings template
+[[ $(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml") == "$installed_schema" &&
+    -z $(core_pid) ]] || fail 'disabled template save did not migrate offline'
 cp "$root/usr/share/luci-app-adguardhome/default.yaml" "$root/etc/AdGuardHome/AdGuardHome.yaml"
 chown 0:0 "$root/etc/AdGuardHome/AdGuardHome.yaml"
 chmod 0600 "$root/etc/AdGuardHome/AdGuardHome.yaml"
@@ -198,7 +218,13 @@ run /etc/init.d/AdGuardHome start > "$temporary/restored-start.log" 2>&1 || fail
 run /etc/init.d/AdGuardHome install_check || fail 'restored old YAML failed verification'
 [[ $(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml") == "$installed_schema" ]] ||
 	fail 'restored YAML schema was not migrated to the installed core version'
+apply_settings template
+[[ $(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml") == "$installed_schema" &&
+    -n $(core_pid) ]] || fail 'live template save did not migrate and resume'
+printf 'ok - native RPC template reset, save and schema migration while disabled and running\n'
 run /etc/init.d/AdGuardHome stop > "$temporary/restored-stop.log" 2>&1 || fail 'restored fixture did not stop'
+apply_settings template
+[[ -z $(core_pid) ]] || fail 'template save undid a manual stop'
 printf 'ok - fresh installation starts a restored root-only YAML through the real schema migrator\n'
 
 # Enable the existing installation, then upgrade with actual pre/post scripts.

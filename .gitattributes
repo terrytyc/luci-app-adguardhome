@@ -1,5 +1,8 @@
 * text=auto
 *.js text eol=lf
+*.cjs text eol=lf
+*.css text eol=lf
+*.uc text eol=lf
 *.json text eol=lf
 *.po text eol=lf
 *.sh text eol=lf

@@ -136,6 +136,9 @@ settings_values_body="$(function_body "$init_file" settings_values_revision)"
 	token=22222222222222222222222222222222
 	states="${protocol_tmp}/yaml-states"
 	load_settings() { [ "$scenario" != settings ]; }
+	service_enabled=1
+	yaml_parent_identity() { echo fixture; }
+	yaml_bound_target_matches() { :; }
 	config_file=/etc/AdGuardHome/AdGuardHome.yaml
 	validate_work_dir_mount_dependency() { [ "$scenario" != mount ]; }
 	validate_yaml_stage() { [ "$scenario" != stage ]; }
@@ -195,10 +198,12 @@ settings_values_body="$(function_body "$init_file" settings_values_revision)"
 	states="$protocol_tmp/yaml-runtime-states"
 	OFFICIAL_SERVICE=stop_fixture
 	load_settings() { service_enabled=1 work_dir="$protocol_tmp" redirect_mode=none; }
+	yaml_parent_identity() { echo fixture; }
+	yaml_bound_target_matches() { :; }
 	validate_work_dir_mount_dependency() { :; }
 	validate_yaml_stage() { :; }
 	active_config_hash() { sha256sum "$config_file" | cut -d ' ' -f 1; }
-	check_core_config_file() { TLS_DESIRED_MOUNTS=''; }
+	check_core_config_file() { TLS_DESIRED_MOUNTS='' dns_port=53335; }
 	official_running() { return 0; }
 	clear_recorded_integration_locked() { :; }
 	stop_fixture() { :; }
@@ -245,7 +250,7 @@ settings_values_body="$(function_body "$init_file" settings_values_revision)"
 	done
 	# A successful transaction whose result cannot be read is still uncertain.
 	yaml_update_locked() { return 0; }
-	load_settings() { return 1; }
+	yaml_bound_target_matches() { return 1; }
 	if yaml_update_job_locked "$expected_hash" "$candidate_hash" "$stage" 9 "$token"; then exit 1; fi
 	[ "$(tail -n 1 "$states")" = "indeterminate:${expected_hash}:${candidate_hash}:unverified" ]
 ) || {

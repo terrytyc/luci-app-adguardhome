@@ -30,6 +30,14 @@ fetch adguardhome.apk 22d89cee1a9cbb613db153f68ca69d7aede87cd9f6ebc595fe1323ec1b
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/adguardhome-1.0.1-r2.apk
 fetch flock.apk 2beb095dd74e47e6545af914d4a19d3f575fa1dd597882aa31624055050d82f3 \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/flock-2.41.5-r1.apk
+fetch rsync.apk fc889afa7da50a09e392d7afb7d8b495a380620623b3595b49797eb4ad54530f \
+	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/rsync-3.5.2-r1.apk
+fetch libacl.apk ca84a01c017e088f8ab7ff485a85b09f7f86b72acd755234a96a53bdce91c008 \
+	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/libacl-2.3.2-r2.apk
+fetch libattr.apk 3706aa111273afe0f5c0da25cc1a26b429eb8e3ee3f3646c017a6902c344a4ea \
+	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/libattr-2.5.2-r3.apk
+fetch libpopt0.apk 3d8af4d033c1842ca0e50101c7a968c3a8c12381afeb016d5135b17fad1f51c8 \
+	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/libpopt0-1.19-r1.apk
 
 # Preserve target permissions even when the caller is unprivileged.
 tar -xpzf "$runtime/rootfs.tar.gz" -C "$runtime/root" \
@@ -45,6 +53,10 @@ tar --warning=no-unknown-keyword -xpzf "$runtime/apk-tools-static.apk" -C "$runt
 	--destination "$runtime/root" "$runtime/adguardhome.apk"
 "$runtime/apk/sbin/apk.static" extract --allow-untrusted \
 	--destination "$runtime/root" "$runtime/flock.apk"
+for name in rsync libacl libattr libpopt0; do
+	"$runtime/apk/sbin/apk.static" extract --allow-untrusted \
+		--destination "$runtime/root" "$runtime/$name.apk"
+done
 "$runtime/apk/sbin/apk.static" --version
 "$runtime/root/lib/ld-musl-x86_64.so.1" \
 	--library-path "$runtime/root/lib:$runtime/root/usr/lib" \

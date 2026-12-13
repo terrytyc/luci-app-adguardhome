@@ -39,6 +39,7 @@ function loadOverview() {
 	};
 	const scope = { attach: node => node };
 	const operation = {
+		stylesheet: () => '/luci-static/resources/adguardhome/style.css?v=mock',
 		createPageScope: () => scope,
 		isPageActive: () => active,
 		isPageInactiveError: error => error?.pageInactive === true,
@@ -455,13 +456,17 @@ async function testSettingsResultReuse() {
 			Object.assign(data.luci, { redirect: 'none', run_from_memory: '1', memory_writeback_interval: '0' });
 		}
 		const committedData = JSON.parse(JSON.stringify(data));
-		let cachedValues, renderedValues;
+		let cachedValues, renderedValues = JSON.parse(JSON.stringify(data));
 		Object.assign(map, {
 			data: {
 				get: (_config, section, option) => data[section][option],
 				set: (_config, section, option, value) => { data[section][option] = value; },
 			},
-			checkDepends() {}, async parse() {},
+			checkDepends() {},
+			async parse() {
+				for (const section of [ 'config', 'luci' ])
+					Object.assign(data[section], renderedValues[section]);
+			},
 			async load() { cachedValues = JSON.parse(JSON.stringify(data)); },
 			async reset() { renderedValues = JSON.parse(JSON.stringify(cachedValues)); },
 		});
@@ -495,6 +500,54 @@ async function testSettingsResultReuse() {
 	}
 }
 
+async function testRejectedSettingsRetry() {
+	for (const failure of [ 'validation', 'busy' ]) {
+		const state = loadOverview();
+		await state.view.render(await state.view.load());
+		const map = state.view.settingsMap;
+		const data = map.initialData;
+		const baseline = JSON.parse(JSON.stringify(data));
+		const widgets = JSON.parse(JSON.stringify(data));
+		let attempt = 0;
+		Object.assign(map, {
+			data: {
+				get: (_config, section, option) => data[section][option],
+				set: (_config, section, option, value) => { data[section][option] = value; },
+			},
+			checkDepends() {},
+			async parse() {
+				attempt++;
+				// LuCI Value/ListValue compare with the last load(), not the
+				// partially written JSONMap left behind by a failed parse.
+				for (const section of [ 'config', 'luci' ])
+					for (const [ option, value ] of Object.entries(widgets[section]))
+						if (value !== baseline[section][option])
+							data[section][option] = value;
+				if (attempt === 1 && failure === 'validation')
+					throw new Error('invalid second field');
+			},
+		});
+		const submitted = [];
+		state.handlers.set_settings = (...args) => {
+			submitted.push(args);
+			return { error: 'already in progress' };
+		};
+		Object.assign(state.operation, { start() {}, failure() {} });
+		widgets.config.work_dir = '/mnt/wrong';
+		widgets.luci.redirect = 'redirect';
+		await state.view.submitSettings();
+		assert.equal(submitted.length, failure === 'validation' ? 0 : 1);
+		assert.equal(widgets.config.work_dir, '/mnt/wrong', 'a rejected draft must remain editable');
+		widgets.config.work_dir = baseline.config.work_dir;
+		widgets.luci.redirect = baseline.luci.redirect;
+		widgets.config.verbose = '1';
+		await state.view.submitSettings();
+		assert.deepEqual(submitted.at(-1).slice(0, 6),
+			[ true, baseline.config.work_dir, true, baseline.luci.redirect, false, 60 ],
+			`${failure}: revert visible fields and retry without resubmitting hidden values`);
+	}
+}
+
 async function main() {
 	const state = loadOverview();
 	const initial = await state.view.load();
@@ -504,7 +557,7 @@ async function main() {
 	const root = await state.view.render(initial);
 	assert.equal(root.attrs.class, 'adguardhome-view');
 	assert.equal(root.child[0].tag, 'link');
-	assert.equal(root.child[0].attrs.href, '/luci-static/resources/adguardhome/style.css');
+	assert.equal(root.child[0].attrs.href, '/luci-static/resources/adguardhome/style.css?v=mock');
 	const statusGrid = state.elements.find(node => node.tag === 'dl' &&
 		node.attrs.class === 'adguardhome-status-grid');
 	assert.equal(statusGrid.child.length, 5, 'the overview must include DNS integration beside the existing values');
@@ -685,6 +738,7 @@ async function main() {
 	await testWritebackClickUncertainty();
 	await testCredentialPolling();
 	await testSettingsResultReuse();
+	await testRejectedSettingsRetry();
 	console.log('combined overview polling, live YAML values and unsaved-form protection tests passed');
 }
 

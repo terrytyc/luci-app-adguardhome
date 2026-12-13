@@ -258,6 +258,7 @@ overlay_bind_line="$(printf '%s\n' "$restore_body" |
 		printf 'clear:%s\n' "$COMMITTED_WORK" >>"$events"
 	}
 	official_running() { grep -qx running "$service_state"; }
+	memory_verify_running_mount() { :; }
 	wait_for_core_stopped() { ! official_running; }
 	memory_copy_stopped_data_locked() {
 		printf 'unexpected-restart-copy\n' >>"$events"
@@ -301,7 +302,7 @@ overlay_bind_line="$(printf '%s\n' "$restore_body" |
 	sync_official_uci() { return 0; }
 	start_official_core() { "$OFFICIAL_SERVICE" start; }
 	validate_work_dir_mount_dependency() { return 0; }
-	check_core_config() { return 0; }
+	check_core_config() { dns_port=53335; }
 	core_runtime_fingerprint() { printf 'fixture\n'; }
 	remember_core_runtime() { return 0; }
 	sync_monitor_instance() { printf 'monitor:%s:%s\n' "$COMMITTED_WORK" "$COMMITTED_ENABLED" >>"$events"; }

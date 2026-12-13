@@ -17,8 +17,8 @@ const functions = [
 	'same_inode', 'read_yaml', 'credentials_info', 'update_credentials', 'reset_yaml',
 	'yaml_scalar', 'yaml_config_values', 'yaml_section_value',
 	'valid_port', 'yaml_bool', 'valid_dns_name', 'http_port', 'yaml_material_value',
-	'tls_material_complete', 'config_info', 'probe_overview', 'overview_info',
-	'root_private_directory', 'root_private_temporary_file', 'root_private_lock_file', 'scan_yaml_jobs',
+	'tls_material_complete', 'config_info', 'probe_overview', 'overview_info', 'deferred_read',
+	'root_private_directory', 'root_private_temporary_file', 'root_private_lock_file', 'yaml_archive_entry', 'scan_yaml_jobs',
 	'parse_yaml_job_state', 'mark_yaml_job_indeterminate',
 ].map(extractFunction).join('\n')
 	.replace(/for \(let (\w+) in (.+)\)/g, 'for (let $1 of $2)');
@@ -436,20 +436,22 @@ reset();
 assert.equal(sandbox.rpc.get_overview.call().config.dns_port, 53335);
 assert.equal(fixture.hashes, 0, 'the overview RPC must use the hashless reader');
 const editor = sandbox.rpc.get_yaml.call();
-const originalHash = digest(fixture.yaml);
-assert.equal(editor.sha256, originalHash, 'the editor must still receive its exact YAML revision');
+const rawHash = digest(fixture.yaml);
+const originalHash = digest(`${fixture.configFile}\n${rawHash}`);
+assert.equal(editor.sha256, originalHash, 'the editor revision must bind the path to the file digest');
+assert.equal(editor.raw_hash, undefined, 'the internal worker digest must stay private');
 assert.equal(editor.content, fixture.yaml);
-assert.equal(fixture.hashes, 1);
+assert.equal(fixture.hashes, 2);
 const credentials = sandbox.rpc.get_credentials.call();
 assert.equal(credentials.sha256, originalHash, 'credentials must retain a fresh CAS revision');
 assert.equal(credentials.username, 'admin');
-assert.equal(fixture.hashes, 2);
+assert.equal(fixture.hashes, 4);
 const readsBeforeTemplate = fixture.reads;
 const restored = sandbox.rpc.reset_yaml.call({ args: { sha256: originalHash } });
 assert.equal(restored.content, template);
 assert.equal(restored.sha256, undefined, 'reset must not return an unused template revision');
 assert.equal(fixture.reads, readsBeforeTemplate, 'loading the template does not reread the active YAML');
-assert.equal(fixture.hashes, 2, 'loading the template does not calculate an unused active or template hash');
+assert.equal(fixture.hashes, 4, 'loading the template does not calculate an unused active or template hash');
 assert.equal(fixture.yaml, editor.content, 'reset must remain an editor-only operation');
 
 fixture.yaml += '# external edit\n';
@@ -461,7 +463,7 @@ assert.equal(sandbox.rpc.set_credentials.call({ args: {
 	username: 'operator', password_hash: '', sha256: originalHash,
 } }).error, 'YAML changed since the credential dialog was opened',
 'credential updates must reject the outdated revision before staging any write');
-assert.equal(sandbox.rpc.get_yaml.call().sha256, digest(fixture.yaml),
+assert.equal(sandbox.rpc.get_yaml.call().sha256, digest(`${fixture.configFile}\n${digest(fixture.yaml)}`),
 	'the next editor read must return the new revision, not a cached hash');
 
 reset();
@@ -478,7 +480,7 @@ assert.equal((source.match(/read_yaml\([^)]*, false\)/g) ?? []).length, 1,
 const acl = JSON.parse(fs.readFileSync(path.join(packageRoot,
 	'root/usr/share/rpcd/acl.d/luci-app-adguardhome.json'), 'utf8'));
 assert.ok(acl['luci-app-adguardhome'].read.ubus['luci.adguardhome'].includes('get_overview'));
-assert.match(source, /get_overview:\s*\{\s*call: function\(\) \{\s*return overview_info\(\);/);
+assert.match(source, /get_overview:\s*\{\s*call: function\(request\) \{\s*return deferred_read\(request, \(snapshot\) => overview_info\(snapshot\), true\);/);
 for (const unused of [ 'get_status', 'get_config_info' ]) {
 	assert.equal(sandbox.rpc[unused], undefined);
 	assert.ok(!acl['luci-app-adguardhome'].read.ubus['luci.adguardhome'].includes(unused));
@@ -488,16 +490,40 @@ for (const unused of [ 'get_status', 'get_config_info' ]) {
 // the existing native worker/staging integration test.
 reset();
 let pathReads = 0;
+let submissions = 0;
 sandbox.config_path = () => { pathReads++; return fixture.configFile; };
 sandbox.index = (value, text) => value.indexOf(text);
 sandbox.random_token = () => 'a'.repeat(32);
-sandbox.prepare_yaml_job = () => ({ error: 'path checked' });
+sandbox.prepare_yaml_job = (token, expected) => {
+	submissions++;
+	assert.equal(expected, rawHash, 'the worker needs the raw content digest');
+	return { error: 'path checked' };
+};
+sandbox.join = (separator, values) => values.join(separator);
+sandbox.credential_record = () => ({
+	username: 'admin', name_line: 1, name_prefix: '  - name: ', record_count: 1,
+	lines: [ 'users:', '  - name: admin' ],
+});
 vm.runInContext(extractFunction('update_yaml'), sandbox);
-assert.equal(sandbox.update_yaml('dns: {}\n', originalHash, fixture.configFile).error, 'path checked');
-assert.equal(pathReads, 0, 'an internal verified path avoids repeating configuration and mount reads');
+const editCredentials = () => sandbox.rpc.set_credentials.call({ args: {
+	username: 'operator', password_hash: '', sha256: originalHash,
+} });
+assert.equal(editCredentials().error, 'path checked');
+assert.equal(pathReads, 1, 'credentials must reuse the verified YAML snapshot');
 assert.equal(sandbox.rpc.set_yaml.call({ args: {
 	content: 'dns: {}\n', sha256: originalHash, verified_path: '/tmp/untrusted',
 } }).error, 'path checked');
-assert.equal(pathReads, 1, 'the public YAML method must resolve its path and ignore caller-supplied paths');
+assert.equal(pathReads, 2, 'the public YAML method must resolve its path and ignore caller-supplied paths');
+fixture.workDir = '/mnt/other';
+fixture.configFile = fixture.workDir + '/AdGuardHome.yaml';
+assert.notEqual(sandbox.rpc.get_yaml.call().sha256, originalHash);
+assert.match(sandbox.rpc.set_yaml.call({ args: {
+	content: 'dns: {}\n', sha256: originalHash, verified_yaml: editor,
+} }).error, /location changed/);
+assert.match(editCredentials().error, /YAML changed/);
+reset();
+fixture.yaml += '# external edit\n';
+assert.match(sandbox.update_yaml('dns: {}\n', originalHash).error, /changed/);
+assert.equal(submissions, 2, 'neither stale content nor a different path with identical bytes may stage an update');
 
 console.log('single-snapshot overview RPC and locked endpoint probe tests passed');

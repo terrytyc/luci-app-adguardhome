@@ -60,6 +60,7 @@ run_bounded() {
 			printf '%s\n' "$4" >>"$test_tmp/scans"
 			[ "${TEST_FAIL_SCAN:-0}" != 1 ] || [ "$4" != "$MEMORY_DATA_DIR" ] || return 1
 		fi
+		[ "$operation" != AGHMemoryCheck ] || printf '%s\n' "$4" >>"$test_tmp/scans"
 		[ "$executable" != /bin/cp ] || [ "${TEST_FAIL_COPY:-0}" != 1 ] || return 1
 		[ "$operation" != AGHMemorySave ] || [ "${TEST_FAIL_COPY:-0}" != 1 ] || return 1
 		[ "$operation" != AGHDataPrune ] || [ "${TEST_FAIL_PRUNE:-0}" != 1 ] || return 1
@@ -82,7 +83,8 @@ validate_managed_work_dir_namespace() {
 }
 official_running() { return 1; }
 adguard_uid_process_exists() { return 1; }
-memory_capacity_available() { return 0; }
+memory_capacity_available() { [ "${1:-}" != copied ] || [ "${TEST_CAPACITY_DROP:-0}" != 1 ]; }
+querylog_before_writeback() { return 0; }
 memory_durability_barrier() { return 0; }
 clear_recorded_integration_locked() { return 0; }
 memory_restore_official_persistent_paths() { return 0; }
@@ -125,6 +127,7 @@ assert_private_owner() {
 seed_data() {
 	mkdir -m 0700 "$persistent_work_dir/data"
 	printf 'saved data\n' >"$persistent_work_dir/data/saved"
+	printf 'quoted name\n' >"$persistent_work_dir/data/$(printf 'line\nbreak')"
 	chown -R "$ADGUARD_UID:$ADGUARD_GID" "$persistent_work_dir/data"
 }
 assert_prepared() {
@@ -155,13 +158,63 @@ for scenario in empty existing service-owned; do
 	fi
 	memory_prepare_runtime_locked
 	assert_prepared "$owner" "$group"
-	expected_scans=3
-	[ "$scenario" != empty ] || expected_scans=2
+	expected_scans=2
+	[ "$scenario" != empty ] || expected_scans=1
 	[ "$(wc -l <"$test_tmp/scans")" -eq "$expected_scans" ]
 	[ "$(grep -Fxc "$MEMORY_DATA_DIR" "$test_tmp/scans")" = 1 ]
 	[ "$scenario" = empty ] || [ "$(cat "$MEMORY_DATA_DIR/saved")" = 'saved data' ]
 	remove_prepared
 done
+
+# The alias must be safe for a future in-place update before RAM is exposed.
+# Exercise actual service credentials, including a linked backup outside data.
+for scenario in readonly readonly-leaf readonly-child foreign hardlink hardlink-out pressure; do
+	set_fixture "$scenario"
+	seed_data
+	case "$scenario" in
+		readonly) chmod 0555 "$persistent_work_dir/data" ;;
+		readonly-leaf) chmod 0444 "$persistent_work_dir/data/saved" ;;
+		readonly-child)
+			mkdir -m 0555 "$persistent_work_dir/data/nested"
+			chown 853:853 "$persistent_work_dir/data/nested" ;;
+		foreign) chown 0:0 "$persistent_work_dir/data/saved" ;;
+		hardlink) ln "$persistent_work_dir/data/saved" "$persistent_work_dir/data/sibling" ;;
+		hardlink-out) ln "$persistent_work_dir/data/saved" "$test_tmp/disk-backup" ;;
+		pressure) TEST_CAPACITY_DROP=1 ;;
+	esac
+	if memory_prepare_runtime_locked; then
+		printf 'RAM preparation accepted unsafe backing data: %s\n' "$scenario" >&2
+		exit 1
+	fi
+	TEST_CAPACITY_DROP=0
+	[ "$MEMORY_ACTIVE" = 0 ]
+	[ ! -e "$MEMORY_RUNTIME_DIR" ]
+	[ "$(cat "$persistent_work_dir/data/saved")" = 'saved data' ]
+	! path_is_exact_mountpoint "$persistent_work_dir/data" || exit 1
+done
+set_fixture accessible
+seed_data
+chmod 0755 "$persistent_work_dir/data"
+memory_prepare_runtime_locked
+assert_prepared 0 0
+[ "$(stat -c %a "$MEMORY_BACKING_DATA_MOUNT")" = 755 ]
+chown 853:853 "$persistent_work_dir"
+printf 'new data\n' >"$MEMORY_DATA_DIR/saved"
+ln "$MEMORY_BACKING_DATA_MOUNT/saved" "$MEMORY_BACKING_DATA_MOUNT/linked-backup"
+if memory_copy_stopped_data_locked; then exit 1; fi
+[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/linked-backup")" = 'saved data' ]
+rm "$MEMORY_BACKING_DATA_MOUNT/linked-backup"
+# The lowered conflict walker must be able to populate the quarantine,
+# resolve both type changes, and leave no quarantined files after success.
+mkdir "$MEMORY_BACKING_DATA_MOUNT/to-file" "$MEMORY_DATA_DIR/to-dir"
+printf 'replacement\n' >"$MEMORY_DATA_DIR/to-file"
+printf 'old\n' >"$MEMORY_BACKING_DATA_MOUNT/to-dir"
+chown 853:853 "$MEMORY_BACKING_DATA_MOUNT"/to-* "$MEMORY_DATA_DIR"/to-*
+remove_prepared
+[ "$(cat "$persistent_work_dir/data/saved")" = 'new data' ]
+[ "$(cat "$persistent_work_dir/data/to-file")" = replacement ]
+[ -d "$persistent_work_dir/data/to-dir" ]
+[ -z "$(find "$persistent_work_dir/data" -name '.luci-writeback.*' -print)" ]
 
 # The complete stopped copy/prune chain scans the unchanged RAM source once.
 # Mount/state checks still bracket deletion, and failed writes retain active RAM.
@@ -197,7 +250,7 @@ done
 	[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/saved")" = 'RAM update' ]
 	[ ! -e "$MEMORY_BACKING_DATA_MOUNT/stale" ]
 	[ "$(wc -l <"$test_tmp/scans")" = 1 ]
-	[ "$(cat "$test_tmp/state-calls")" = "$(printf 'full\nlight\nlight')" ]
+	[ "$(cat "$test_tmp/state-calls")" = "$(printf 'light\nlight\nlight')" ]
 	[ "$(wc -l <"$test_tmp/binding-calls")" = 5 ]
 	[ "$(wc -l <"$test_tmp/identity-calls")" = 14 ]
 	remove_prepared

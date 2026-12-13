@@ -292,7 +292,7 @@ function renderManagementLink(url) {
 	}, _('Open Web Interface'));
 }
 
-function validateWorkDir(_sectionId, value) {
+function validateWorkDir(_sectionId, value, saved = false) {
 	if (value == null || value === '')
 		return _('This field is required.');
 
@@ -324,6 +324,9 @@ function validateWorkDir(_sectionId, value) {
 	if (/^\/(bin|boot|dev|etc|lib|lib64|mnt|overlay|proc|rom|root|run|sbin|sys|tmp|usr|var)$/.test(value))
 		return _('Choose a dedicated working directory, not a system directory.');
 
+	if (saved !== true && /^\/(?:bin|boot|dev|lib|lib64|overlay|proc|rom|sbin|sys|usr|etc\/(?:config|init\.d|rc\.d|uci-defaults|ssl|acme|apk|hotplug\.d)|root\/\.luci-app-adguardhome)(?:\/|$)/.test(value))
+		return _('Choose a dedicated working directory, not a system directory.');
+
 	return true;
 }
 
@@ -353,7 +356,7 @@ function normalizeSettings(result) {
 	if (typeof result?.enabled !== 'boolean' ||
 	    typeof result?.verbose !== 'boolean' ||
 	    typeof result?.run_from_memory !== 'boolean' ||
-	    validateWorkDir(null, workDir) !== true ||
+	    validateWorkDir(null, workDir, true) !== true ||
 	    ![ 'none', 'dnsmasq-upstream', 'redirect' ].includes(result?.redirect) ||
 	    !Number.isInteger(interval) || interval < 0 ||
 	    interval > MAX_MEMORY_WRITEBACK_INTERVAL ||
@@ -646,7 +649,7 @@ return view.extend({
 		poll.add(statusPollCallback, POLL_INTERVAL);
 
 		return pageScope.attach(E('div', { class: 'adguardhome-view' }, [
-			E('link', { rel: 'stylesheet', href: L.resource('adguardhome/style.css') }),
+			E('link', { rel: 'stylesheet', href: operation.stylesheet() }),
 			rendered,
 			E('p', { class: 'adguardhome-version adguardhome-help' }, [
 				`${_('Plugin version')}: ${versions.plugin} · ${_('Core version')}: ${versions.core}` ]),
@@ -903,7 +906,7 @@ return view.extend({
 				);
 			});
 			if (typeof response?.error === 'string' && response.error)
-				throw new Error(response.error);
+				throw new Error(_(response.error));
 			if (response?.accepted !== true)
 				throw new Error(_('The server did not accept the credential update job.'));
 			if (typeof response.token !== 'string' ||
@@ -966,6 +969,10 @@ return view.extend({
 		}
 
 		try {
+			// Value and ListValue write only changes relative to their loaded
+			// cfgvalue. Discard any partial parse from an earlier failed attempt
+			// without resetting the controls or overwriting the user's draft.
+			updateSettingsMap(map, this.committedSettings);
 			map.checkDepends();
 			await map.parse();
 		} catch (error) {

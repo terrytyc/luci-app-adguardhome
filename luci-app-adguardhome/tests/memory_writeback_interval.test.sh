@@ -203,7 +203,7 @@ printf '%s\n' "$copy_body" | grep -Fq -- 'uid853_mounted_tree_is_writable "$targ
 }
 # These are intentionally literal source fragments.
 # shellcheck disable=SC2016
-for ownership_guard in '-user "$2"' '-group "$3"' '"$ADGUARD_UID" "$ADGUARD_GID"'; do
+for ownership_guard in '$3 != uid' '$4 != gid' '$2 == 1' '"$ADGUARD_UID" "$ADGUARD_GID"'; do
 	if ! printf '%s\n' "$writable_body" | grep -Fq -- "$ownership_guard"; then
 		printf 'direct live data copy does not reject foreign-owned target entries: %s\n' \
 			"$ownership_guard" >&2

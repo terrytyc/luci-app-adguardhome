@@ -89,8 +89,8 @@ done
 if [ "$(id -u):$(id -g)" = 0:0 ]; then
 	YAML_JOB_RUNTIME_DIR="$temporary/jobs"
 	mkdir -m 0700 "$YAML_JOB_RUNTIME_DIR"
-	NORMALIZER_LOCK="$YAML_JOB_RUNTIME_DIR/normalizer.lock"
-	mkdir -m 0700 "$NORMALIZER_LOCK"
+	NORMALIZER_LOCK="$YAML_JOB_RUNTIME_DIR/normalizer.flock"
+	(umask 077; : >"$NORMALIZER_LOCK")
 	normalizer_lock_directory_is_private
 	normalizer_lock_is_private
 	yaml_job_runtime_is_private
@@ -102,7 +102,7 @@ if [ "$(id -u):$(id -g)" = 0:0 ]; then
 	! yaml_job_lock_file_is_private || exit 1
 	yaml_job_file_is_private "$YAML_JOB_RUNTIME_DIR/update.lock"
 	ln -s "$YAML_JOB_RUNTIME_DIR" "$temporary/jobs-link"
-	NORMALIZER_LOCK="$temporary/jobs-link/normalizer.lock"
+	NORMALIZER_LOCK="$temporary/jobs-link/normalizer.flock"
 	! normalizer_lock_is_private || exit 1
 fi
 printf 'ok - single-source private-file checks and helper expansion\n'

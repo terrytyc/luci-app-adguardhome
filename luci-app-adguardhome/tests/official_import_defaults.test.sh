@@ -46,7 +46,26 @@ exercise_source_selection() (
 	USING_TEMPLATE=0
 	fixture_work="$temporary_dir/volatile"
 	fixture_file="$temporary_dir/missing-official.yaml"
+	legacy_config="" legacy_work=""
+	run_bounded() {
+		[ "$*" = "5 1 /etc/init.d/AdGuardHome check_work_dir $fixture_work volatile" ] &&
+			[ "$mode" != unmounted ]
+	}
 	case "$mode" in
+		legacy|both|missing-legacy)
+			legacy_work=/mnt/legacy/AdGuardHome
+			legacy_config="$temporary_dir/legacy.yaml"
+			printf '%s\n' legacy >"$legacy_config"
+			expected_source="$legacy_config"
+			expected_template=0
+			case "$mode" in
+				legacy) fixture_work="" fixture_file="" ;;
+				both) fixture_work=/mnt/new/AdGuardHome fixture_file="$PACKAGED_CONFIG_TEMPLATE" ;;
+				missing-legacy) legacy_config="$temporary_dir/missing.yaml" ;;
+			esac
+			;;
+		missing-custom) fixture_file="$temporary_dir/missing-custom.yaml" ;;
+		unmounted) fixture_work=/tmp/external/offline ;;
 		template)
 			cp "$PACKAGED_CONFIG_TEMPLATE" "$DEFAULT_WORK_DIR/AdGuardHome.yaml"
 			expected_source="$DEFAULT_WORK_DIR/AdGuardHome.yaml"
@@ -82,6 +101,8 @@ exercise_source_selection() (
 	uci() {
 		[ "$1:$2" = -q:get ] || return 1
 		case "$3" in
+			adguardhome.config.config) printf '%s\n' "$legacy_config" ;;
+			adguardhome.config.workdir) printf '%s\n' "$legacy_work" ;;
 			adguardhome.config.work_dir) printf '%s\n' "$fixture_work" ;;
 			adguardhome.config.config_file) printf '%s\n' "$fixture_file" ;;
 			*) return 1 ;;
@@ -104,16 +125,22 @@ exercise_source_selection() (
 	trim_trailing_slashes() {
 		printf '%s\n' "$1" | sed 's:/*$::'
 	}
-	select_clean_install_source
 	case "$mode" in
+		missing-legacy|missing-custom|unmounted)
+			if select_clean_install_source 2>/dev/null; then return 1; fi
+			return 0 ;;
+	esac
+	select_clean_install_source || return 1
+	case "$mode" in
+		legacy|both) [ "$TARGET_WORK_DIR" = "$legacy_work" ] ;;
 		managed|persistent-tmp) [ "$TARGET_WORK_DIR" = "$fixture_work" ] ;;
 		*) [ "$TARGET_WORK_DIR" = "$DEFAULT_WORK_DIR" ] ;;
-	esac
-	[ "$SOURCE_CONFIG_FILE" = "$expected_source" ]
+	esac || return 1
+	[ "$SOURCE_CONFIG_FILE" = "$expected_source" ] || return 1
 	[ "$USING_TEMPLATE" = "$expected_template" ]
 )
 
-for source_mode in template official missing managed persistent-tmp; do
+for source_mode in template official missing managed persistent-tmp legacy both missing-legacy missing-custom unmounted; do
 	exercise_source_selection "$source_mode" || {
 		printf 'clean official source selection failed: %s\n' "$source_mode" >&2
 		exit 1

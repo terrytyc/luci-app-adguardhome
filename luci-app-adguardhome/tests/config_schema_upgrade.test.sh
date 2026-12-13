@@ -23,7 +23,7 @@ snapshot_config_file() {
 }
 check_core_config_file() {
 	TLS_CHECKED=1
-	[ "$(cat "$1")" = current ]
+	case "$(cat "$1")" in current) return 0 ;; old) return 3 ;; *) return 1 ;; esac
 }
 normalize_installer_config() {
 	printf 'normalize\n' >>"$test_tmp/calls"
@@ -40,6 +40,9 @@ install_config_candidate() {
 printf 'current\n' >"$config_file"
 check_core_config
 [ "$TLS_CHECKED" = 1 ]
+[ ! -e "$test_tmp/calls" ]
+printf 'invalid\n' >"$config_file"
+if check_core_config; then exit 1; fi
 [ ! -e "$test_tmp/calls" ]
 
 # Fresh OpenWrt installation with an old YAML copied over before first enable:

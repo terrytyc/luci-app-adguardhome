@@ -70,7 +70,7 @@ validate_work_dir_mount_dependency() { :; }
 validate_yaml_stage() { :; }
 check_core_config_file() {
 	[ "$1" != "${stage:-}" ] || printf 'check-stage\n' >>"$events"
-	TLS_DESIRED_MOUNTS=''
+	TLS_DESIRED_MOUNTS='' dns_port=53335
 }
 secure_config_inode() { :; }
 secure_active_paths() { :; }
@@ -168,4 +168,17 @@ resume_core_and_dns
 [ "$CORE_RUNNING" = 1 ]
 [ "$(cat "$NORMALIZER_RUNTIME_DIR/applied-runtime")" = "$record_before" ]
 ! core_runtime_matches
+# A YAML/credential save after manual stop must not bypass RAM preparation or
+# start the core independently of the coordinator, even with enabled=1.
+CORE_RUNNING=0
+initial_pid="$current_pid"
+expected_hash="$(yaml_file_hash "$config_file")"
+printf 'dns:\n  port: 53335\nusers: []\n' >"$stage"
+candidate_hash="$(yaml_file_hash "$stage")"
+exec 9<"$stage"
+yaml_update_locked "$expected_hash" "$candidate_hash" "$stage" 9
+trap cleanup EXIT
+exec 9<&-
+[ "$(yaml_file_hash "$config_file")" = "$candidate_hash" ]
+[ "$current_pid" = "$initial_pid" ] && [ "$CORE_RUNNING" = 0 ]
 printf 'ok - YAML canonical save, recovery and ACME preserve lightweight subsequent Apply\n'

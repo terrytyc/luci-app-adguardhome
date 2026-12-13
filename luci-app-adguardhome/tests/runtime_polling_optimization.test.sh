@@ -166,19 +166,19 @@ readlink() {
 		*) return 1 ;;
 	esac
 }
-# These synthetic links stand in for socket FDs; the separate real-procfs test
-# exercises the actual -S prefilter with files, pipes and O_PATH socket nodes.
-# shellcheck disable=SC2016
-eval "$(function_body "$init_file" official_socket_snapshot |
-	sed 's/\[ -S "$fd" \]/[ -n "$fd" ]/')"
+# Real descriptor scans are covered by runtime_process_efficiency.test.sh.
+socket_inodes() {
+	printf 'fd:%s\n' "$*" >>"$calls"
+	printf '%s %s\n' "${TEST_LOOPBACK:-0100007F}" "$SOCKET_INODE"
+}
 # Run the production awk expression unchanged over deterministic kernel-table
 # fixtures, while the PID/FD collection uses this real shell's /proc directory.
 awk() {
-	if [ "$#" = 8 ]; then
-		case "$8" in
+	if [ "$#" = 10 ]; then
+		case "${10}" in
 			/proc/net/*)
-				command awk "$1" "$2" "$3" "$4" "$5" "$6" "$7" \
-					"${test_tmp}/${8##*/}"
+				command awk "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" \
+					"${test_tmp}/${10##*/}"
 				return
 				;;
 		esac
@@ -214,6 +214,15 @@ LIVE=0
 reject_dns stopped
 [ "$(grep -cx service "$calls")" = 2 ]
 LIVE=1
+TEST_LOOPBACK=7F000001
+reject_dns opposite-byte-order
+table udp 7F000001 07
+table tcp 7F000001 0A
+dns_port_listening
+TEST_LOOPBACK=0100007F
+reject_dns reverse-order-on-little-endian
+table udp 0100007F 07
+table tcp 0100007F 0A
 AUTHENTICATED=0
 reject_dns foreign-parent
 AUTHENTICATED=1

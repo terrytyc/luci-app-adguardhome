@@ -10,6 +10,20 @@ permissions:
   contents: read
 
 jobs:
+  editor:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Check YAML caret, touch layout and incremental rendering in WebKit
+        run: |
+          npm install --prefix "$RUNNER_TEMP/luci-editor" --ignore-scripts --no-audit --no-fund playwright@1.62.1
+          export NODE_PATH="$RUNNER_TEMP/luci-editor/node_modules"
+          "$NODE_PATH/.bin/playwright" install --with-deps webkit
+          AGH_BROWSERS=webkit node scripts/tests/editor.browser.cjs
+
   light:
     runs-on: ubuntu-latest
     steps:
@@ -57,6 +71,11 @@ jobs:
             "TMPDIR=$RUNNER_TEMP" \
             "OUTPUT_DIR=$RUNNER_TEMP/real-apks" \
             NO_DEPS=1 JOBS=2 bash scripts/build-apk.sh
+
+      - name: Install real APKs and verify ACLs, rpcd and RAM persistence on OpenWrt
+        run: |
+          sudo bash scripts/tests/target-apk.integration.sh \
+            "$RUNNER_TEMP/luci-full-runtime" "$RUNNER_TEMP/real-apks"
 
       - name: Test standalone APK and feed signatures
         run: |

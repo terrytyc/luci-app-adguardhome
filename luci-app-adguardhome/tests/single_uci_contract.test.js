@@ -41,6 +41,7 @@ async function testYamlViewPermissionGuard() {
 		get_yaml_update: async () => { writeCalls++; return {}; },
 	};
 	const operation = {
+		stylesheet: () => 'adguardhome/style.css?v=mock',
 		createPageScope: () => scope,
 		isPageActive: () => true,
 		isPageInactiveError: () => false,

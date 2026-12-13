@@ -37,8 +37,8 @@ if printf '%s\n' "$layout_body" | grep -Eq 'uid853_tree|find '; then
 	exit 1
 fi
 
-# Monitor/status and live-copy setup are lightweight.  The actual copy retains
-# a full default state load, then scans the persistent destination once.
+# The copy authenticates state and folds source type checks into the conflict
+# walk. The persistent target still has its own ownership and hard-link check.
 for name in reconcile_core_locked memory_writeback_locked_command \
 	memory_checkpoint_locked_command memory_cleanup_locked_command; do
 	function_body "$init_file" "$name" | grep -Fq 'load_settings light' || exit 1
@@ -48,7 +48,10 @@ printf '%s\n' "$load_body" | grep -Fq 'local MEMORY_STATE_CHECK="${1:-full}"' ||
 [ "$(printf '%s\n' "$load_body" |
 	grep -Fc 'validate_managed_work_dir_namespace "$configured_work_dir"')" = 1 ] || exit 1
 printf '%s\n' "$binds_body" | grep -Fq 'memory_state_load "${MEMORY_STATE_CHECK:-full}"' || exit 1
-[ "$(printf '%s\n' "$copy_body" | grep -Fc 'memory_state_load || exit 1')" = 1 ] || exit 1
+[ "$(printf '%s\n' "$copy_body" | grep -Fc 'memory_state_load light || exit 1')" = 1 ] || exit 1
+for guard in 'memory_walk_data AGHMemoryCheck' '[ ! -L "$path" ]' '[ -f "$path" ] || [ -d "$path" ]' 'tree_is_mount_free "$MEMORY_WORK_DIR"'; do
+	printf '%s\n' "$copy_body" | grep -Fq "$guard" || exit 1
+done
 [ "$(printf '%s\n' "$copy_body" | grep -Fc 'uid853_mounted_tree_is_writable "$target"')" = 1 ] || exit 1
 if printf '%s\n' "$copy_body" | grep -Eq 'uid853_tree_is_plain|memory_active_tree_valid'; then
 	printf 'live RAM source is redundantly scanned outside its full state load\n' >&2
@@ -64,11 +67,27 @@ fi
 test_tmp="$(mktemp -d)"
 trap 'rm -rf "$test_tmp"' EXIT
 (
+	eval "$(function_body "$init_file" memory_private_state_file)"
+	eval "$(grep -E '^MAX_(WORK_DIR|MEMORY_STATE)_LENGTH=' "$init_file")"
+	: >"$test_tmp/sized"
+	ls() { printf '%s\n' "-rw------- 1 0 0 $bytes file"; }
+	bytes=4308
+	memory_private_state_file "$test_tmp/sized"
+	bytes=4309
+	if memory_private_state_file "$test_tmp/sized"; then exit 1; fi
+)
+(
 	eval "$(function_body "$init_file" memory_source_size_kib)"
 	persistent_work_dir="$test_tmp/size"
 	mkdir -p "$persistent_work_dir/data"
 	root_held_tree_is_plain() { return 0; }
+	tree_is_mount_free() { return 0; }
 	run_bounded() {
+		if [ "$3" = /bin/sh ]; then
+			shift 3
+			busybox ash "$@"
+			return
+		fi
 		printf '%s\n' "$DU_OUTPUT"
 		return "$DU_STATUS"
 	}
@@ -86,6 +105,24 @@ trap 'rm -rf "$test_tmp"' EXIT
 	done
 	DU_OUTPUT="$(printf '0\t/proc/self/fd/8/.')"
 	[ "$(memory_source_size_kib)" = 0 ]
+	# Force a 64 MiB apparent size without allocating 64 MiB.
+	dd if=/dev/null of="$persistent_work_dir/data/sparse.db" bs=1M seek=64 2>/dev/null
+	[ "$(memory_source_size_kib)" = 65536 ]
+	eval "$(function_body "$init_file" memory_capacity_available |
+		sed "s@/proc/mounts@$test_tmp/mounts@g;s@/proc/meminfo@$test_tmp/meminfo@g")"
+	printf 'tmpfs /tmp tmpfs rw 0 0\n' >"$test_tmp/mounts"
+	printf 'MemAvailable: 1048576 kB\n' >"$test_tmp/meminfo"
+	MEMORY_MIN_TMP_RESERVE_KIB=16384 MEMORY_MIN_SYSTEM_RESERVE_KIB=32768
+	df() { printf 'Filesystem ...\ntmpfs 1048576 0 %s 0%% /tmp\n' "$tmp_space"; }
+	log_error() { :; }
+	tmp_space=32768
+	if memory_capacity_available; then exit 1; fi
+	tmp_space=98304
+	memory_capacity_available
+	tmp_space=32767
+	if memory_capacity_available copied; then exit 1; fi
+	tmp_space=32768
+	memory_capacity_available copied
 )
 (
 	eval "$state_body"

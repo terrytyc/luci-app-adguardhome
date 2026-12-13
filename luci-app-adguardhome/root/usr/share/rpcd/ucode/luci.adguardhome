@@ -199,9 +199,13 @@ function settings_snapshot() {
 }
 
 function settings_candidate(enabled, work_dir, verbose, redirect,
-						run_from_memory, interval) {
+						run_from_memory, interval, current_work_dir) {
+	// A legacy installation may still be stopped at its existing location.
+	// Never enable it there or select another restricted directory.
 	if (type(enabled) != 'bool' || type(verbose) != 'bool' ||
 	    type(run_from_memory) != 'bool' || !valid_work_dir(work_dir, enabled) ||
+	    ((enabled || work_dir != current_work_dir) &&
+	     match(work_dir, /^\/(bin|boot|dev|lib|lib64|overlay|proc|rom|sbin|sys|usr|etc\/(config|init\.d|rc\.d|uci-defaults|ssl|acme|apk|hotplug\.d)|root\/\.luci-app-adguardhome)(\/|$)/)) ||
 	    (redirect != 'none' && redirect != 'dnsmasq-upstream' &&
 	     redirect != 'redirect') || type(interval) != 'int' || interval < 0 ||
 	    interval > MAX_MEMORY_WRITEBACK_INTERVAL)
@@ -246,6 +250,10 @@ function same_directory_inode(left, right) {
 }
 
 function memory_state_active(persistent_work_dir) {
+	// Match the shell's v4 record bound: literal bytes, path and six uint64s.
+	let max_state_length = MAX_WORK_DIR_LENGTH + 148 + 6 * 20;
+	if (length(persistent_work_dir) > MAX_WORK_DIR_LENGTH)
+		return false;
 	let runtime = lstat(MEMORY_RUNTIME_DIRECTORY);
 	if (runtime == null)
 		return false;
@@ -266,7 +274,7 @@ function memory_state_active(persistent_work_dir) {
 	    visible_data?.type != 'directory' || visible_data.uid != ADGUARD_UID ||
 	    visible_data.gid != ADGUARD_GID || visible_data.mode != 0o700 ||
 	    backing_data?.type != 'directory' || backing_data.uid != ADGUARD_UID ||
-	    backing_data.gid != ADGUARD_GID || backing_data.mode != 0o700 ||
+	    backing_data.gid != ADGUARD_GID || (backing_data.mode & 0o700) != 0o700 ||
 	    !same_directory_inode(visible_data, data) ||
 	    same_directory_inode(backing_data, data) ||
 	    type(entries) != 'array' || length(entries) != 1 || entries[0] != 'data')
@@ -277,7 +285,7 @@ function memory_state_active(persistent_work_dir) {
 		let before = lstat(MEMORY_STATE_PATH);
 		if (before?.type != 'file' || before.uid != 0 || before.gid != 0 ||
 		    before.mode != 0o600 || before.nlink != 1 || before.size <= 0 ||
-		    before.size > 1024)
+		    before.size > max_state_length)
 			return false;
 
 		file = open(MEMORY_STATE_PATH, 'r');
@@ -287,7 +295,7 @@ function memory_state_active(persistent_work_dir) {
 		let opened = type(descriptor) == 'int'
 			? stat(`/proc/self/fd/${descriptor}`)
 			: null;
-		let content = file.read(1025);
+		let content = file.read(max_state_length + 1);
 		let after = lstat(MEMORY_STATE_PATH);
 		let lines = type(content) == 'string' ? split(content, '\n') : [];
 		let backing_device = encoded_device(backing);
@@ -394,7 +402,7 @@ function service_running() {
 		: null;
 }
 
-function service_status(configuration) {
+function service_status(configuration, snapshot) {
 	configuration = configuration || configuration_state();
 	let active = false;
 	try {
@@ -402,7 +410,7 @@ function service_status(configuration) {
 	}
 	catch (error) { }
 	return {
-		running: service_running(),
+		running: snapshot ? snapshot.running : service_running(),
 		memory_requested: configuration.memory_requested,
 		memory_active: active,
 	};
@@ -466,7 +474,12 @@ function read_yaml(configuration, include_hash) {
 	if (!valid)
 		return null;
 
-	return { content, sha256: digest, path };
+	// The browser edits one configured file, even when two work directories
+	// contain byte-identical copies. Keep the worker's byte hash separate.
+	let revision = include_hash ? sha256(`${path}\n${digest}`) : null;
+	if (include_hash && !revision)
+		return null;
+	return { content, sha256: revision, path, raw_hash: digest };
 }
 
 function safe_template_directory(path, shared_ancestor) {
@@ -765,12 +778,35 @@ function read_yaml_job_file(path) {
 	return parse_yaml_job_state(readfile(path, YAML_JOB_STATE_LIMIT + 1));
 }
 
+function yaml_archive_entry(name) {
+	let fields = match(name, /^\.done-([1-9][0-9]{0,14})-([0-9a-f]{32})$/);
+	return fields ? {
+		path: `${YAML_JOB_DIRECTORY}/${name}`,
+		sequence: int(fields[1]),
+		token: fields[2],
+	} : null;
+}
+
 function read_yaml_job(token) {
 	let path = yaml_job_path(token);
 	if (!path || !root_private_directory(lstat(YAML_JOB_DIRECTORY)))
 		return null;
 
-	return read_yaml_job_file(path);
+	let record = read_yaml_job_file(path);
+	if (record)
+		return record;
+
+	for (let name in lsdir(YAML_JOB_DIRECTORY) || []) {
+		let item = yaml_archive_entry(name);
+		if (item && item.token == token) {
+			record = read_yaml_job_file(item.path);
+			if (!record || record.state == 'pending' || record.state == 'running')
+				return null;
+			record.archived = true;
+			return record;
+		}
+	}
+	return null;
 }
 
 function write_yaml_job(token, content, create_only) {
@@ -883,7 +919,7 @@ function scan_yaml_jobs(clean_temporary) {
 		return { error: 'YAML update state is unavailable' };
 
 	let entries = lsdir(YAML_JOB_DIRECTORY);
-	let result = { active: [], terminal: [] };
+	let result = { active: [], terminal: [], archived: [] };
 
 	if (type(entries) != 'array')
 		return { error: 'YAML update state is unavailable' };
@@ -891,6 +927,16 @@ function scan_yaml_jobs(clean_temporary) {
 	for (let name in entries) {
 		if (name == 'update.lock')
 			continue;
+		let archived = yaml_archive_entry(name);
+		if (archived) {
+			// Only the next writer needs archive metadata for pruning.
+			if (clean_temporary) {
+				if (!root_private_file(lstat(archived.path)))
+					return { error: 'YAML update state is unsafe' };
+				push(result.archived, archived);
+			}
+			continue;
+		}
 		if (name == 'removing') {
 			if (!root_private_lock_file(lstat(YAML_MAINTENANCE_MARKER)))
 				return { error: 'YAML update maintenance marker is unsafe' };
@@ -984,11 +1030,31 @@ function prepare_yaml_job(token, expected_hash, candidate_hash) {
 		return { error: 'A previous YAML update was interrupted; reload the YAML before editing it again' };
 	}
 
-	// Keep the latest result until the next submission. Clean accessible stages
-	// left by overview recovery before a workdir change.
-	for (let item in jobs.terminal)
-		if ((item.record.state == 'indeterminate' && !remove_yaml_stage(item.token, null)) ||
-		    !discard_yaml_job(item.token)) {
+	// A second page can submit before the first polls. Archive the previous
+	// result under the lock, after cleaning any accessible abandoned stage.
+	// File timestamps have only second precision on the target.
+	sort(jobs.archived, (a, b) => a.sequence - b.sequence);
+	let sequence = 0;
+	for (let item in jobs.archived) {
+		if (item.token == token) {
+			close_yaml_job_lock(lock);
+			return { error: 'Unable to create YAML update state' };
+		}
+		sequence = item.sequence;
+	}
+	for (let item in jobs.terminal) {
+		sequence++;
+		let archived = yaml_archive_entry(`.done-${sequence}-${item.token}`);
+		if (!archived || item.token == token ||
+		    (item.record.state == 'indeterminate' && !remove_yaml_stage(item.token, null)) ||
+		    lstat(archived.path) || !rename(yaml_job_path(item.token), archived.path)) {
+			close_yaml_job_lock(lock);
+			return { error: 'Unable to archive completed YAML update state' };
+		}
+		push(jobs.archived, archived);
+	}
+	while (length(jobs.archived) > 8)
+		if (!unlink(shift(jobs.archived).path)) {
 			close_yaml_job_lock(lock);
 			return { error: 'Unable to clean completed YAML update state' };
 		}
@@ -1070,18 +1136,17 @@ function update_settings(enabled, work_dir, verbose, redirect,
 	    !match(expected_revision, /^[0-9a-f]{64}$/))
 		return { error: 'Invalid or missing settings revision' };
 
-	let candidate = settings_candidate(
-		enabled, work_dir, verbose, redirect,
-		run_from_memory, interval
-	);
-	if (!candidate)
-		return { error: 'Invalid settings' };
-
 	let current = settings_snapshot();
 	if (!current)
 		return { error: 'Current settings are unavailable or invalid' };
 	if (current.revision != expected_revision)
 		return { error: 'Settings changed since the page was loaded' };
+	let candidate = settings_candidate(
+		enabled, work_dir, verbose, redirect,
+		run_from_memory, interval, current.work_dir
+	);
+	if (!candidate)
+		return { error: 'Invalid settings' };
 	let token = random_token();
 	if (!token)
 		return { error: 'Unable to allocate a settings update token' };
@@ -1137,19 +1202,23 @@ function memory_writeback(expected_revision) {
 	]);
 }
 
-function update_yaml(content, expected_hash, verified_path) {
+function update_yaml(content, expected_revision, verified_yaml) {
 	if (type(content) != 'string' || !length(content) ||
 	    length(content) > MAX_CONFIG_LENGTH || index(content, "\u0000") >= 0)
 		return { error: 'Invalid YAML content' };
-	if (type(expected_hash) != 'string' ||
-	    !match(expected_hash, /^[0-9a-f]{64}$/))
+	if (type(expected_revision) != 'string' ||
+	    !match(expected_revision, /^[0-9a-f]{64}$/))
 		return { error: 'Invalid or missing YAML revision' };
 
-	// Credentials reuse the path already validated by this request's read_yaml().
-	let path = verified_path || config_path();
+	// Only an internal credential update may reuse its verified snapshot.
+	let yaml = verified_yaml || read_yaml();
+	if (!yaml || yaml.sha256 != expected_revision)
+		return { error: 'The YAML file or its location changed. Reload from disk before saving.' };
+	let path = yaml.path;
+	let expected_hash = yaml.raw_hash;
 	let token = random_token();
 	let candidate_hash = sha256(content);
-	if (!path || !token || !candidate_hash)
+	if (!path || !expected_hash || !token || !candidate_hash)
 		return { error: 'YAML configuration is unavailable' };
 	let job = prepare_yaml_job(token, expected_hash, candidate_hash);
 	if (job.error)
@@ -1308,15 +1377,17 @@ function update_job_status(token, settings) {
 	// Serialize terminal observation with both the worker and
 	// set_yaml() directory scans.  A worker publishes its terminal bytes just
 	// before releasing this lock, so hide that short handoff as "running" until
-	// the complete transaction is quiescent.
-	let lock = open_yaml_job_lock();
-	if (!lock.file) {
+	// the complete transaction is quiescent. Archives were already observed
+	// under the lock and never belong to a newer running worker.
+	let lock = record.archived ? null : open_yaml_job_lock();
+	if (lock && !lock.file) {
 		if (lock.error)
 			return { error: lock.error };
 		return { state: record.state == 'pending' ? 'pending' : 'running' };
 	}
 
-	record = read_yaml_job(token);
+	if (lock)
+		record = read_yaml_job(token);
 	if (!record) {
 		close_yaml_job_lock(lock);
 		return { error: `${title} update job is unavailable` };
@@ -1371,7 +1442,7 @@ function update_job_status(token, settings) {
 	if (result.ok && !writeback)
 		result[settings ? 'revision' : 'sha256'] = record.sha256;
 
-	if (!close_yaml_job_lock(lock))
+	if (lock && !close_yaml_job_lock(lock))
 		return { error: `Unable to release ${label} update lock` };
 
 	return result;
@@ -1638,7 +1709,7 @@ function update_credentials(username, password_hash, expected_hash) {
 	let content = join('\n', record.lines);
 	if (content == yaml.content)
 		return { error: 'No username or password change was requested' };
-	return update_yaml(content, expected_hash, yaml.path);
+	return update_yaml(content, expected_hash, yaml);
 }
 
 function reset_yaml(expected_hash) {
@@ -1714,7 +1785,8 @@ function yaml_section_value(config, section, key) {
 }
 
 function valid_port(value) {
-	if (type(value) != 'string' || !match(value, /^[0-9]+$/))
+	// A leading zero can change an unquoted YAML integer to octal.
+	if (type(value) != 'string' || !match(value, /^[1-9][0-9]{0,4}$/))
 		return null;
 
 	let port = int(value);
@@ -1869,7 +1941,7 @@ function probe_overview(config, redirect, running) {
 	}
 }
 
-function overview_info() {
+function overview_info(snapshot) {
 	// Take one UCI/service snapshot per request.  A non-blocking job lock keeps
 	// endpoint probes out of an apply transaction (and its rc.common lock).
 	// YAML is always freshly read; no state is cached between page polls.
@@ -1880,7 +1952,7 @@ function overview_info() {
 	};
 	try {
 		let configuration = configuration_state();
-		result.status = service_status(configuration);
+		result.status = service_status(configuration, snapshot);
 		let jobs = lock.file ? scan_yaml_jobs(false) : null;
 		let can_probe = !!jobs && !jobs.error && !jobs.maintenance;
 		// A free exclusive lock proves these workers are gone.  Recover only
@@ -1949,16 +2021,74 @@ function core_version() {
 	return substr(version, 0, MAX_VERSION_LENGTH);
 }
 
+// Run slow probes outside rpcd's event loop. rpcd starts its own response
+// timer only after we return a deferred handle. Bound the child as well.
+function deferred_read(request, read, overview) {
+	if (!request?.reply)
+		return read();
+	let replied = false, timer = null, child = null, pending = null, connection = null;
+	// OpenWrt 25.12 uloop closes the output pipe in task_clear() only
+	// when an input callback was registered. Workers never request input.
+	function no_input() { return null; }
+	function finish(result) {
+		if (replied)
+			return;
+		replied = true;
+		if (timer)
+			timer.cancel();
+		if (connection)
+			connection.disconnect();
+		request.reply(result || { error: 'AdGuard Home status is temporarily unavailable' });
+	}
+	if (overview) {
+		// procd may be busy. Yield to rpcd even before the service lookup,
+		// then reuse its result in the worker rather than querying twice.
+		connection = connect();
+		pending = connection?.defer('service', 'list', { name: SERVICE_NAME }, function(rc, state) {
+			if (replied)
+				return;
+			let running = rc || type(state) != 'object' ? null :
+				state?.[SERVICE_NAME]?.instances?.[INSTANCE_NAME]?.running === true;
+			child = uloop.task(() => read({ running: running }), finish, no_input);
+		});
+	}
+	else {
+		if (request.defer)
+			pending = request.defer();
+		else {
+			// Older rpcd accepts only a ubus.deferred handle. An independent
+			// local session request supplies it even when procd is unavailable.
+			connection = connect();
+			pending = connection?.defer('session', 'access', {}, function() {});
+		}
+		if (pending)
+			child = uloop.task(read, finish, no_input);
+	}
+	if (!pending) {
+		if (connection)
+			connection.disconnect();
+		return { error: 'Unable to schedule AdGuard Home status' };
+	}
+	timer = uloop.timer(3000, function() {
+		if (child && !child.finished())
+			child.kill();
+		finish(null);
+	});
+	return pending;
+}
+
 const methods = {
 	get_overview: {
-		call: function() {
-			return overview_info();
+		call: function(request) {
+			return deferred_read(request, (snapshot) => overview_info(snapshot), true);
 		},
 	},
 	get_version: {
-		call: function() {
-			return { version: core_version(),
-				plugin_version: trim(readfile(`${TEMPLATE_DIRECTORY}/version`) || '') || null };
+		call: function(request) {
+			return deferred_read(request, function() {
+				return { version: core_version(),
+					plugin_version: trim(readfile(`${TEMPLATE_DIRECTORY}/version`) || '') || null };
+			});
 		},
 	},
 	get_settings: {
@@ -1971,12 +2101,17 @@ const methods = {
 	get_log: {
 		args: { source: 'core', lines: 100 },
 		call: function(request) {
-			return read_log(request.args.lines, request.args.source);
+			return deferred_read(request, function() {
+				return read_log(request.args.lines, request.args.source);
+			});
 		},
 	},
 	get_yaml: {
 		call: function() {
-			return read_yaml() || { error: 'YAML configuration is unavailable' };
+			let yaml = read_yaml();
+			return yaml
+				? { content: yaml.content, sha256: yaml.sha256, path: yaml.path }
+				: { error: 'YAML configuration is unavailable' };
 		},
 	},
 	set_yaml: {

@@ -58,6 +58,7 @@ fake_service() {
 OFFICIAL_SERVICE=fake_service
 wait_for_core_stopped() { [ "$CORE_RUNNING" = 0 ] && [ "$FAILURE" != wait ]; }
 memory_reconcile_requested_storage_locked() { :; }
+memory_verify_running_mount() { :; }
 memory_deactivate_locked() {
 	record writeback
 	[ "$FAILURE" != writeback ] || return 1
@@ -117,6 +118,37 @@ done
 	active_config_hash() { yaml_file_hash "$config_file"; }
 	check_core_config_file() { ! grep -Fqx 'broken: [' "$1"; }
 	install_config_candidate() { cp "$1" "$config_file"; }
+	# Disk mode has no authenticated RAM backing. Carry A through the actual
+	# commit and reload (including forced Apply), then rewrite only the managed
+	# pattern in the user's pre-copied B file. No data is moved from A.
+	(
+		OFFICIAL_SERVICE=/bin/true
+		stop_wrapper_locked() { :; }
+		ubus() { echo '{}'; }
+		jsonfilter() { cat >/dev/null; }
+		ensure_config_file() { :; }
+		sync_official_uci() { :; }
+		start_official_core() { :; }
+		load_runtime_dns_port() { dns_port=53335; }
+		check_core_config() { dns_port=53335; }
+		wait_for_core_ready() { :; }
+		apply_integration_locked() { :; }
+		memory_prepare_or_fallback_locked() { :; }
+		core_runtime_fingerprint() { echo fixture; }
+		record_ready_core_runtime() { :; }
+		: >"$old_work/unmoved"
+		for force in 0 1; do
+			FAILURE='' STORED_ENABLED=1 CORE_RUNNING=0 RAM_ACTIVE=0 RAM_REQUESTED=0
+			STORED_WORK_DIR="$old_work"
+			printf 'filtering:\n  safe_fs_patterns:\n    - %s/data/userfilters/*\n    - %s/custom/*\n' \
+				"$old_work" "$old_work" >"$new_work/AdGuardHome.yaml"
+			settings_update_locked 1 "$new_work" 0 none 0 60 "$revision" "$force"
+			[ "$STORED_WORK_DIR" = "$new_work" ]
+			grep -Fqx "    - $new_work/data/userfilters/*" "$new_work/AdGuardHome.yaml"
+			grep -Fqx "    - $old_work/custom/*" "$new_work/AdGuardHome.yaml"
+			[ -f "$old_work/unmoved" ] && [ ! -e "$new_work/unmoved" ]
+		done
+	)
 	prepare_ram_case() {
 		FAILURE='' STORED_ENABLED=1 CORE_RUNNING=1 RAM_ACTIVE=1 RAM_REQUESTED=1
 		STORED_WORK_DIR="$old_work" ACTIVE_BACKING="$old_work"

@@ -44,6 +44,9 @@ config_load() { [ "$*" = adguardhome ] && [ "$APK_TEST_FAILURE" != config ]; }
 validate_loaded_merged_sections() { [ "$APK_TEST_FAILURE" != sections ]; }
 config_get_bool() { [ "$*" = 'service_enabled config enabled 0' ]; service_enabled="$TEST_ENABLED"; }
 official_running() { [ "$TEST_RUNNING" = 1 ]; }
+ubus() { [ "$*" = '-S call service list {"name":"AdGuardHome"}' ]; printf '%s\n' "$TEST_COORDINATOR"; }
+jsonfilter() { [ "$*" = '-e @.AdGuardHome' ]; sed '/^$/d'; }
+TEST_COORDINATOR='{}'
 # An unrelated APK transaction must not load YAML, inspect RAM or touch DNS.
 load_settings() { record unexpected-full-settings-load; return 1; }
 orchestrate_core_locked() { record orchestrate; [ "$APK_TEST_FAILURE" != orchestrate ]; }
@@ -203,8 +206,6 @@ rm -f "$snapshot"
 # The interface callback retries only while the coordinator still has
 # a procd object; a queued event after a manual stop cannot resurrect it.
 # Native rule matching is covered by scripts/tests/interface-trigger.integration.sh.
-ubus() { [ "$*" = '-S call service list {"name":"AdGuardHome"}' ]; printf '%s\n' "$TEST_COORDINATOR"; }
-jsonfilter() { [ "$*" = '-e @.AdGuardHome' ]; sed '/^$/d'; }
 TEST_ENABLED=1 TEST_RUNNING=0 TEST_COORDINATOR='{}'
 reset_events
 network_ready
@@ -219,6 +220,13 @@ TEST_COORDINATOR=''
 reset_events
 network_ready
 assert_events ''
+# An unrelated APK commit repairs independent autostart, while preserving a
+# manual stop even when UCI still has enabled=1.
+TEST_ENABLED=1 TEST_RUNNING=0
+apk_commit pre-commit
+apk_commit post-commit
+assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
+[ ! -s "$logs" ]
 
 # Boot prepares before netifd, then the native interface event starts the core.
 # Manual start orchestrates directly. Disk shutdown stops/waits like RAM mode.
@@ -264,6 +272,7 @@ assert_events ''
 	clear_recorded_integration_locked() { record cleanup; }
 	wait_for_core_stopped() { record wait-stopped; TEST_RUNNING=0; [ "$APK_TEST_FAILURE" != wait ]; }
 	memory_deactivate_locked() { record deactivate; }
+	memory_verify_running_mount() { :; }
 	for shutdown_mode in 0 1; do
 		for TEST_RAM in 0 1; do
 			for TEST_RUNNING in 0 1; do

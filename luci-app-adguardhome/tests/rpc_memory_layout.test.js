@@ -87,6 +87,8 @@ const fixture = {
 	backingUid: 853,
 	backingGid: 853,
 	backingMode: 0o700,
+	backingDataMode: 0o700,
+	stateReadLimit: 0,
 	symlinkPath: null,
 	writablePath: null,
 	filePath: null,
@@ -128,7 +130,7 @@ function metadata(pathname) {
 		};
 	if (pathname === '/etc')
 		return directory(0, 0, 0o755, 20);
-	if (pathname === PERSISTENT_WORK_DIR)
+	if (pathname === PERSISTENT_WORK_DIR || pathname === fixture.workDir)
 		return directory(fixture.backingUid, fixture.backingGid,
 			fixture.backingMode, BACKING_INODE);
 	if (pathname === '/mnt')
@@ -152,7 +154,7 @@ function metadata(pathname) {
 			? directory(853, 853, 0o700, fixture.visibleDataInode, 0, 23)
 			: null;
 	if (pathname === MEMORY_BACKING_DATA)
-		return directory(853, 853, 0o700, fixture.persistentDataInode);
+		return directory(853, 853, fixture.backingDataMode, fixture.persistentDataInode);
 	if (pathname === STATE_PATH || pathname === '/proc/self/fd/77')
 		return stateMetadata(stateContent());
 	return null;
@@ -208,7 +210,10 @@ const sandbox = {
 			return null;
 		return {
 			fileno: () => 77,
-			read: () => stateContent(),
+			read(limit) {
+				fixture.stateReadLimit = limit;
+				return stateContent().slice(0, limit);
+			},
 			close: () => true,
 		};
 	},
@@ -279,6 +284,25 @@ assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), true,
 fixture.backingUid = 853;
 fixture.backingGid = 853;
 fixture.backingMode = 0o700;
+
+fixture.backingDataMode = 0o755;
+assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), true,
+	'a service-owned writable persistent data directory can have mode 0755');
+fixture.backingDataMode = 0o555;
+assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), false,
+	'a read-only persistent data directory cannot be a write-back target');
+fixture.backingDataMode = 0o700;
+
+const longPath = ('/' + 'a'.repeat(255)).repeat(15) + '/' + 'a'.repeat(199);
+for (const length of [ 860, 861, 4040 ]) {
+	fixture.workDir = longPath.slice(0, length);
+	assert.equal(api.memory_state_active(fixture.workDir), true,
+		`a valid ${length}-byte path must fit in a version=4 record`);
+	assert.equal(fixture.stateReadLimit, 4309);
+}
+fixture.workDir += 'a';
+assert.equal(api.memory_state_active(fixture.workDir), false);
+fixture.workDir = PERSISTENT_WORK_DIR;
 
 fixture.runtimePresent = false;
 fixture.lstatPaths.length = 0;

@@ -1,6 +1,7 @@
 'use strict';
 
 const assert = require('node:assert/strict');
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
@@ -18,6 +19,14 @@ const yamlSource = fs.readFileSync(path.join(
 const extractFunction = require('./lib/source').extractFunction.bind(null, source);
 const css = fs.readFileSync(path.join(packageRoot,
 	'htdocs/luci-static/resources/adguardhome/style.css'), 'utf8');
+const cssVersion = crypto.createHash('sha256').update(css.replace(/\r\n/g, '\n')).digest('hex').slice(0, 12);
+const operation = fs.readFileSync(path.join(packageRoot,
+	'htdocs/luci-static/resources/adguardhome/operation.js'), 'utf8');
+assert.ok(operation.includes(`L.resource('adguardhome/style.css') + '?v=${cssVersion}'`),
+	`update the shared stylesheet URL when the CSS changes (expected ?v=${cssVersion})`);
+for (const page of [ 'overview', 'yaml', 'log' ])
+	assert.match(fs.readFileSync(path.join(path.dirname(overviewPath), page + '.js'), 'utf8'),
+		/href:\s*operation\.stylesheet\(\)/);
 
 const credentialFieldSource = extractFunction('credentialField');
 const sandbox = {
@@ -42,6 +51,11 @@ for (const directory of [ '/dns', '/opt/mydns', '/srv/nested/dns', '/tmp/disk/dn
 		'the browser must leave filesystem validation to the router');
 for (const directory of [ '/', '/etc', '/etc/../dns', 'dns', '/dns/' ])
 	assert.notEqual(sandbox.validateWorkDir(null, directory), true);
+for (const directory of [ '/usr/bin/agh', '/etc/config/dns', '/root/.luci-app-adguardhome/state' ]) {
+	assert.notEqual(sandbox.validateWorkDir(null, directory), true);
+	assert.equal(sandbox.validateWorkDir(null, directory, true), true,
+		'legacy paths must still render so the user can select a safe directory');
+}
 
 const component255 = 'a'.repeat(255);
 const component256 = `${component255}a`;
@@ -138,8 +152,10 @@ assert.match(css, /\.adguardhome-editor\s*\{[^}]*color:\s*transparent;[^}]*caret
 assert.doesNotMatch(css, /caret-color:\s*(?:inherit|currentColor|transparent)\s*;/i,
 	'the caret must not resolve to the transparent textarea text color');
 assert.match(css, /\.adguardhome-yaml-plain \.adguardhome-yaml-highlight\s*\{[^}]*display:\s*none/);
-assert.match(css, /\.adguardhome-yaml-plain \.adguardhome-editor\s*\{[^}]*left:\s*var\(--adguardhome-yaml-gutter\);[^}]*width:\s*calc\(100% - var\(--adguardhome-yaml-gutter\)\);[^}]*color:\s*inherit;[^}]*-webkit-text-fill-color:\s*currentColor/,
-	'native large-file text must stay readable and clip horizontally outside the line-number gutter');
+assert.match(css, /\.adguardhome-yaml-plain \.adguardhome-editor\s*\{[^}]*left:\s*0;[^}]*width:\s*100%;[^}]*color:\s*inherit;[^}]*-webkit-text-fill-color:\s*currentColor/,
+	'native text must be readable across the entire editor');
+assert.match(css, /\.adguardhome-yaml-plain::before,[^{}]*\.adguardhome-yaml-plain \.adguardhome-yaml-lines,[^{}]*\{\s*display:\s*none/);
+assert.match(css, /\.adguardhome-yaml-mobile \.adguardhome-editor\s*\{\s*font-size:\s*16px/);
 assert.match(css, /\.adguardhome-yaml-plain \.adguardhome-editor::selection\s*\{[^}]*-webkit-text-fill-color:\s*currentColor/,
 	'native selected text must not inherit the transparent overlay selection style');
 assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.adguardhome-editor\s*\{[^}]*color:\s*CanvasText;[^}]*caret-color:\s*CanvasText;[^}]*-webkit-text-fill-color:\s*CanvasText/,

@@ -117,6 +117,11 @@ done
 	backup="$test_tmp/yaml-recovery.backup"
 	config_file="$test_tmp/yaml-recovery.yaml"
 	OFFICIAL_SERVICE=recovery_service
+	YAML_TARGET_REVISION=candidate
+	YAML_BACKUP_REVISION=original
+	yaml_file_hash() { echo original; }
+	yaml_bound_target_matches() { :; }
+	active_config_hash() { echo candidate; }
 	FAIL_STEP=''
 	step() { printf '%s\n' "$1" >>"$events"; [ "$FAIL_STEP" != "$1" ]; }
 	load_settings() {
@@ -182,14 +187,20 @@ done
 		done
 	done
 	TEST_ENABLED=1
-	for FAIL_STEP in load port sync start ready dns; do
+	for FAIL_STEP in cleanup load port sync start ready dns; do
 		printf 'previous YAML\n' >"$backup"
+		printf 'candidate YAML\n' >"$config_file"
 		YAML_BACKUP_CLEANUP="$backup" CORE_RUNNING=1
 		: >"$events"
 		if attempt_yaml_rollback "$backup" 1; then exit 1; fi
 		[ "$YAML_UPDATE_RECOVERY" = failed ]
 		[ "$(tail -n 1 "$events")" = "$FAIL_STEP" ]
 		[ "$(cat "$backup")" = 'previous YAML' ] && [ -z "$YAML_BACKUP_CLEANUP" ]
+		if [ "$FAIL_STEP" = cleanup ]; then
+			[ "$CORE_RUNNING" = 1 ]
+			[ "$(cat "$config_file")" = 'candidate YAML' ]
+			[ "$(cat "$events")" = cleanup ]
+		fi
 		! grep -qx remove "$events"
 	done
 )
@@ -215,6 +226,7 @@ done
 	clear_recorded_integration_locked() { printf 'cleanup\n' >>"$events"; }
 	wait_for_core_stopped() { printf 'wait\n' >>"$events"; }
 	memory_copy_stopped_data_locked() { printf 'copy\n' >>"$events"; return 1; }
+	memory_verify_running_mount() { :; }
 	resume_yaml_runtime() { printf 'resume:%s\n' "$1" >>"$events"; }
 	log_error() { printf 'error:%s\n' "$*" >>"$events"; }
 	if orchestrate_core_locked; then
@@ -251,7 +263,7 @@ done
 	memory_copy_live_data_locked() {
 		copy_attempt=$((copy_attempt + 1))
 		printf 'copy\n' >>"$events"
-		[ "$copy_attempt" -gt 1 ]
+		[ "$copy_attempt" -gt 1 ] || return 3
 	}
 	memory_quarantine_stopped_conflicts_locked() { printf 'quarantine\n' >>"$events"; }
 	memory_durability_barrier() { printf 'sync\n' >>"$events"; }

@@ -27,6 +27,12 @@ msgstr "YAML 更新任务已中断；请重新载入当前 YAML 后再编辑。"
 msgid "YAML was rejected or changed concurrently"
 msgstr "YAML 校验未通过，或配置已发生变化。"
 
+msgid "The YAML file or its location changed. Reload from disk before saving."
+msgstr "YAML 内容或工作目录已变更。请先备份草稿，再从磁盘重新载入后保存。"
+
+msgid "YAML changed since the credential dialog was opened"
+msgstr "打开账号窗口后，YAML 内容或工作目录已变更。请重新打开账号窗口。"
+
 msgid "Preparing account change…"
 msgstr "正在准备修改账号…"
 

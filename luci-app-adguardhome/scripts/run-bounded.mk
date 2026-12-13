@@ -62,14 +62,19 @@ run_bounded() (
 		trap bounded_watchdog_abort HUP INT QUIT TERM USR1
 		bounded_watchdog_sleep "$$limit" || exit 1
 		kill -0 "-$$child" 2>/dev/null || /bin/kill -0 "$$child" 2>/dev/null || exit 1
-		printf '1\n' >"$$marker" || exit 1
+		# ENOSPC must never disarm the watchdog. If even the status write
+		# fails, force termination before the parent can cancel escalation.
+		printf '1\n' >"$$marker" 2>/dev/null || {
+			bounded_signal_session KILL
+			exit 1
+		}
 		bounded_signal_session TERM
 		bounded_watchdog_sleep "$$grace" || exit 0
 		bounded_signal_session KILL
 	) &
 	watchdog=$$!
 	wait "$$child" 2>/dev/null || rc=$$?
-	read -r expired <"$$marker" 2>/dev/null || expired=0
+	read -r expired <"$$marker" 2>/dev/null || expired=1
 	if [ "$$expired" = 1 ]; then
 		wait "$$watchdog" 2>/dev/null || true
 	else

@@ -235,16 +235,22 @@
 	-webkit-text-fill-color: transparent;
 }
 
+.adguardhome-view .adguardhome-yaml-plain::before,
+.adguardhome-view .adguardhome-yaml-plain .adguardhome-yaml-lines,
 .adguardhome-view .adguardhome-yaml-plain .adguardhome-yaml-highlight {
 	display: none;
 }
 
 .adguardhome-view .adguardhome-yaml-plain .adguardhome-editor {
-	left: var(--adguardhome-yaml-gutter);
-	width: calc(100% - var(--adguardhome-yaml-gutter));
+	left: 0;
+	width: 100%;
 	padding-left: .75rem;
 	color: inherit;
 	-webkit-text-fill-color: currentColor;
+}
+
+.adguardhome-view .adguardhome-yaml-mobile .adguardhome-editor {
+	font-size: 16px;
 }
 
 .adguardhome-view .adguardhome-yaml-plain .adguardhome-editor::selection {

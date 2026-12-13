@@ -8,7 +8,7 @@ eval "$(init_source "$init_file")"
 test_tmp="$(mktemp -d /tmp/agh-transaction-cleanup.XXXXXX)"
 trap 'rm -rf "$test_tmp"' EXIT
 NORMALIZER_RUNTIME_DIR="$test_tmp/runtime"
-NORMALIZER_LOCK="$NORMALIZER_RUNTIME_DIR/normalizer.lock"
+NORMALIZER_LOCK="$NORMALIZER_RUNTIME_DIR/normalizer.flock"
 work_dir="$test_tmp/work"
 mkdir -m 0700 "$NORMALIZER_RUNTIME_DIR" "$work_dir"
 config_file="$NORMALIZER_RUNTIME_DIR/yaml-migration.abcdef"
@@ -62,7 +62,8 @@ for failure in busy snapshot replacement success; do
 	else
 		[ "$normalizer_rc" = 1 ]
 	fi
-	[ ! -e "$NORMALIZER_LOCK" ]
+	normalizer_lock_is_private
+	(acquire_normalizer_lock)
 	while IFS= read -r created; do
 		[ ! -e "$created" ] || {
 			printf 'normalizer left %s after %s\n' "$created" "$failure" >&2
@@ -71,6 +72,26 @@ for failure in busy snapshot replacement success; do
 	done <"$test_tmp/created"
 	[ "$(yaml_file_hash "$config_file")" = "$original_hash" ]
 done
+
+# A killed owner cannot run EXIT traps. A live contender must fail without
+# replacing the inode, then acquire the exact same file after SIGKILL.
+(
+	acquire_normalizer_lock || exit 1
+	: >"$test_tmp/held"
+	exec sleep 30
+) &
+holder=$!
+for attempt in 1 2 3 4 5; do
+	[ ! -e "$test_tmp/held" ] || break
+	sleep 1
+done
+[ -e "$test_tmp/held" ]
+inode="$(ls -id "$NORMALIZER_LOCK")"
+if (acquire_normalizer_lock); then exit 1; fi
+kill -KILL "$holder"
+wait "$holder" 2>/dev/null || :
+(acquire_normalizer_lock)
+[ "$(ls -id "$NORMALIZER_LOCK")" = "$inode" ]
 
 # A rejected atomic install must remove its exclusive stage inode.
 stage="$work_dir/failed-stage"

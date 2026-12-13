@@ -59,9 +59,9 @@ function sha256(content) {
 	return content == mock_yaml.content ? mock_yaml.sha256 : TEST_CANDIDATE;
 }
 
-function update_yaml(content, expected_hash, verified_path) {
+function update_yaml(content, expected_hash, verified_yaml) {
 	updated_content = content;
-	updated_path = verified_path;
+	updated_path = verified_yaml.path;
 	return expected_hash == mock_yaml.sha256
 		? { accepted: true }
 		: { error: 'unexpected revision' };
@@ -383,6 +383,13 @@ expect_config('DNS port 53 remains supported', HTTP + 'dns:\n  port: 53\n',
 	[ 3000 ], 53, 'http', null, 3000);
 expect_config('HTTP port 53 remains supported', 'http:\n  address: 0.0.0.0:53\n' + DNS,
 	[ 53 ], 53335, 'http', null, 53);
+expect_config('ambiguous DNS port is unavailable', HTTP + 'dns:\n  port: 053335\n',
+	[ 3000 ], null, 'http', null, 3000);
+expect_config('ambiguous HTTP port is unavailable', 'http:\n  address: 0.0.0.0:03000\n' + DNS,
+	[ 3000 ], 53335, null, null, null);
+expect_config('ambiguous HTTPS port is unavailable',
+	HTTP + DNS + replace(TLS, '1029', '0443') + '  force_https: true\n' + TLS_PATHS,
+	[ 3000, 443 ], 53335, null, null, null);
 expect_config('TLS file pair and configured domain', HTTP + DNS + TLS + TLS_PATHS,
 	[ 3000, 1029 ], 53335, 'https', 'router.example.com', 1029);
 expect_config('TLS embedded material', HTTP + DNS + TLS +
@@ -418,7 +425,8 @@ expect_config('IPv6 HTTP bind uses LuCI host', 'http:\n  address: "[::]:3000"\n'
 if (valid_port('1') !== 1 || valid_port('53') !== 53 ||
 	valid_port('65535') !== 65535 || valid_port('0') != null ||
 	valid_port('65536') != null || valid_port('-1') != null ||
-	valid_port('53x') != null)
+	valid_port('53x') != null || valid_port('053335') != null ||
+	valid_port('00053') != null || valid_port('0443') != null)
 	fail('shared port validation', 'port bounds or port 53 support changed');
 print('ok - shared port validation preserves port 53\n');
 expect_config('duplicate DNS section stays ambiguous', HTTP + DNS + 'dns: # duplicate\n  port: 5353\n',

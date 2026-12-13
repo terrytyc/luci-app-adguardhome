@@ -1,0 +1,243 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: Apache-2.0
+# Install both real release artifacts with OpenWrt's APK, then exercise its
+# own rpcd, uhttpd, procd, ujail, BusyBox and rsync in a private root.
+set -Eeuo pipefail
+[[ $# == 2 && $EUID == 0 ]] || {
+	printf 'usage (as root): %s RUNTIME REAL_APKS\n' "$0" >&2
+	exit 1
+}
+runtime=$1
+apk=$runtime/apk/sbin/apk.static
+shopt -s nullglob
+main=("$2"/luci-app-adguardhome-*.apk)
+locale=("$2"/luci-i18n-adguardhome-zh-cn-*.apk)
+[[ -x $apk && ${#main[@]} == 1 && ${#locale[@]} == 1 ]] || {
+	echo 'Expected the pinned runtime and a single release APK pair' >&2
+	exit 1
+}
+root=$(mktemp -d /tmp/adguardhome-target.XXXXXX)
+trap 'rm -rf -- "$root"' EXIT
+tar -xpzf "$runtime/rootfs.tar.gz" -C "$root"
+mkdir "$root"/{.oldroot,test}
+# Give each pinned dependency its repository filename. Only the release
+# packages are requested below, so the solver must select the dependencies.
+for source in "$runtime"/{adguardhome,digest,flock,rsync,libacl,libattr,libpopt0}.apk; do
+	name=$("$apk" adbdump --format yaml "$source" | awk '
+		/^  name: / { name=$2 }
+		/^  version: / { version=$2 }
+		END { print name "-" version }')
+	[[ $name =~ ^[a-z0-9.-]+-[0-9A-Za-z.+_~-]+$ ]]
+	cp "$source" "$root/test/$name.apk"
+done
+cp "${main[0]}" "${locale[0]}" "$root/test/"
+"$apk" mkndx --allow-untrusted --output "$root/test/packages.adb" "$root/test/"*.apk
+for device in null:3 zero:5 random:8 urandom:9; do
+	mknod -m 0666 "$root/dev/${device%:*}" c 1 "${device#*:}"
+done
+
+cat >"$root/test/run" <<'DRIVER'
+#!/bin/sh
+set -eu
+set -o pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+fail() {
+	printf 'FAIL: %s\n' "$*" >&2
+	cat /tmp/*.log >&2 || true
+	logread -e '^AdGuardHome' | tail -20 >&2 || true
+	exit 1
+}
+wait_for() {
+	local attempts=10
+	while ! ubus list "$1" 2>/dev/null | grep -qx "$1"; do
+		attempts=$((attempts - 1))
+		[ "$attempts" -gt 0 ] || fail "Missing ubus object $1"
+		sleep 1
+	done
+}
+
+ip link set lo up
+ubusd >/tmp/ubusd.log 2>&1 &
+procd -S >/tmp/procd.log 2>&1 &
+supervisor=$!
+wait_for service
+logd >/tmp/logd.log 2>&1 &
+secret=$(uhttpd -m agh-test)
+cat >>/etc/config/rpcd <<EOF
+
+config login
+	option username 'agh-read'
+	option password '$secret'
+	list read 'luci-app-adguardhome'
+
+config login
+	option username 'agh-write'
+	option password '$secret'
+	list read 'luci-app-adguardhome'
+	list write 'luci-app-adguardhome'
+EOF
+/etc/init.d/rpcd start
+wait_for session
+apk --allow-untrusted --network=no --repositories-file /dev/null \
+	--repository /test/packages.adb --sync=no add \
+	luci-app-adguardhome luci-i18n-adguardhome-zh-cn >/tmp/apk.log 2>&1 ||
+	fail 'Target APK dependency resolution or install failed'
+if grep -Eq 'exited with error|^ERROR:' /tmp/apk.log; then fail 'APK hook failed'; fi
+/etc/init.d/AdGuardHome install_check || fail 'Post-install check failed'
+wait_for luci.adguardhome
+rpc_pid=$(pidof rpcd)
+version=$(cat /usr/share/luci-app-adguardhome/version)
+[ -n "$version" ] && [ -d "/proc/$rpc_pid/fd" ] || fail 'Expected one rpcd'
+echo "ok - target package solver and install hooks loaded release $version"
+
+# Direct root ubus calls bypass session ACLs. Log in via the real JSON-RPC
+# gateway with two isolated accounts that have only the packaged grants.
+uhttpd -f -p 127.0.0.1:8080 -h /www -u /ubus >/tmp/uhttpd.log 2>&1 &
+sleep 1
+call() {
+	local request
+	request=$(printf '{"jsonrpc":"2.0","id":1,"method":"call","params":["%s","%s","%s",%s]}' "$1" "$2" "$3" "$4")
+	wget -Y off -T 8 -q -O - --header='Content-Type: application/json' \
+		--post-data="$request" http://127.0.0.1:8080/ubus
+}
+guest=00000000000000000000000000000000
+login() {
+	call "$guest" session login "{\"username\":\"$1\",\"password\":\"agh-test\"}" |
+		jsonfilter -e '@.result[1].ubus_rpc_session'
+}
+reader=$(login agh-read)
+writer=$(login agh-write)
+[ "${#reader}" = 32 ] && [ "${#writer}" = 32 ] && [ "$reader" != "$writer" ] ||
+	fail 'Session login failed'
+denied() {
+	[ "$(call "$1" luci.adguardhome "$2" '{}' | jsonfilter -e '@.error.code')" = -32002 ] ||
+		fail "Expected access denied for $2"
+}
+denied "$guest" get_overview
+for method in get_yaml get_credentials set_settings get_settings_update memory_writeback; do
+	denied "$reader" "$method"
+done
+[ "$(call "$reader" luci.adguardhome get_overview '{}' | jsonfilter -e '@.result[1].config.dns_port')" = 53335 ] ||
+	fail 'Read-only overview failed'
+[ "$(call "$writer" luci.adguardhome get_yaml '{}' | jsonfilter -e '@.result[1].path')" = /etc/AdGuardHome/AdGuardHome.yaml ] ||
+	fail 'Write-authorized YAML read failed'
+echo 'ok - uhttpd enforces guest, read-only and writer session ACLs'
+
+# Stall the actual service lookup. The other three methods must complete
+# while the deferred overview is pending, with the same rpcd still running.
+logger -t AdGuardHome rpcd-target-probe
+check_reads() {
+	local reply
+	reply=$(ubus -t 2 call luci.adguardhome get_version)
+	[ "$(jsonfilter -s "$reply" -e '@.plugin_version')" = "$version" ] &&
+		jsonfilter -s "$reply" -e '@.version' | grep -q 'AdGuard Home' ||
+		fail 'Version probe failed'
+	reply=$(ubus -t 2 call luci.adguardhome get_log '{"source":"plugin","lines":100}')
+	jsonfilter -s "$reply" -e '@.log' | grep -q 'rpcd-target-probe' || fail 'Log probe failed'
+}
+kill -STOP "$supervisor"
+ubus -t 8 call luci.adguardhome get_overview >/tmp/stalled &
+pending=$!
+sleep 1
+ubus -t 1 call luci.adguardhome get_settings >/dev/null || fail 'Overview blocked rpcd'
+check_reads
+[ ! -s /tmp/stalled ] || fail 'Slow overview completed before independent reads'
+wait "$pending" || fail 'Overview did not bound the service lookup'
+[ -n "$(jsonfilter -i /tmp/stalled -e '@.error')" ] || fail 'Expected an overview timeout'
+kill -CONT "$supervisor"
+check_overview() {
+	[ "$(ubus -t 5 call luci.adguardhome get_overview | jsonfilter -e '@.config.dns_port')" = 53335 ] ||
+		fail 'Overview did not recover'
+}
+fd_count() {
+	set -- /proc/"$rpc_pid"/fd/*
+	[ -d "/proc/$rpc_pid/fd" ] && [ "$#" -gt 1 ] || fail 'rpcd restarted'
+	echo "$#"
+}
+check_overview
+before=$(fd_count)
+i=0
+while [ "$i" -lt 12 ]; do
+	check_reads
+	check_overview
+	i=$((i + 1))
+done
+sleep 1
+after=$(fd_count)
+[ "$after" -le "$before" ] || fail "rpcd descriptors grew from $before to $after"
+echo "ok - deferred overview timeout, concurrent reads and recovery, rpcd descriptors $before -> $after"
+
+# Confirm a real writer can submit and poll a settings transaction.
+revision=$(call "$reader" luci.adguardhome get_settings '{}' | jsonfilter -e '@.result[1].revision')
+change=$(printf '{"enabled":false,"work_dir":"/etc/AdGuardHome","verbose":true,"redirect":"none","run_from_memory":false,"memory_writeback_interval":60,"revision":"%s"}' "$revision")
+token=$(call "$writer" luci.adguardhome set_settings "$change" | jsonfilter -e '@.result[1].token')
+[ "${#token}" = 32 ] || fail 'Writer could not submit settings'
+i=0
+while [ "$i" -lt 15 ]; do
+	result=$(call "$writer" luci.adguardhome get_settings_update "{\"token\":\"$token\"}")
+	[ "$(jsonfilter -s "$result" -e '@.result[1].state')" != done ] || break
+	i=$((i + 1))
+	sleep 1
+done
+[ "$(jsonfilter -s "$result" -e '@.result[1].ok')" = true ] &&
+	[ "$(uci get adguardhome.config.verbose)" = 1 ] &&
+	[ "$(uci get adguardhome.luci.redirect)" = none ] || fail 'Settings did not commit'
+echo 'ok - writer session submitted and polled an actual settings update'
+
+# Exercise the exact target tools and dependency versions with RAM enabled.
+uci set adguardhome.config.enabled=1
+uci set adguardhome.luci.run_from_memory=1
+uci set adguardhome.luci.memory_writeback_interval=0
+uci commit adguardhome
+/etc/init.d/AdGuardHome start || fail 'RAM startup failed'
+/etc/init.d/AdGuardHome install_check || fail 'RAM service verification failed'
+status=$(ubus -t 5 call luci.adguardhome get_overview)
+[ "$(jsonfilter -s "$status" -e '@.status.running')" = true ] &&
+	[ "$(jsonfilter -s "$status" -e '@.status.memory_active')" = true ] ||
+	fail 'Target RPC did not report the running RAM service'
+file=/etc/AdGuardHome/data/test-writeback
+disk=/tmp/luci-app-adguardhome-memory/backing-data/test-writeback
+# Verify pending UCI cannot redirect the pressure check away from the live
+# data mount. Only the isolated namespace observes the simulated low RAM.
+printf 'MemTotal: 131072 kB\nMemAvailable: 512 kB\n' >/tmp/low-memory
+log=/etc/AdGuardHome/data/querylog.json
+echo probe >"$log.1"
+chown 853:853 "$log.1"
+uci set adguardhome.config.work_dir=/tmp/uncommitted
+mount -o bind /tmp/low-memory /proc/meminfo
+attempt=0
+while [ -e "$log.1" ] && [ "$attempt" -lt 42 ]; do
+	attempt=$((attempt + 1))
+	sleep 1
+done
+umount /proc/meminfo
+uci revert adguardhome.config.work_dir
+[ ! -e "$log.1" ] || fail 'Live query log guard missed low memory during pending UCI'
+echo 'ok - monitor relieved RAM pressure with an unrelated pending UCI change'
+echo live >"$file"
+chown 853:853 "$file"
+[ ! -e "$disk" ] || fail 'RAM write reached disk without a checkpoint'
+/etc/init.d/AdGuardHome memory_writeback || fail 'Target live write-back failed'
+[ "$(cat "$disk")" = live ] || fail 'Target live write-back lost content'
+echo stopped >"$file"
+/etc/init.d/AdGuardHome stop || fail 'Target stopped write-back failed'
+[ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = stopped ] ||
+	fail 'RAM data was not persisted and unmounted'
+echo 'TARGET_APK_OK install=real acl=guest,reader,writer rpcd=deferred ram=live,stopped'
+DRIVER
+
+# No host services, mounts or interfaces are visible to the installed scripts.
+timeout --kill-after=3s 120s unshare --mount --pid --net --fork --kill-child bash -ec '
+	mount --make-rprivate /
+	mount --bind "$1" "$1"
+	mount -t proc proc "$1/proc"
+	mount --bind "$1/dev/null" "$1/proc/kmsg"
+	mount -t tmpfs -o mode=1777 tmpfs "$1/tmp"
+	mkdir -p "$1/tmp/run/ubus" "$1/tmp/lock"
+	cd "$1"
+	pivot_root . .oldroot
+	cd /
+	umount -l /.oldroot
+	rmdir /.oldroot
+	exec /bin/sh /test/run
+' target-apk "$root"

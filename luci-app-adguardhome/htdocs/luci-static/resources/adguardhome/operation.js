@@ -19,6 +19,10 @@ return baseclass.extend({
 	_pageShowGuard: null,
 	_bfcacheReloading: false,
 
+	stylesheet() {
+		return L.resource('adguardhome/style.css') + '?v=77f549b388cc';
+	},
+
 	_installPageShowGuard() {
 		if (this._pageShowGuard != null)
 			return;

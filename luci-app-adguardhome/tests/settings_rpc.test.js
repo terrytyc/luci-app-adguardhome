@@ -173,7 +173,8 @@ for (const workDir of [ '/opt/dns-custom', '/srv/dns', '/dns', '/opt/ramdisk/dns
 	assert.ok(sandbox.api.settings_candidate(true, workDir, false, 'none', false, 60),
 		`${workDir}: persistent directories must not require a specific name or prefix`);
 }
-for (const workDir of [ '/', '/etc', '/opt/ram/dns', '/tmp/dns', '/srv/../dns' ]) {
+for (const workDir of [ '/', '/etc', '/opt/ram/dns', '/tmp/dns', '/srv/../dns',
+	'/usr/share/dns', '/etc/init.d/new', '/etc/config', '/root/.luci-app-adguardhome/jobs' ]) {
 	assert.equal(sandbox.api.settings_candidate(true, workDir, false, 'none', false, 60), null,
 		`${workDir}: unsafe or memory-backed directories must be rejected`);
 }
@@ -344,6 +345,21 @@ assert.ok(launchSandbox.update(true, fixture.workDir, false, fixture.redirect,
 	true, 120, expectedHash, false).error, 'a stale page revision is rejected before launching a worker');
 assert.equal(settingsSnapshots, 1);
 assert.equal(launchedArguments, null);
+
+// Legacy directories can be retained only to stop the existing instance.
+// The exemption is derived from the authoritative snapshot inside the RPC.
+const legacyWorkDir = '/usr/share/legacy-agh';
+launchSandbox.settings_candidate = sandbox.api.settings_candidate;
+launchSandbox.settings_snapshot = () => ({ ...snapshot, work_dir: legacyWorkDir });
+assert.equal(launchSandbox.update(false, legacyWorkDir, false, 'none',
+	false, 60, snapshot.revision, false).accepted, true);
+assert.equal(launchedArguments[2], legacyWorkDir);
+launchedArguments = null;
+for (const [ enabled, location ] of [ [ true, legacyWorkDir ], [ false, '/etc/config/other' ] ]) {
+	assert.equal(launchSandbox.update(enabled, location, false, 'none',
+		false, 60, snapshot.revision, false).error, 'Invalid settings');
+	assert.equal(launchedArguments, null);
+}
 
 launchSandbox.sha256 = sandbox.sha256;
 launchSandbox.valid_work_dir = sandbox.api.valid_work_dir;
@@ -647,6 +663,9 @@ function jobMetadata(name) {
 	};
 }
 const writeSandbox = {
+	int: Number,
+	sort: (array, compare) => array.sort(compare),
+	shift: array => array.shift(),
 	YAML_JOB_DIRECTORY: jobDirectory,
 	YAML_MAINTENANCE_MARKER: `${jobDirectory}/removing`,
 	YAML_JOB_STATE_LIMIT: 256,
@@ -709,7 +728,7 @@ vm.createContext(writeSandbox);
 vm.runInContext([
 	'yaml_job_path', 'root_private_directory', 'root_private_file', 'parse_yaml_job_state',
 	'write_yaml_job', 'write_new_yaml_job', 'replace_yaml_job',
-	'root_private_temporary_file', 'root_private_lock_file', 'read_yaml_job', 'read_yaml_job_file',
+	'root_private_temporary_file', 'root_private_lock_file', 'yaml_archive_entry', 'read_yaml_job', 'read_yaml_job_file',
 	'discard_yaml_job', 'yaml_stage_path', 'remove_yaml_stage', 'scan_yaml_jobs',
 	'mark_yaml_job_indeterminate', 'prepare_yaml_job', 'update_job_status',
 ].map(extractFunction).join('\n').replace(/for \(let (\w+) in (.+)\)/g, 'for (let $1 of $2)') +
@@ -843,16 +862,20 @@ for (const settings of [ false, true, 'writeback' ]) {
 		writeFixture.entries.set(jobPath, terminalState);
 		const completed = writeSandbox.api.update_job_status(token, settings);
 		assert.deepEqual(writeSandbox.api.update_job_status(token, settings), completed,
-			'the current result remains readable until the next submission');
+			'the current result remains readable after a repeated query');
 		const nextToken = '5'.repeat(32);
 		assert.equal(writeSandbox.api.prepare_yaml_job(
 			nextToken, candidateHash, '6'.repeat(64)).reused, false);
 		writeFixture.busy = true;
-		assert.match(writeSandbox.api.update_job_status(token, settings).error, /job is unavailable/,
-			'a new submission retires the previous completed task');
+		assert.deepEqual(writeSandbox.api.update_job_status(token, settings), completed,
+			'another submission must not hide the previous completed task while its worker holds the lock');
 		assert.equal(writeFixture.entries.has(jobPath), false);
+		assert.equal(writeFixture.entries.get(`${jobDirectory}/.done-1-${token}`), terminalState);
 		assert.match(writeFixture.entries.get(`${jobDirectory}/${nextToken}`), /^pending:/,
 			'querying an old token must preserve the current worker');
+		writeFixture.busy = false;
+		writeFixture.entries.set(`${jobDirectory}/${nextToken}`, terminal);
+		assert.deepEqual(writeSandbox.api.update_job_status(token, settings), completed);
 	}
 }
 
@@ -866,7 +889,7 @@ assert.equal(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, can
 	'an interrupted task must not block settings recovery while its disk is offline');
 assert.equal(writeFixture.entries.has(offlineStage), true,
 	'offline cleanup must not remove a same-named file in the underlying filesystem');
-assert.equal(writeFixture.entries.has(jobPath), false, 'only the new task result is retained');
+assert.equal(writeFixture.entries.get(`${jobDirectory}/.done-1-${token}`), terminal);
 for (const retained of [ 1, 15, 16 ]) {
 	resetWrites();
 	writeFixture.entries.set(activeYaml, 'active YAML must survive');
@@ -881,8 +904,34 @@ for (const retained of [ 1, 15, 16 ]) {
 	assert.equal(writeFixture.entries.get(activeYaml), 'active YAML must survive');
 	for (const oldToken of oldTokens)
 		assert.equal(writeFixture.entries.has(`${jobDirectory}/${oldToken}`), false,
-			'the next submission removes completed records, including results retained by older versions');
+			'the next submission must archive completed records retained by older versions');
+	assert.equal(writeSandbox.api.scan_yaml_jobs(true).archived.length, Math.min(retained, 8));
 }
+
+resetWrites();
+writeFixture.entries.set(jobPath, terminal);
+writeFixture.failure = 'flush';
+assert.ok(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash).error);
+assert.equal(writeSandbox.api.update_job_status(token, false).indeterminate, true,
+	'failure to create a new pending record must not lose the previous result');
+writeFixture.failure = '';
+assert.ok(writeSandbox.api.prepare_yaml_job(token, expectedHash, candidateHash).error,
+	'a reused token must not shadow its own archive');
+writeFixture.entries.set(`${jobDirectory}/.done-1-${token}`, pending);
+assert.match(writeSandbox.api.update_job_status(token, false).error, /unavailable/,
+	'archives can never promote pending or running records to completed jobs');
+
+resetWrites();
+for (let index = 1; index <= 12; index++) {
+	const next = index.toString(16).repeat(32);
+	assert.equal(writeSandbox.api.prepare_yaml_job(next, expectedHash, candidateHash).reused, false);
+	assert.equal(writeSandbox.api.replace_yaml_job(next, terminal), true);
+	assert.equal(writeFixture.entries.size, Math.min(9, index));
+	writeFixture.entries = new Map([ ...writeFixture.entries ].reverse());
+	for (let old = Math.max(1, index - 8); old < index; old++)
+		assert.equal(writeSandbox.api.update_job_status(old.toString(16).repeat(32), false).state, 'done');
+}
+assert.match(writeSandbox.api.update_job_status('1'.repeat(32), false).error, /unavailable/);
 
 resetWrites();
 writeFixture.entries.set(jobPath, terminal);

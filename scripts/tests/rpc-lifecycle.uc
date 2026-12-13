@@ -50,8 +50,9 @@ for (let mode in ['success', 'failure', 'success', 'exit', 'success', 'handoff']
 	check(!!result.indeterminate == (mode == 'exit'), `${mode}: incorrect recovery`);
 	check(sprintf('%J', call('get_settings_update', { token: submit.token })) == sprintf('%J', result),
 		'The current completed result must remain readable');
-	if (previous) check(!!call('get_settings_update', { token: previous }).error, 'Previous result was retained');
-	check(length(lsdir(JOBS)) == 2, 'Expected only the current result and lock');
+	if (previous) check(call('get_settings_update', { token: previous }).state == 'done',
+		'A second submission hid the previous terminal result');
+	check(length(lsdir(JOBS)) <= 10, 'Too many archived results');
 	check(length(lsdir('/proc/self/fd')) == descriptors, `${mode}: leaked descriptor`);
 	previous = submit.token;
 }
@@ -84,4 +85,4 @@ uci.commit('adguardhome');
 uci.unload('adguardhome');
 check(!!call('set_yaml', { content: yaml.content, sha256: yaml.sha256, verified_path: yaml.path }).error,
 	'The public YAML method bypassed configured-path validation');
-printf('RPC_LIFECYCLE_OK tasks=9 force=validated handoff=running records=1 descriptors=stable\n');
+printf('RPC_LIFECYCLE_OK tasks=9 force=validated handoff=running records=bounded descriptors=stable\n');

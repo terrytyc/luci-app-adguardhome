@@ -26,6 +26,7 @@ function loadLogView(handler) {
 	const successes = [];
 	const scope = { attach: node => node };
 	const operation = {
+		stylesheet: () => 'adguardhome/style.css?v=mock',
 		createPageScope: () => scope,
 		isPageActive: () => true,
 		isPageInactiveError: error => error?.pageInactive === true,
@@ -96,7 +97,7 @@ async function testLogPresentation() {
 	const view = state.definition;
 	const root = view.render(await view.load());
 	assert.equal(root.attrs.class, 'adguardhome-view');
-	assert.equal(root.children[0].attrs.href, 'adguardhome/style.css');
+	assert.equal(root.children[0].attrs.href, 'adguardhome/style.css?v=mock');
 	const toolbar = root.children[3].children[0];
 	assert.equal(toolbar.attrs.class, 'adguardhome-actions adguardhome-log-toolbar');
 	const wrapLabel = toolbar.children[1];

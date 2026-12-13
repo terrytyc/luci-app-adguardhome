@@ -137,7 +137,7 @@ return view.extend({
 		}
 
 		const root = E('div', { class: 'adguardhome-view' }, [
-			E('link', { rel: 'stylesheet', href: L.resource('adguardhome/style.css') }),
+			E('link', { rel: 'stylesheet', href: operation.stylesheet() }),
 			E('h2', {}, _('AdGuard Home')),
 			E('div', { class: 'cbi-map-descr' },
 				_('View recent core and plugin messages from the system log. The newest entries are shown first, and this page is read-only.')),

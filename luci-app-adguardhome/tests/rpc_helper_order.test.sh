@@ -47,7 +47,7 @@ function replace_yaml_job(token, content) { result = content; return true; }
 function close_yaml_job_lock(lock) { closed = !!lock.file; return true; }
 UCODE
 	awk '
-		/^function (same_inode|yaml_job_path|parse_yaml_job_state|read_yaml_job|read_yaml_job_file|yaml_stage_path|remove_yaml_stage|finish_settings_process)\(/ { capture = 1 }
+		/^function (same_inode|yaml_job_path|parse_yaml_job_state|yaml_archive_entry|read_yaml_job|read_yaml_job_file|yaml_stage_path|remove_yaml_stage|finish_settings_process)\(/ { capture = 1 }
 		capture { print }
 		capture && /^}/ { capture = 0 }
 	' "$source_file" >> "$test_file"

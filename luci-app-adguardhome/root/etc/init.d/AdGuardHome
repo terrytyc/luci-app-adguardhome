@@ -30,6 +30,8 @@ MAX_UCI_CONFIG_SIZE=1048576
 # Linux permits 4095 pathname bytes; reserve the 55-byte LuCI stage suffix.
 MAX_WORK_DIR_LENGTH=4040
 MAX_WORK_DIR_COMPONENT_LENGTH=255
+# v4 has 148 literal bytes, one work directory and six unsigned 64-bit fields.
+MAX_MEMORY_STATE_LENGTH=$((MAX_WORK_DIR_LENGTH + 148 + 6 * 20))
 MANAGED_JAIL_OPTION="managed_jail_mount"
 MANAGED_TLS_FINGERPRINT="managed_tls_fingerprint"
 MANAGED_DNSMASQ_UPSTREAM="managed_dnsmasq_upstream"
@@ -57,7 +59,7 @@ MEMORY_WRITEBACK_MAX_MINUTES=10080
 
 INTEGRATION_LOCK="/var/lock/AdGuardHome-integration.lock"
 NORMALIZER_RUNTIME_DIR="/var/run/luci-app-adguardhome"
-NORMALIZER_LOCK="${NORMALIZER_RUNTIME_DIR}/normalizer.lock"
+NORMALIZER_LOCK="${NORMALIZER_RUNTIME_DIR}/normalizer.flock"
 YAML_JOB_RUNTIME_DIR="/var/run/luci-app-adguardhome-yaml"
 MONITOR_INTERVAL=30
 # First boot can download and compile the packaged default filters before the
@@ -444,9 +446,64 @@ validate_work_dir_mount_dependency() (
 	}
 )
 
+validate_dedicated_work_dir() {
+	local directory="$1" entry name has_config=0 has_certificate=0
+	# The official service recursively changes ownership before entering its
+	# jail. Reject system trees even if empty, and do not adopt a shared folder.
+	case "$directory/" in
+		/bin/*|/boot/*|/dev/*|/lib/*|/lib64/*|/overlay/*|/proc/*|/rom/*|/sbin/*|/sys/*|/usr/*|\
+		/etc/config/*|/etc/init.d/*|/etc/rc.d/*|/etc/uci-defaults/*|/etc/ssl/*|/etc/acme/*|\
+		/etc/apk/*|/etc/hotplug.d/*|/root/.luci-app-adguardhome/*)
+			log_error "Refusing system work directory: $directory"
+			return 1 ;;
+	esac
+	[ ! -L "$directory" ] || return 1
+	[ -e "$directory" ] || return 0
+	[ -d "$directory" ] || return 1
+	for entry in "$directory"/* "$directory"/.[!.]* "$directory"/..?*; do
+		[ ! -L "$entry" ] || return 1
+		[ -e "$entry" ] || continue
+		name="${entry##*/}"
+		case "$name" in
+			data) [ -d "$entry" ] && continue ;;
+			AdGuardHome.yaml|adguardhome.yaml)
+				[ -f "$entry" ] && has_config=1 && continue ;;
+			*.crt|*.key|*.pem)
+				[ -f "$entry" ] && has_certificate=1 && continue ;;
+			AdGuardHome.yaml.apk-new|AdGuardHome.yaml.bak|AdGuardHome.yaml.old|AdGuardHome.yaml.luci-*)
+				[ -f "$entry" ] && continue ;;
+			.luci-install.??????)
+				# Only the defaults script owns this private directory. Never
+				# hand a retained failed-install backup to the official service.
+				[ "${2:-}" = install ] && root_private_directory "$entry" && continue ;;
+			*.yaml|*.yml)
+				# A previously configured official instance may use a different
+				# filename in its workdir. Require its configuration structure.
+				[ -f "$entry" ] && [ "$(wc -c <"$entry")" -le "$MAX_YAML_SIZE" ] &&
+					grep -q '^schema_version:' "$entry" && grep -q '^dns:' "$entry" &&
+					has_config=1 && continue ;;
+		esac
+		log_error "Choose a dedicated AdGuard Home work directory. Unrelated entry in $directory"
+		return 1
+	done
+	# The service must never inherit a shared certificate directory merely
+	# because the files have the same extensions as its own TLS material.
+	if [ "$has_certificate:$has_config" = 1:0 ]; then
+		log_error "Refusing a certificate directory without an AdGuard Home configuration: $directory"
+		return 1
+	fi
+}
+
 check_work_dir() {
+	if [ "${2:-}" = volatile ]; then
+		# A missing external mount below /tmp is not a volatile installation.
+		validate_work_dir_mount_dependency "$1" &&
+			! validate_managed_work_dir_namespace "$1"
+		return
+	fi
 	[ "$#" = 1 ] && validate_managed_work_dir_namespace "$1" &&
-		validate_work_dir_mount_dependency "$1"
+		validate_work_dir_mount_dependency "$1" &&
+		validate_dedicated_work_dir "$1" install
 }
 
 normalize_managed_config_file_persistent() {
@@ -548,7 +605,7 @@ memory_private_state_file() {
 	[ "$mode" = "-rw-------" ] && [ "$links" = 1 ] &&
 		[ "$owner" = 0 ] && [ "$group" = 0 ] || return 1
 	case "$size" in ""|*[!0-9]*) return 1 ;; esac
-	[ "$size" -gt 0 ] && [ "$size" -le 1024 ]
+	[ "$size" -gt 0 ] && [ "$size" -le "$MAX_MEMORY_STATE_LENGTH" ]
 }
 
 # Status polling checks only the fixed layout, mount table and inode identities.
@@ -711,21 +768,20 @@ load_runtime_dns_port() {
 	fi
 }
 
-# Monitoring only needs these two scalars.  Scan both mappings once and emit
-# decimal output ports; optional/ambiguous HTTP is ignored as before.  Keep the
-# existing DNS awk-number conversion and HTTP shell-comparison semantics.
+# Read the same restricted block syntax on validation and during monitoring.
+# A zero-prefixed YAML integer can be octal to the core and decimal to awk.
 yaml_runtime_ports() {
 	awk '
 		function port_number(s) {
-			if (s !~ /^[0-9]+$/) return 0
-			sub(/^0+/, "", s)
-			if (s == "" || length(s) > 5) return 0
+			if (s !~ /^[1-9][0-9]*$/ || length(s) > 5) return 0
 			return (s + 0 <= 65535 ? s + 0 : 0)
 		}
 		/^[^[:space:]#][^:]*:/ {
 			section = ""
-			if ($0 ~ /^dns:[[:space:]]*($|#)/) section = "dns"
-			if ($0 ~ /^http:[[:space:]]*($|#)/) section = "http"
+			if ($0 ~ /^(dns|http|tls):[[:space:]]*($|#)/) {
+				section = $0; sub(/:.*/, "", section)
+			} else if ($0 ~ /^["\047]?(dns|http|tls|<<)["\047]?[[:space:]]*:/)
+				unsafe = 1
 			if (section != "") sections[section]++
 			next
 		}
@@ -737,6 +793,17 @@ yaml_runtime_ports() {
 			if (d != depth[section]) next
 			key = (section == "dns" ? "port" : "address")
 			value = substr($0, d + 1)
+			if (value ~ /^<<:/ || value ~ /^["\047](port|address|enabled|certificate_path|private_key_path|port_[a-z_]+)["\047][[:space:]]*:/)
+				unsafe = 1
+			if (section == "tls") {
+				if (value ~ /^port_(https|dns_over_tls|dns_over_quic|dnscrypt):/) {
+					sub(/^[^:]+:[[:space:]]*/, "", value)
+					sub(/[[:space:]]+#.*$/, "", value)
+					gsub(/[[:space:]]+$/, "", value)
+					if (value != "0" && !port_number(value)) unsafe = 1
+				}
+				next
+			}
 			if (value !~ ("^" key ":[[:space:]]*")) next
 			matches[section]++
 			sub("^" key ":[[:space:]]*", "", value)
@@ -749,13 +816,15 @@ yaml_runtime_ports() {
 		}
 		END {
 			port = port_number(result["dns"])
-			if (sections["dns"] != 1 || matches["dns"] != 1 || !port) exit 1
+			if (unsafe || sections["tls"] > 1 || sections["http"] > 1 ||
+			    matches["http"] > 1 || sections["dns"] != 1 || matches["dns"] != 1 || !port) exit 1
 			web = 0
 			if (sections["http"] == 1 && matches["http"] == 1 && result["http"] ~ /:/) {
 				value = result["http"]; sub(/^.*:/, "", value)
+				if (value ~ /^0[0-9]/) exit 1
 				web = port_number(value)
 			}
-			printf "%d %d\n", result["dns"] + 0, web
+			printf "%d %d\n", port, web
 		}' "$1"
 }
 
@@ -929,6 +998,7 @@ secure_config_inode() {
 ensure_config_file() {
 	local source directory candidate candidate_hash
 	validate_work_dir_mount_dependency "$work_dir" || return 1
+	validate_dedicated_work_dir "$work_dir" || return 1
 	if [ -L "$config_file" ]; then
 		log_error "The AdGuard Home configuration file must not be a symlink: ${config_file}"
 		return 1
@@ -1044,19 +1114,27 @@ uid853_mounted_tree_is_writable() {
 	[ -d "$tree" ] && [ ! -L "$tree" ] || return 1
 	path_is_exact_mountpoint "$tree" || return 1
 	tree_has_no_nested_mounts "$tree" || return 1
-	# The root mount is expected; reject special nodes and foreign ownership
-	# inside it while allowing find to remain on that mounted filesystem.
+	# BusyBox find lacks -links and -writable. Batch numeric metadata using
+	# quoted file names so a newline cannot forge a record. The service owns
+	# every entry, so only its owner bits grant access. An in-place update of
+	# a hard-linked regular file would also change the other name.
 	# shellcheck disable=SC2016
 	run_bounded 30 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHMountedDataScan -x /bin/sh -- -c '
 			set -o pipefail
-			found="$(/usr/bin/find "$1" -xdev \( \
-				! -type f ! -type d -o \
-				! -user "$2" -o ! -group "$3" \) -print 2>/dev/null |
-				/usr/bin/head -n 1)" || exit 1
-			[ -z "$found" ] && [ -w "$1" ] && [ -x "$1" ]
-		' sh "$tree" "$ADGUARD_UID" "$ADGUARD_GID" >/dev/null 2>&1 || return 1
+			[ -w "$1" ] && [ -x "$1" ] || exit 1
+			export LC_ALL=C
+			/usr/bin/find "$1" -xdev -print0 |
+				xargs -0 -r -n 128 ls -ldnQ |
+				awk -v uid="$2" -v gid="$3" "$4"
+		' sh "$tree" "$ADGUARD_UID" "$ADGUARD_GID" '
+			$3 != uid || $4 != gid { exit 1 }
+			$1 ~ /^drwx/ { next }
+			$1 ~ /^-rw/ && $2 == 1 { next }
+			{ exit 1 }
+			END { if (!NR) exit 1 }
+		' >/dev/null 2>&1 || return 1
 	tree_has_no_nested_mounts "$tree"
 }
 
@@ -1123,7 +1201,7 @@ memory_activate_data_bindings() {
 	[ -d "$MEMORY_DATA_DIR" ] && [ ! -L "$MEMORY_DATA_DIR" ] &&
 		uid853_tree_is_plain "$MEMORY_DATA_DIR" || return 1
 	[ -d "$target" ] && [ ! -L "$target" ] &&
-		uid853_tree_is_plain "$target" || return 1
+		tree_is_mount_free "$target" || return 1
 	[ ! -e "$MEMORY_BACKING_DATA_MOUNT" ] &&
 		[ ! -L "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
 	mkdir -m 0700 "$MEMORY_BACKING_DATA_MOUNT" || return 1
@@ -1134,7 +1212,8 @@ memory_activate_data_bindings() {
 	if ! /bin/mount -o bind "$target" "$MEMORY_BACKING_DATA_MOUNT" ||
 	   ! path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT" ||
 	   ! [ "$MEMORY_BACKING_DATA_MOUNT" -ef "$target" ] ||
-	   ! tree_has_no_nested_mounts "$MEMORY_BACKING_DATA_MOUNT"; then
+	   ! uid853_mounted_tree_is_writable "$MEMORY_BACKING_DATA_MOUNT"; then
+		log_error "Cannot verify writable, service-owned, single-link backing data for RAM mode"
 		/bin/umount "$MEMORY_BACKING_DATA_MOUNT" >/dev/null 2>&1 || true
 		rmdir "$MEMORY_BACKING_DATA_MOUNT" 2>/dev/null || true
 		return 1
@@ -1306,7 +1385,7 @@ memory_discard_incomplete_runtime_locked() {
 				EOF
 				[ "$mode:$links:$owner:$group" = "-rw-------:1:0:0" ] || return 1
 				case "$size" in ""|*[!0-9]*) return 1 ;; esac
-				[ "$size" -le 1024 ] 2>/dev/null || return 1
+			[ "$size" -le "$MAX_MEMORY_STATE_LENGTH" ] 2>/dev/null || return 1
 				rm -f "$entry" || return 1
 				;;
 			*) return 1 ;;
@@ -1359,16 +1438,35 @@ root_held_tree_is_plain() {
 }
 
 memory_source_size_kib() (
-	local data_dir="${persistent_work_dir}/data" data_size=0 data_fd
+	local data_dir="${persistent_work_dir}/data" data_size=0 data_fd logical page
 	if [ -e "$data_dir" ] || [ -L "$data_dir" ]; then
 		[ -d "$data_dir" ] && [ ! -L "$data_dir" ] || return 1
 		exec 8<"$data_dir" || return 1
 		data_fd=/proc/self/fd/8
-		root_held_tree_is_plain "$data_fd" "$data_dir" || return 1
+		tree_is_mount_free "$data_dir" || return 1
+		# A sparse or compressed file can expand to its full length in tmpfs.
+		# Fall back to a conservative 64 KiB page if smaps is not compiled in.
+		page="$(awk '$1 == "KernelPageSize:" { print $2; exit }' \
+			/proc/self/smaps 2>/dev/null)" || page=""
+		case "$page" in 4|8|16|32|64) ;; *) page=64 ;; esac
+		# shellcheck disable=SC2016
+		logical="$(run_bounded 30 2 /bin/sh -c '
+			set -o pipefail
+			export LC_ALL=C
+			/usr/bin/find "$1" -xdev -type f -print0 |
+				xargs -0 -r -n 128 ls -ldnQ |
+				awk -v page="$2" "$3"
+		' sh "${data_fd}/." "$page" '
+			$1 !~ /^-/ || $5 !~ /^[0-9]+$/ { exit 1 }
+			{ total += int(($5 + 1024 * page - 1) / (1024 * page)) * page }
+			END { printf "%.0f\n", total + 0 }
+		')" || return 1
+		case "$logical" in ""|*[!0-9]*) return 1 ;; esac
 		data_size="$(run_bounded 30 2 \
 			/usr/bin/du -sk "${data_fd}/." 2>/dev/null)" || return 1
 		data_size="${data_size%%[[:space:]]*}"
 		case "$data_size" in ""|*[!0-9]*) return 1 ;; esac
+		[ "$data_size" -ge "$logical" ] || data_size="$logical"
 		root_held_tree_is_plain "$data_fd" "$data_dir" || return 1
 	fi
 	printf '%s\n' "$data_size"
@@ -1394,10 +1492,16 @@ memory_capacity_available() {
 		log_error "Memory mode requires /tmp to be a tmpfs"
 		return 1
 	}
-	source_size="$(memory_source_size_kib)" || return 1
-	reserve=$((source_size / 2))
-	[ "$reserve" -ge "$MEMORY_MIN_TMP_RESERVE_KIB" ] ||
-		reserve="$MEMORY_MIN_TMP_RESERVE_KIB"
+	if [ "${1:-}" = copied ]; then
+		source_size=0
+		reserve="${MEMORY_COPY_RESERVE_KIB:-$MEMORY_MIN_TMP_RESERVE_KIB}"
+	else
+		source_size="$(memory_source_size_kib)" || return 1
+		reserve=$((source_size / 2))
+		[ "$reserve" -ge "$MEMORY_MIN_TMP_RESERVE_KIB" ] ||
+			reserve="$MEMORY_MIN_TMP_RESERVE_KIB"
+		MEMORY_COPY_RESERVE_KIB="$reserve"
+	fi
 	required=$((source_size + reserve))
 	tmp_available="$(df -Pk /tmp 2>/dev/null |
 		awk 'NR == 2 && $4 ~ /^[0-9]+$/ { print $4; exit }')" || return 1
@@ -1485,7 +1589,7 @@ memory_remove_active_tree() {
 }
 
 memory_prepare_runtime_locked() {
-	local data_source data_target
+	local data_source data_target MEMORY_COPY_RESERVE_KIB
 	[ "$MEMORY_ACTIVE" != 1 ] || return 0
 	[ "$memory_requested" = 1 ] || return 0
 	official_running && return 1
@@ -1526,7 +1630,8 @@ memory_prepare_runtime_locked() {
 				chown "${ADGUARD_UID}:${ADGUARD_GID}" "$data_target" || exit 1
 		fi
 		MEMORY_MOUNTS_SUSPENDED=1
-		chmod 0700 "$MEMORY_WORK_DIR" &&
+		memory_capacity_available copied &&
+			chmod 0700 "$MEMORY_WORK_DIR" &&
 			memory_active_layout_valid "$persistent_work_dir" &&
 			memory_activate_data_bindings "$persistent_work_dir" || exit 1
 		if [ "$restore_access" = 1 ]; then
@@ -1619,6 +1724,48 @@ memory_backing_identity() {
 	esac
 }
 
+# BusyBox may accept find -exec ... {} + without propagating child failures.
+# Feed NUL-delimited batches to one lowered, bounded pipeline. An error in
+# either the walk or any batch must reach the caller, including on empty input.
+memory_walk_data() {
+	local operation="$1" tree="$2" context="$3" body="$4"
+	shift 4
+	# shellcheck disable=SC2016
+	run_bounded 120 2 \
+		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
+		-n "$operation" -x /bin/sh -- -c '
+			set -o pipefail
+			tree="$1"; context="$2"; body="$3"; shift 3
+			/usr/bin/find "$tree" -xdev "$@" -print0 |
+				xargs -0 -r -n 128 /bin/sh -c "$body" sh "$tree" "$context"
+		' sh "$tree" "$context" "$body" "$@"
+}
+
+# Host bind identities alone cannot tell whether a separately restarted
+# official ujail still sees the RAM child mount. Keep a verified mismatch
+# sticky: stopping the writer must not authorize a later blind overwrite.
+memory_verify_running_mount() (
+	local supervisor="${1:-}" mismatch="${MEMORY_RUNTIME_DIR}/mount-mismatch"
+	[ "${MEMORY_ACTIVE:-0}" = 1 ] || exit 0
+	[ ! -e "$mismatch" ] && [ ! -L "$mismatch" ] || {
+		log_error "RAM write-back blocked after a core mount mismatch; check both data copies"
+		exit 1
+	}
+	if [ -z "$supervisor" ]; then
+		official_running || exit 0
+		supervisor="$(official_pid)" || exit 1
+	fi
+	case "$supervisor" in ""|*[!0-9]*) exit 1 ;; esac
+	# A starting or failing core may not yet have opened any sockets.
+	OFFICIAL_SOCKET_PIDS=""
+	official_socket_snapshot || [ -n "$OFFICIAL_SOCKET_PIDS" ] || exit 1
+	[ "$(official_pid)" = "$supervisor" ] || exit 1
+	official_memory_data_mount_visible && exit 0
+	memory_runtime_dir_valid && (umask 077; set -C; : >"$mismatch") || true
+	log_error "Official core is not using the RAM data mount; refusing to overwrite persistent data"
+	exit 1
+)
+
 # A scheduled or manual live write-back deliberately trades consistency for
 # availability.  The official core keeps using its RAM tree;
 # copy only new or changed files over the persistent data directory.
@@ -1629,11 +1776,12 @@ memory_copy_live_data_locked() (
 	local source="${MEMORY_WORK_DIR}/data" target="$MEMORY_BACKING_DATA_MOUNT"
 	local backing_fd=/proc/self/fd/9
 	local backing_device backing_inode core_pid="" require_live="${1:-1}"
+	local QUERYLOG_SKIP_RELATIVE="" QUERYLOG_SKIP_CURRENT=0 skip_dir
 	[ "$MEMORY_ACTIVE" = 1 ] || exit 2
 	[ -n "$MEMORY_BACKING_WORK_DIR" ] || exit 1
-	memory_state_load || exit 1
+	memory_state_load light || exit 1
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
-	# The full state load above scans source data once before this copy.
+	# AGHMemoryCheck below combines the full source scan and conflict check.
 	[ -d "$MEMORY_BACKING_WORK_DIR" ] &&
 		[ ! -L "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	exec 9<"$MEMORY_BACKING_WORK_DIR" || exit 1
@@ -1651,24 +1799,24 @@ memory_copy_live_data_locked() (
 		0)
 			official_running && exit 1
 			adguard_uid_process_exists && exit 1
+			memory_verify_running_mount || exit 1
 			;;
 		*) exit 1 ;;
 	esac
-
 	memory_bindings_valid "$MEMORY_BACKING_WORK_DIR" || exit 1
 	# Incremental write-back only overwrites changed paths and deliberately retains
 	# extra persistent files.  Never clear or replace the persistent data root.
 	uid853_mounted_tree_is_writable "$target" || exit 1
-	run_bounded 120 2 \
-		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
-		-n AGHMemoryCheck -x /usr/bin/find -- \
-		"$source" -xdev -mindepth 1 -exec /bin/sh -c '
+	# shellcheck disable=SC2016
+	memory_walk_data AGHMemoryCheck "$source" "$target" '
 			source="$1"
 			target="$2"
 			shift 2
 			for path do
 				relative="${path#"$source"/}"
 				[ "$relative" != "$path" ] || exit 1
+				[ ! -L "$path" ] || exit 1
+				[ -f "$path" ] || [ -d "$path" ] || exit 1
 				case "$relative" in
 					filters/.[0-9]*.txt[0-9]*)
 						name="${relative#filters/.}"
@@ -1677,8 +1825,7 @@ memory_copy_live_data_locked() (
 						;;
 				esac
 				destination="$target/$relative"
-				[ ! -L "$path" ] && [ ! -L "$destination" ] || exit 1
-				[ -f "$path" ] || [ -d "$path" ] || exit 1
+				[ ! -L "$destination" ] || exit 1
 				[ -e "$destination" ] || continue
 				if [ -d "$path" ]; then
 					[ -d "$destination" ] || exit 1
@@ -1686,13 +1833,28 @@ memory_copy_live_data_locked() (
 					[ -f "$destination" ] || exit 1
 				fi
 			done
-		' sh "$source" "$target" '{}' + || exit 1
+		' -mindepth 1 || {
+			[ "$require_live" = 0 ] && exit 3
+			exit 1
+		}
+	tree_is_mount_free "$MEMORY_WORK_DIR" || exit 1
+	[ -z "$core_pid" ] || memory_verify_running_mount "$core_pid" || exit 1
+	set --
+	querylog_before_writeback "$source" "$target" || exit 1
+	if [ -n "$QUERYLOG_SKIP_RELATIVE" ]; then
+		skip_dir="${QUERYLOG_SKIP_RELATIVE}/"
+		[ "$QUERYLOG_SKIP_RELATIVE" != . ] || skip_dir=""
+		set -- "--exclude=/${skip_dir}querylog.json.1"
+		[ "$QUERYLOG_SKIP_CURRENT" != 1 ] ||
+			set -- "$@" "--exclude=/${skip_dir}querylog.json"
+	fi
+	[ -z "$core_pid" ] || [ "$(official_pid)" = "$core_pid" ] || exit 1
 	# Local rsync defaults to whole-file copies; both flags are required to
 	# reuse unchanged blocks without rewriting them into a temporary file.
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHMemorySave -x /usr/bin/rsync -- \
-		-rtpc --inplace --no-whole-file --max-delete=0 \
+		-rtpc "$@" --inplace --no-whole-file --fsync --max-delete=0 \
 		--include='/filters/*/' \
 		--include='/filters/.*[!0-9]*.txt*' \
 		--include='/filters/.*.txt*[!0-9]*' \
@@ -1734,12 +1896,13 @@ memory_quarantine_stopped_conflicts_locked() (
 	# The authenticated trees contain only files and directories.  Move each
 	# conflicting destination aside on the same bind mount, so no old data is
 	# destroyed if the retry still fails.
-	run_bounded 120 2 /usr/bin/find "$source" -xdev -mindepth 1 \
-		-exec /bin/sh -c '
+	chown "${ADGUARD_UID}:${ADGUARD_GID}" "$quarantine" "$quarantine/items" || exit 1
+	# shellcheck disable=SC2016
+	memory_walk_data AGHDataQuarantine "$source" "$quarantine" '
 			source="$1"
-			target="$2"
-			quarantine="$3"
-			shift 3
+			quarantine="$2"
+			target="${quarantine%/*}"
+			shift 2
 			umask 077
 			for source_path do
 				relative="${source_path#"$source"/}"
@@ -1755,8 +1918,7 @@ memory_quarantine_stopped_conflicts_locked() (
 				mkdir -p "${item%/*}" && mv "$target_path" "$item" || exit 1
 				: >"$quarantine/.moved" || exit 1
 			done
-		' sh "$source" "$target" "$quarantine" '{}' + || scan_rc=$?
-	chown -R "${ADGUARD_UID}:${ADGUARD_GID}" "$quarantine" || exit 1
+		' -mindepth 1 || scan_rc=$?
 	uid853_mounted_tree_is_writable "$target" || exit 1
 	[ "$scan_rc" = 0 ] || exit 1
 	if [ ! -e "$quarantine/.moved" ]; then
@@ -1774,7 +1936,9 @@ memory_copy_stopped_data_locked() {
 	local copy_rc=0 quarantine_rc=0
 	memory_copy_live_data_locked 0 || copy_rc=$?
 	if [ "$copy_rc" != 0 ]; then
-		[ "$copy_rc" = 1 ] || return "$copy_rc"
+		# Only a failed source/target preflight can indicate a type conflict.
+		# Never move old files after an I/O, fsync or mount verification failure.
+		[ "$copy_rc" = 3 ] || return "$copy_rc"
 		memory_quarantine_stopped_conflicts_locked || quarantine_rc=$?
 		[ "$quarantine_rc" = 0 ] || return 1
 		memory_copy_live_data_locked 0 || return 1
@@ -1782,6 +1946,66 @@ memory_copy_stopped_data_locked() {
 	memory_prune_stopped_data_locked || return 1
 	# Successful callers may immediately unmount and remove the RAM tree.
 	memory_durability_barrier
+}
+
+# Accept the core's block-list form and build an exact set of decimal IDs.
+# An ambiguous key, list, scalar or local reference leaves every old rule
+# intact. Keep IDs as strings, including values larger than awk's exact ints.
+memory_collect_old_rules() {
+	local filters="$1/filters" config="$2/AdGuardHome.yaml"
+	[ -d "$filters" ] && [ ! -L "$filters" ] || return 0
+	# shellcheck disable=SC2016
+	run_bounded 120 2 \
+		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
+		-n AGHOldRules -x /bin/sh -- -c '
+			set -o pipefail
+			export LC_ALL=C
+			cd "$1" || exit 1
+			[ -f "$2" ] && [ ! -L "$2" ] && [ -r "$2" ] || exit 0
+			ids="$(dd if="$2" bs=4096 count=129 2>/dev/null | awk "$3")" || exit 0
+			[ -n "$ids" ] || exit 0
+			for path in [0-9]*.txt.old; do
+				id="${path%.txt.old}"
+				case "$id" in ""|*[!0-9]*) continue ;; esac
+				case "$ids" in *" $id "*) continue ;; esac
+				[ ! -e "$id.txt" ] && [ ! -L "$id.txt" ] || continue
+				[ ! -L "$path" ] && [ -f "$path" ] || exit 1
+				printf "%s\0" "$path" || exit 1
+			done | xargs -0 -r -n 128 rm -f
+		' sh "$filters" "$config" '
+			function fail() { invalid=1; exit 1 }
+			function finish() { if (item && !have_id) fail(); item=have_id=0 }
+			{ bytes += length($0)+1; if (bytes > 524288) fail(); sub(/\r$/, "") }
+			/^[ ]*(#|$)/ { next }
+			/^[^ ]/ {
+				finish()
+				if ($0 !~ /^[a-zA-Z_][a-zA-Z_0-9-]*:( |$)/) fail()
+				rules = ($1 == "filters:" || $1 == "whitelist_filters:")
+				if (rules) {
+					if (seen[$1]++ || $0 !~ /^[a-z_]+: *(\[\] *)?(#.*)?$/) fail()
+					found=1
+				}
+				next
+			}
+			!rules { next }
+			{
+				sub(/^ +/, "")
+				if (sub(/^- +/, "")) { finish(); item=1 }
+				if (!item || $0 !~ /^(id|url|name|enabled): +/) fail()
+				if ($1 == "url:" && ($0 ~ /[\\]/ || $0 ~ /\.txt\.old/ ||
+				    ($0 !~ /^url: +https?:\/\// && $0 ~ /[%!*&]/))) fail()
+				if ($1 != "id:") next
+				if (have_id++) fail()
+				sub(/^id: +/, ""); sub(/ +#.*/, ""); sub(/ +$/, "")
+				if ($0 !~ /^[1-9][0-9]*(_[0-9]+)*$/) fail()
+				gsub(/_/, "")
+				printf " %s", $0
+			}
+			END {
+				if (invalid || !found || (item && !have_id)) exit 1
+				printf " ."
+			}
+		'
 }
 
 # Once the stopped copy has succeeded, remove only persistent entries that no
@@ -1799,32 +2023,11 @@ memory_prune_stopped_data_locked() (
 	[ "$state_rc" = 0 ] || exit 1
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	uid853_mounted_tree_is_writable "$target" || exit 1
-	# Only collect generated old rules after a successful stopped copy.  Keep
-	# ambiguous/encoded references rather than interpreting YAML in shell.
-	run_bounded 120 2 \
-		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
-		-n AGHOldRules -x /usr/bin/find -- \
-		"$source" -xdev -maxdepth 2 -type f -name '*.txt.old' -exec /bin/sh -c '
-			filters="$1/filters"; config="$2/AdGuardHome.yaml"; shift 2
-			[ -f "$config" ] && [ ! -L "$config" ] && [ -r "$config" ] || exit 0
-			yaml="$(dd if="$config" bs=4096 count=129 2>/dev/null)" || exit 0
-			[ -n "$yaml" ] && [ "${#yaml}" -le 524288 ] || exit 0
-			case "$yaml" in *\\*|*%*|*\!*) exit 0 ;; esac
-			for path do
-				[ "${path%/*}" = "$filters" ] || continue
-				name="${path##*/}"; id="${name%.txt.old}"
-				case "$id" in ""|*[!0-9]*) continue ;; esac
-				case "$yaml" in *"$id"*) continue ;; esac
-				[ ! -e "$filters/$id.txt" ] || continue
-				[ ! -L "$path" ] && [ -f "$path" ] && rm -f "$path" || exit 1
-			done
-		' sh "$source" "$MEMORY_BACKING_WORK_DIR" '{}' + || exit 1
-	run_bounded 120 2 \
-		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
-		-n AGHDataPrune -x /usr/bin/find -- \
-		"$target" -xdev -depth -mindepth 1 -exec /bin/sh -c '
-			source="$1"
-			target="$2"
+	memory_collect_old_rules "$source" "$MEMORY_BACKING_WORK_DIR" || exit 1
+	# shellcheck disable=SC2016
+	memory_walk_data AGHDataPrune "$target" "$source" '
+			target="$1"
+			source="$2"
 			shift 2
 			for path do
 				relative="${path#"$target"/}"
@@ -1845,7 +2048,7 @@ memory_prune_stopped_data_locked() (
 					rm -f "$path"
 				fi || exit 1
 			done
-		' sh "$source" "$target" '{}' + || exit 1
+		' -depth -mindepth 1 || exit 1
 	memory_state_load light || exit 1
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	official_running && exit 1
@@ -1922,7 +2125,7 @@ snapshot_config_file() {
 
 check_core_config_file() {
 	local candidate="$1" expected_hash="$2" inherited_fd="$3" repair_tls="$4"
-	local validation_dir validation_work validation rc
+	local validation_dir validation_work validation rc ports validated_dns validated_http
 	[ -x "$CORE_BINARY" ] || {
 		log_error "AdGuard Home binary is missing: ${CORE_BINARY}"
 		return 1
@@ -1940,6 +2143,20 @@ check_core_config_file() {
 	}
 	if ! snapshot_config_file "$candidate" "$validation" \
 		"$expected_hash" "$inherited_fd"; then
+		rm -rf "$validation_dir"
+		return 1
+	fi
+	if ! ports="$(yaml_runtime_ports "$validation")"; then
+		log_error "Use block mappings for dns/http/tls and decimal ports without leading zeros"
+		rm -rf "$validation_dir"
+		return 1
+	fi
+	read -r validated_dns validated_http <<-EOF
+	$ports
+	EOF
+	if [ "$validated_dns" = "$validated_http" ] ||
+	   { [ "$validated_dns" = 53 ] && [ "${redirect_mode:-none}" != none ]; }; then
+		log_error "The selected DNS port conflicts with HTTP or DNS integration"
 		rm -rf "$validation_dir"
 		return 1
 	fi
@@ -1984,13 +2201,28 @@ check_core_config_file() {
 	# including while the official service is running.  A hard timeout bounds
 	# FIFOs or slow filesystem references in fields not interpreted above, and
 	# uid/gid 853 prevents the checker from reading root-only host files.
-	run_bounded 15 2 \
+	(umask 077; run_bounded 15 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHConfigCheck -x "$CORE_BINARY" -- \
 		--check-config --config "$validation" --work-dir "$validation_work" \
-		>/dev/null 2>&1
+		>"$validation_dir/check.log" 2>&1)
 	rc=$?
+	# Both supported core generations migrate before --check-config returns.
+	# Retry only their specific write failure in our read-only directory. A
+	# malformed submission must not interrupt a working resolver.
+	if [ "$rc" = 1 ] && grep -F 'writing new config:' "$validation_dir/check.log" |
+	   grep -F "$validation_dir/" | grep -q 'permission denied'; then
+		rc=3
+	elif [ "$rc" != 0 ]; then
+		rc=1
+	fi
 	rm -rf "$validation_dir" || return 1
+	# Publish the port only for a successful activation check. The core, TLS
+	# policy and DNS selector consumed the same held snapshot. Readiness still
+	# verifies the live (possibly canonicalized) YAML and listener below.
+	if [ "$rc" = 0 ] && [ "$repair_tls" = 1 ] && [ "$candidate" = "${config_file:-}" ]; then
+		dns_port="$validated_dns"
+	fi
 	return "$rc"
 }
 
@@ -1998,7 +2230,9 @@ check_core_config() {
 	# Only the root-owned snapshot is parsed while repairing access for an
 	# external ACME/certs key.  Staged RPC candidates never take that mutating
 	# path.
-	check_core_config_file "$config_file" "" "" 1 && return 0
+	local rc=0
+	check_core_config_file "$config_file" "" "" 1 || rc=$?
+	[ "$rc" = 3 ] || return "$rc"
 	migrate_active_config || return 1
 	check_core_config_file "$config_file" "" "" 1
 }
@@ -2044,7 +2278,21 @@ normalizer_lock_directory_is_private() {
 }
 
 normalizer_lock_is_private() {
-	root_private_directory "$NORMALIZER_LOCK" && ! path_contains_symlink "$NORMALIZER_LOCK"
+	root_private_file "$NORMALIZER_LOCK" && [ ! -s "$NORMALIZER_LOCK" ] &&
+		! path_contains_symlink "$NORMALIZER_LOCK"
+}
+
+acquire_normalizer_lock() {
+	normalizer_lock_directory_is_private || return 1
+	if [ ! -e "$NORMALIZER_LOCK" ] && [ ! -L "$NORMALIZER_LOCK" ]; then
+		(umask 077; set -C; : >"$NORMALIZER_LOCK") 2>/dev/null || true
+	fi
+	normalizer_lock_is_private && [ ! -e /proc/self/fd/186 ] || return 1
+	# Never unlink the lock. A killed owner releases the same inode the next
+	# normalizer will open, including after an interrupted package install.
+	exec 186>>"$NORMALIZER_LOCK" || return 1
+	/usr/bin/flock -n -x 186 &&
+		[ /proc/self/fd/186 -ef "$NORMALIZER_LOCK" ] && normalizer_lock_is_private
 }
 
 # The writable normalizer child may start only while uid 853 is otherwise
@@ -2099,7 +2347,7 @@ normalize_installer_config() (
 	local account_groups
 	# ash restores function locals before EXIT; the subshell isolates cleanup state.
 	normalizer_cleanup_candidate="$candidate"
-	normalizer_cleanup_directory="" normalizer_cleanup_replacement="" normalizer_cleanup_lock_held=0
+	normalizer_cleanup_directory="" normalizer_cleanup_replacement=""
 
 	cleanup_installer_normalizer() {
 		case "$normalizer_cleanup_replacement" in
@@ -2108,9 +2356,6 @@ normalize_installer_config() (
 		case "$normalizer_cleanup_directory" in
 			/tmp/AdGuardHome-normalize.??????) rm -rf "$normalizer_cleanup_directory" ;;
 		esac
-		if [ "$normalizer_cleanup_lock_held" = 1 ]; then
-			rmdir "$NORMALIZER_LOCK" >/dev/null 2>&1 || true
-		fi
 	}
 
 	root_private_config_source "$candidate" || exit 1
@@ -2122,15 +2367,8 @@ normalize_installer_config() (
 	[ "$(id -gn "$NORMALIZER_GROUP" 2>/dev/null)" = "$NORMALIZER_GROUP" ] || exit 1
 	account_groups="$(id -G "$ADGUARD_USER" 2>/dev/null)" || exit 1
 	case " $account_groups " in *" 0 "*) exit 1 ;; esac
-	normalizer_lock_directory_is_private || exit 1
+	acquire_normalizer_lock || exit 1
 	trap cleanup_installer_normalizer EXIT
-	# mkdir is the lock acquisition: it is atomic, nonblocking, and only the
-	# successful creator removes this exact directory on exit.  Unlike unlinking
-	# a flock file, this cannot split contenders across two locked inodes.
-	mkdir -m 0700 "$NORMALIZER_LOCK" || exit 1
-	normalizer_cleanup_lock_held=1
-	chown 0:0 "$NORMALIZER_LOCK" && chmod 0700 "$NORMALIZER_LOCK" || exit 1
-	normalizer_lock_is_private || exit 1
 	if adguard_uid_process_exists; then
 		log_error "Refusing installer normalization while uid ${ADGUARD_UID} is not quiescent"
 		exit 1
@@ -2307,7 +2545,8 @@ normalize_config() {
 
 restore_yaml_backup() {
 	local backup="$1"
-	install_config_candidate "$backup" "" ""
+	yaml_bound_target_matches || return 1
+	install_config_candidate "$backup" "$YAML_TARGET_REVISION" "$YAML_BACKUP_REVISION" ""
 }
 
 open_fd_hash() {
@@ -2327,6 +2566,7 @@ install_config_candidate_attempt() (
 	# noclobber makes the redirection an exclusive create.  Keep descriptor 9
 	# open through the pathname identity checks and atomic rename, so root never
 	# writes a stage pathname that uid 853 replaced with a symlink.
+	umask 077
 	set -C
 	exec 9>"$stage" || exit 1
 	set +C
@@ -2346,7 +2586,12 @@ install_config_candidate_attempt() (
 		current_hash="$(active_config_hash)" || exit 1
 		[ "$current_hash" = "$expected_active" ] || exit 1
 	fi
-	secure_config_inode "$fd_path" || exit 1
+	# RPC recovery may need to remove a migrated candidate after SIGKILL.
+	# Keep it root-private until the final activation rename.
+	case "${config_file##*/}" in
+		AdGuardHome.yaml.luci-*) chown 0:0 "$fd_path" && chmod 0600 "$fd_path" || exit 1 ;;
+		*) secure_config_inode "$fd_path" || exit 1 ;;
+	esac
 	[ -f "$stage" ] && [ ! -L "$stage" ] && [ "$fd_path" -ef "$stage" ] || exit 1
 	[ -z "$replacement_marker" ] || : >"$replacement_marker" || exit 1
 	mv "$stage" "$config_file" || exit 1
@@ -2373,7 +2618,12 @@ install_config_candidate() {
 		rm -f "$replacement_marker" || return 1
 	fi
 	while [ "$attempt" -lt 10 ]; do
-		stage="${config_file}.install.$$.$attempt"
+		# Updating a .luci-<token> candidate must stay within PATH_MAX even
+		# at the maximum workdir length. Use the ordinary YAML stage prefix.
+		case "${config_file##*/}" in
+			AdGuardHome.yaml.luci-*) stage="${config_file%/*}/AdGuardHome.yaml.install.$$.$attempt" ;;
+			*) stage="${config_file}.install.$$.$attempt" ;;
+		esac
 		if [ -e "$stage" ] || [ -L "$stage" ]; then
 			attempt=$((attempt + 1))
 			continue
@@ -3343,6 +3593,9 @@ settings_commit_persistent() {
 		*) return 1 ;;
 	esac
 	validate_managed_work_dir_namespace "$requested_work_dir" || return 1
+	if [ "$requested_enabled" = 1 ] || [ "$requested_work_dir" != "${persistent_work_dir:-}" ]; then
+		validate_dedicated_work_dir "$requested_work_dir" || return 1
+	fi
 	normalized_interval="$(normalize_memory_writeback_interval "$requested_interval")" || return 1
 	[ "$normalized_interval" = "$requested_interval" ] || return 1
 	uci_guard_no_delta "$OFFICIAL_CONFIG" || return 1
@@ -3785,7 +4038,7 @@ clear_recorded_integration_locked() {
 	clear_firewall_redirect
 }
 
-runtime_settings_match() {
+runtime_settings_match() (
 	local expected_port="$1" expected_mode="$2" expected_work_dir="$3"
 	# Readiness polling validates mount/state identities, not every data file.
 	# Copy/start/switch/removal entry points keep their full tree checks.
@@ -3795,7 +4048,7 @@ runtime_settings_match() {
 	[ "$dns_port" = "$expected_port" ] &&
 		[ "$redirect_mode" = "$expected_mode" ] &&
 		[ "$work_dir" = "$expected_work_dir" ]
-}
+)
 
 apply_integration_locked() {
 	local expected_port="$1" expected_mode="$2" expected_work_dir="$3" result=0
@@ -3958,6 +4211,7 @@ overview_status() (
 
 start_official_core() {
 	validate_work_dir_mount_dependency "$work_dir" || return 1
+	validate_dedicated_work_dir "$work_dir" || return 1
 	"$OFFICIAL_SERVICE" start >/dev/null 2>&1
 }
 
@@ -3966,7 +4220,7 @@ official_running() {
 }
 
 official_pid() {
-	ubus -S call service list '{"name":"adguardhome"}' 2>/dev/null |
+	ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
 		jsonfilter -e '@.adguardhome.instances[@.running=true].pid' 2>/dev/null |
 		{
 			local pid="" remainder
@@ -3978,12 +4232,13 @@ official_pid() {
 official_memory_data_mount_visible() {
 	local pid jail_data
 	[ "$MEMORY_ACTIVE" = 1 ] || return 0
+	[ -n "$OFFICIAL_SOCKET_PIDS" ] || return 1
 	for pid in $OFFICIAL_SOCKET_PIDS; do
 		jail_data="/proc/${pid}/root${MEMORY_BACKING_WORK_DIR}/data"
 		[ -d "$jail_data" ] && [ ! -L "$jail_data" ] &&
-			[ "$jail_data" -ef "$MEMORY_DATA_DIR" ] && return 0
+			[ "$jail_data" -ef "$MEMORY_DATA_DIR" ] || return 1
 	done
-	return 1
+	return 0
 }
 
 pid_is_supervised_descendant() {
@@ -4014,8 +4269,28 @@ pid_is_supervised_descendant() {
 # One listening check owns one short-lived snapshot, scoped by its subshell.
 # Reuse the running service, authenticated core PIDs and their FD inodes across
 # UDP/TCP/IPv4/IPv6 checks; the next poll always rebuilds all of them.
+socket_inodes() {
+	# One interpreter for the whole scan, without a process per descriptor.
+	# /proc/net prints IPv4 addresses as host-order words. EI_DATA gives
+	# the host endianness without also accepting the opposite address.
+	/usr/bin/ucode -e '
+		import { lsdir, readfile, readlink } from "fs";
+		let endian = ord(readfile("/proc/self/exe", 6), 5);
+		if (endian != 1 && endian != 2) exit(1);
+		print(endian == 1 ? "0100007F" : "7F000001");
+		for (let pid in ARGV) {
+			let dir = "/proc/" + pid + "/fd";
+			for (let fd in (lsdir(dir) || [])) {
+				let m = match(readlink(dir + "/" + fd) || "", /^socket:\[(\d+)\]$/);
+				if (m) print(" ", m[1]);
+			}
+		}
+		print("\n");
+	' -- "$@"
+}
+
 official_socket_snapshot() {
-	local supervisor pid executable fd link inode
+	local supervisor pid executable result
 	OFFICIAL_SOCKET_PIDS=""
 	OFFICIAL_SOCKET_INODES=" "
 	supervisor="$(official_pid)"
@@ -4031,17 +4306,13 @@ official_socket_snapshot() {
 		esac
 		[ -d "/proc/${pid}/fd" ] || continue
 		OFFICIAL_SOCKET_PIDS="${OFFICIAL_SOCKET_PIDS} ${pid}"
-		for fd in "/proc/${pid}/fd/"*; do
-			[ -S "$fd" ] || continue
-			link="$(readlink "$fd" 2>/dev/null)" || continue
-			case "$link" in socket:\[*\]) ;; *) continue ;; esac
-			inode="${link#socket:\[}"
-			inode="${inode%\]}"
-			case "$inode" in ""|*[!0-9]*) continue ;; esac
-			OFFICIAL_SOCKET_INODES="${OFFICIAL_SOCKET_INODES}${inode} "
-		done
 	done
-	[ -n "$OFFICIAL_SOCKET_PIDS" ] && [ "$OFFICIAL_SOCKET_INODES" != " " ]
+	[ -n "$OFFICIAL_SOCKET_PIDS" ] || return 1
+	# shellcheck disable=SC2086
+	result="$(socket_inodes $OFFICIAL_SOCKET_PIDS)" || return 1
+	case "$result" in "0100007F "*|"7F000001 "*) ;; *) return 1 ;; esac
+	OFFICIAL_LOOPBACK="${result%% *}"
+	OFFICIAL_SOCKET_INODES=" ${result#* } "
 }
 
 # A foreign listener must never trigger takeover.  Require an inode from the
@@ -4056,14 +4327,14 @@ official_owns_socket() {
 	esac
 	port_hex="$(printf '%04X' "$dns_port")" || return 1
 	for inode in $(awk -v wanted="$port_hex" -v mode="$address_mode" \
-		-v wanted_state="$expected_state" '
+		-v wanted_state="$expected_state" -v loopback="$OFFICIAL_LOOPBACK" '
 		NR > 1 {
 			split($2,a,":")
 			address=toupper(a[1])
 			if (toupper(a[2]) != wanted) next
 			if (toupper($4) != wanted_state) next
 			if (mode == "ipv4-loopback" &&
-			    address != "00000000" && address != "0100007F") next
+			    address != "00000000" && address != loopback) next
 			if (mode == "ipv4-wildcard" && address != "00000000") next
 			if (mode == "ipv6-wildcard" &&
 			    address != "00000000000000000000000000000000") next
@@ -4222,6 +4493,43 @@ held_config_hash() (
 	printf '%s\n' "$SNAPSHOT_CONFIG_HASH"
 )
 
+yaml_parent_identity() (
+	local directory="${1%/*}"
+	path_contains_symlink "$directory" && exit 1
+	validate_work_dir_mount_dependency "$directory" && memory_backing_identity "$directory" || exit 1
+	printf '%s:%s\n' "$MEMORY_IDENTITY_DEVICE" "$MEMORY_IDENTITY_INODE"
+)
+
+# Keep settings reads out of the transaction's scope, including signal paths.
+# An external workdir commit or a mount replacement invalidates the transaction.
+yaml_bound_target_matches() (
+	[ -n "${YAML_TARGET_PATH:-}" ] && [ "$config_file" = "$YAML_TARGET_PATH" ] &&
+		read_settings && [ "$config_file" = "$YAML_TARGET_PATH" ] &&
+		[ "$work_dir/AdGuardHome.yaml" = "$YAML_TARGET_PATH" ] &&
+		[ "$(yaml_parent_identity "$config_file")" = "$YAML_TARGET_PARENT" ]
+)
+
+# Upgrade only the held submission, after the uid-853 writer has stopped.
+# The RPC job retains the original candidate hash for deduplication. The new
+# stage is published with its own byte revision and re-opened by the caller.
+migrate_yaml_stage() (
+	local config_file="$1" submitted_hash="$2" descriptor="$3" candidate normalized_hash
+	if [ ! -e "$NORMALIZER_RUNTIME_DIR" ] && [ ! -L "$NORMALIZER_RUNTIME_DIR" ]; then
+		(umask 077; mkdir "$NORMALIZER_RUNTIME_DIR") || exit 1
+	fi
+	normalizer_lock_directory_is_private || exit 1
+	umask 077
+	migration_directory="$(mktemp -d /tmp/AdGuardHome-stage.XXXXXX)" || exit 1
+	trap 'rm -rf "$migration_directory"' EXIT
+	candidate="$migration_directory/AdGuardHome.yaml"
+	snapshot_config_file "$config_file" "$candidate" "$submitted_hash" "$descriptor" || exit 1
+	normalize_installer_config "$candidate" || exit 1
+	normalized_hash="$(yaml_file_hash "$candidate")" || exit 1
+	[ /proc/self/fd/"$descriptor" -ef "$config_file" ] || exit 1
+	install_config_candidate "$candidate" "$submitted_hash" "$normalized_hash" "" || exit 1
+	printf '%s\n' "$normalized_hash"
+)
+
 resume_core_and_dns() {
 	local started=0 runtime_fingerprint=""
 	if ! official_running; then
@@ -4246,16 +4554,23 @@ resume_yaml_runtime() {
 
 rollback_yaml_update() {
 	local backup="$1" was_running="$2"
-	clear_recorded_integration_locked >/dev/null 2>&1 || true
+	# Do not stop a listener still referenced by DNS, or replace a configuration
+	# whose current bytes cannot be attributed to this transaction.
+	[ -f "$backup" ] && [ ! -L "$backup" ] &&
+		[ "$(yaml_file_hash "$backup")" = "$YAML_BACKUP_REVISION" ] &&
+		yaml_bound_target_matches && [ "$(active_config_hash)" = "$YAML_TARGET_REVISION" ] ||
+		return 1
+	clear_recorded_integration_locked >/dev/null 2>&1 || return 1
 	if official_running; then
+		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
 		"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 		wait_for_core_stopped || return 1
 	fi
-	[ -f "$backup" ] && [ ! -L "$backup" ] || return 1
 	[ ! -L "$config_file" ] || return 1
 	restore_yaml_backup "$backup" || return 1
 	secure_active_config || return 1
 	load_settings || return 1
+	yaml_bound_target_matches || return 1
 	load_runtime_dns_port || return 1
 	sync_official_uci || return 1
 	if [ "$was_running:$service_enabled" = 1:1 ]; then
@@ -4276,7 +4591,11 @@ remove_yaml_backup() {
 }
 
 cleanup_yaml_update() {
-	[ -z "$YAML_STAGE_CLEANUP" ] || rm -f "$YAML_STAGE_CLEANUP"
+	[ -z "$YAML_STAGE_CLEANUP" ] || cleanup_yaml_job_stage "$YAML_STAGE_CLEANUP" "$YAML_STAGE_FD"
+	if [ "${YAML_MIGRATED_FD:-0}" = 1 ]; then
+		exec 184<&-
+		YAML_MIGRATED_FD=0
+	fi
 	[ -z "$YAML_BACKUP_CLEANUP" ] ||
 		remove_yaml_backup "$YAML_BACKUP_CLEANUP" >/dev/null 2>&1 || true
 }
@@ -4318,7 +4637,7 @@ abort_yaml_update() {
 	if [ "${YAML_INSTALLED:-0}" = 1 ] && [ -n "$YAML_BACKUP_CLEANUP" ]; then
 		attempt_yaml_rollback "$YAML_BACKUP_CLEANUP" "$YAML_WAS_RUNNING" || true
 	elif [ "${YAML_RUNTIME_PAUSED:-0}" = 1 ]; then
-		resume_yaml_runtime "$YAML_WAS_RUNNING" >/dev/null 2>&1 ||
+		yaml_bound_target_matches && resume_yaml_runtime "$YAML_WAS_RUNNING" >/dev/null 2>&1 ||
 			log_error "Unable to restore the interrupted YAML runtime"
 	fi
 	exit 1
@@ -4326,7 +4645,7 @@ abort_yaml_update() {
 
 resume_paused_yaml_runtime() {
 	YAML_UPDATE_RECOVERY=failed
-	if resume_yaml_runtime "$YAML_WAS_RUNNING"; then
+	if yaml_bound_target_matches && resume_yaml_runtime "$YAML_WAS_RUNNING"; then
 		YAML_RUNTIME_PAUSED=0
 		YAML_UPDATE_RECOVERY=restored
 		return 0
@@ -4344,12 +4663,19 @@ yaml_update_locked() {
 	local before_hash final_hash verify_hash held_hash fd_path
 	local committed_port committed_mode committed_work_dir committed_tls_mounts
 	local was_running=0 backup="" backup_directory="" runtime_fingerprint=""
+	local validation_rc=0 run_after_save=0
 	YAML_UPDATE_RECOVERY=""
 	load_settings || return 1
 	validate_work_dir_mount_dependency "${config_file%/*}" || return 2
 	validate_yaml_stage "$expected_hash" "$candidate_hash" "$stage" \
 		"$inherited_fd" || return 2
+	YAML_TARGET_PATH="$config_file"
+	YAML_TARGET_PARENT="$(yaml_parent_identity "$config_file")" || return 2
+	YAML_BACKUP_REVISION="$expected_hash"
+	YAML_TARGET_REVISION="$candidate_hash"
 	YAML_STAGE_CLEANUP="$stage"
+	YAML_STAGE_FD="$inherited_fd"
+	YAML_MIGRATED_FD=0
 	YAML_BACKUP_CLEANUP=""
 	YAML_INSTALLED=0
 	YAML_WAS_RUNNING=0
@@ -4359,11 +4685,16 @@ yaml_update_locked() {
 
 	before_hash="$(active_config_hash)" || return 2
 	[ "$before_hash" = "$expected_hash" ] || return 2
-	check_core_config_file "$stage" "$candidate_hash" "$inherited_fd" || {
+	check_core_config_file "$stage" "$candidate_hash" "$inherited_fd" "" || validation_rc=$?
+	if [ "$validation_rc" != 0 ] && [ "$validation_rc" != 3 ]; then
 		log_error "AdGuard Home rejected the staged LuCI YAML"
 		return 2
-	}
+	fi
+	yaml_bound_target_matches || return 2
 	official_running && was_running=1
+	# Saving credentials or YAML must not start a manually stopped core. Only
+	# an explicit settings Apply or start should construct a new RAM/monitor.
+	[ "$was_running:$service_enabled" != 1:1 ] || run_after_save=1
 	YAML_WAS_RUNNING="$was_running"
 	YAML_RUNTIME_PAUSED=1
 
@@ -4375,7 +4706,8 @@ yaml_update_locked() {
 		return 1
 	fi
 	if [ "$was_running" = 1 ]; then
-		if ! "$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || ! wait_for_core_stopped; then
+		if { [ "${MEMORY_ACTIVE:-0}" = 1 ] && ! memory_verify_running_mount; } ||
+		   ! "$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || ! wait_for_core_stopped; then
 			resume_paused_yaml_runtime >/dev/null 2>&1 ||
 				log_error "Unable to restore the YAML runtime after stop failed"
 			return 1
@@ -4386,10 +4718,35 @@ yaml_update_locked() {
 		return 1
 	}
 	if [ "$final_hash" != "$expected_hash" ] ||
+	   ! yaml_bound_target_matches ||
 	   ! validate_yaml_stage "$expected_hash" "$candidate_hash" "$stage" \
 		"$inherited_fd"; then
 		resume_paused_yaml_runtime >/dev/null 2>&1 || true
 		return 1
+	fi
+	if [ "$validation_rc" = 3 ]; then
+		if [ -e /proc/self/fd/184 ] ||
+		   ! candidate_hash="$(migrate_yaml_stage "$stage" "$candidate_hash" "$inherited_fd")" ||
+		   ! yaml_job_hash_valid "$candidate_hash"; then
+			log_error "Unable to migrate the submitted AdGuard Home YAML"
+			resume_paused_yaml_runtime >/dev/null 2>&1 || true
+			return 1
+		fi
+		# A redirection failure on a bare exec exits ash without resuming
+		# the paused resolver. Open on a compound command first.
+		if ! { exec 184<&183; } 183<"$stage"; then
+			resume_paused_yaml_runtime >/dev/null 2>&1 || true
+			return 1
+		fi
+		inherited_fd=184
+		YAML_STAGE_FD=184
+		YAML_MIGRATED_FD=1
+		YAML_TARGET_REVISION="$candidate_hash"
+		if ! validate_yaml_stage "$expected_hash" "$candidate_hash" "$stage" 184 ||
+		   ! check_core_config_file "$stage" "$candidate_hash" 184 ""; then
+			resume_paused_yaml_runtime >/dev/null 2>&1 || true
+			return 1
+		fi
 	fi
 	backup_directory="$(mktemp -d /tmp/AdGuardHome-yaml-backup.XXXXXX)" || {
 		resume_paused_yaml_runtime >/dev/null 2>&1 || true
@@ -4400,7 +4757,9 @@ yaml_update_locked() {
 	# Create the rollback image through the same bounded, lowered snapshot path
 	# and recheck its optimistic hash.  Never let root cp a replaceable active
 	# pathname after the core validation window.
-	snapshot_config_file "$config_file" "$backup" "$expected_hash" || {
+	snapshot_config_file "$config_file" "$backup" "$expected_hash" "" &&
+		yaml_bound_target_matches &&
+		validate_yaml_stage "$expected_hash" "$candidate_hash" "$stage" "$inherited_fd" || {
 		resume_paused_yaml_runtime >/dev/null 2>&1 || true
 		return 1
 	}
@@ -4420,9 +4779,12 @@ yaml_update_locked() {
 		return 1
 	fi
 
+	# The lowered checker may take seconds. An external UCI commit during
+	# validation must not be silently overwritten with our original location.
 	if ! secure_active_paths ||
 	   ! check_core_config_file "$config_file" "$candidate_hash" "$inherited_fd" 1 ||
-	   ! load_runtime_dns_port ||
+	   ! yaml_bound_target_matches ||
+	   [ "$(active_config_hash)" != "$candidate_hash" ] ||
 	   ! sync_official_uci; then
 		log_error "Unable to activate the LuCI YAML; restoring the previous file"
 		attempt_yaml_rollback "$backup" "$was_running" ||
@@ -4433,10 +4795,9 @@ yaml_update_locked() {
 	committed_mode="$redirect_mode"
 	committed_work_dir="$work_dir"
 	committed_tls_mounts="$TLS_DESIRED_MOUNTS"
-	if [ "$service_enabled" = 1 ]; then
+	if [ "$run_after_save" = 1 ]; then
 		if ! start_official_core ||
-		   ! wait_for_core_ready "$committed_port" "$committed_mode" "$committed_work_dir" ||
-		   ! apply_integration_locked "$committed_port" "$committed_mode" "$committed_work_dir"; then
+		   ! wait_for_core_ready "$committed_port" "$committed_mode" "$committed_work_dir"; then
 			log_error "The edited YAML failed at runtime; restoring the previous file"
 			attempt_yaml_rollback "$backup" "$was_running" ||
 				log_error "Failed to restore the previous YAML runtime"
@@ -4461,7 +4822,7 @@ yaml_update_locked() {
 			log_error "Failed to restore the previous YAML runtime"
 		return 1
 	}
-	if [ "$service_enabled" = 1 ]; then
+	if [ "$run_after_save" = 1 ]; then
 		# The official core owns the work directory as uid 853 and serializes a
 		# canonical YAML through an atomic rename when it starts.  That legitimate
 		# rewrite can change comments, formatting, the inode, and therefore the
@@ -4494,6 +4855,15 @@ yaml_update_locked() {
 				log_error "Failed to restore the previous YAML runtime"
 			return 1
 		fi
+		# A validated and stable canonical rewrite is now an allowed rollback
+		# revision. Do not take over DNS before proving the startup result.
+		YAML_TARGET_REVISION="$final_hash"
+		if ! yaml_bound_target_matches ||
+		   ! apply_integration_locked "$committed_port" "$committed_mode" "$committed_work_dir"; then
+			attempt_yaml_rollback "$backup" "$was_running" ||
+				log_error "Failed to restore the previous YAML runtime"
+			return 1
+		fi
 		record_ready_core_runtime "$runtime_fingerprint"
 	elif [ "$final_hash" != "$candidate_hash" ] ||
 	     [ ! "$fd_path" -ef "$config_file" ]; then
@@ -4507,6 +4877,11 @@ yaml_update_locked() {
 				log_error "Failed to restore the previous YAML runtime"
 			return 1
 		}
+	fi
+	if ! yaml_bound_target_matches || [ "$(active_config_hash)" != "$YAML_TARGET_REVISION" ]; then
+		attempt_yaml_rollback "$backup" "$was_running" ||
+			log_error "The active YAML changed before final confirmation"
+		return 1
 	fi
 	if remove_yaml_backup "$backup"; then
 		YAML_BACKUP_CLEANUP=""
@@ -4632,7 +5007,8 @@ prepare_job_descriptors() {
 }
 
 cleanup_yaml_job_stage() {
-	local stage="$1" inherited_fd="$2" fd_path="/proc/self/fd/${inherited_fd}"
+	local stage="$1" inherited_fd="$2" fd_path
+	fd_path="/proc/self/fd/${inherited_fd}"
 	[ -f "$fd_path" ] || return 0
 	if [ -f "$stage" ] && [ ! -L "$stage" ] && [ "$fd_path" -ef "$stage" ]; then
 		rm -f "$stage"
@@ -4668,8 +5044,8 @@ yaml_update_job_locked() {
 	fi
 
 	cleanup_yaml_job_stage "$stage" "$inherited_fd"
-	if load_settings && final_hash="$(active_config_hash)" &&
-	   yaml_job_hash_valid "$final_hash"; then
+	if yaml_bound_target_matches && final_hash="$(active_config_hash)" &&
+	   yaml_job_hash_valid "$final_hash" && [ "$final_hash" = "$YAML_TARGET_REVISION" ]; then
 		official_running && restarted=1
 		if write_yaml_job_state "$token" \
 			"success:${final_hash}:${restarted}:${expected_hash}:${candidate_hash}"; then
@@ -4742,7 +5118,8 @@ tls_refresh_locked() {
 		return 1
 	fi
 	if official_running; then
-		if ! "$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || ! wait_for_core_stopped; then
+		if { [ "${MEMORY_ACTIVE:-0}" = 1 ] && ! memory_verify_running_mount; } ||
+		   ! "$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || ! wait_for_core_stopped; then
 			resume_yaml_runtime "$was_running" >/dev/null 2>&1 || true
 			restore_tls_fingerprint "$old_fingerprint" >/dev/null 2>&1 || true
 			return 1
@@ -4782,6 +5159,7 @@ fail_safe_locked() {
 	local rc=0
 	clear_recorded_integration_locked || return 1
 	if [ -x "$OFFICIAL_SERVICE" ]; then
+		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
 		"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || rc=1
 		wait_for_core_stopped >/dev/null 2>&1 || rc=1
 	fi
@@ -4849,6 +5227,7 @@ memory_reconcile_requested_storage_locked() {
 	     [ "$MEMORY_BACKING_WORK_DIR" != "$persistent_work_dir" ]; }; then
 		clear_recorded_integration_locked || return 1
 		if official_running; then
+			[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
 			"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 			wait_for_core_stopped || return 1
 		fi
@@ -4914,9 +5293,43 @@ memory_prepare_locked_command() {
 	sync_official_uci
 }
 
-# A live write-back is intentionally just one direct copy.  It does not publish
-# a journal or restart any service.  Return 2 when RAM mode is not currently
-# active and eligible for a live copy.
+querylog_guard() {
+	# The guard may need to release the last free blocks in /tmp itself.
+	# It never creates temporary files, and never runs as root.
+	/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
+		-n AGHQueryLog -x /usr/bin/ucode -- \
+		/usr/share/luci-app-adguardhome/querylog.uc "$@"
+}
+
+querylog_check_running() {
+	# A pending UCI delta must not suspend pressure relief or direct deletion
+	# to an uncommitted path. Consult procd's running command in this case.
+	local work
+	work="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
+		jsonfilter -e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null |
+		awk '$0 == "--work-dir" && getline > 0 { print; exit }')"
+	[ -n "$work" ] || return 0
+	validate_managed_work_dir_namespace "$work" || return 1
+	if [ "$work/data" -ef "$MEMORY_DATA_DIR" ]; then
+		querylog_guard ram "$work" "$MEMORY_BACKING_DATA_MOUNT"
+	else
+		querylog_guard disk "$work"
+	fi
+}
+
+querylog_before_writeback() {
+	local decision count
+	decision="$(querylog_guard save "$MEMORY_BACKING_WORK_DIR" "$2")" || return 1
+	[ -n "$decision" ] || return 0
+	read -r QUERYLOG_SKIP_RELATIVE count <<-EOF
+	$decision
+	EOF
+	case "$QUERYLOG_SKIP_RELATIVE" in ""|/*|*[!A-Za-z0-9_./+@%:,=-]*) return 1 ;; esac
+	case "$count" in 1) ;; 2) QUERYLOG_SKIP_CURRENT=1 ;; *) return 1 ;; esac
+	log_error "Skipped query log write-back to preserve free disk space"
+}
+
+# Return 2 when RAM mode is no longer eligible for the requested live copy.
 memory_writeback_locked_command() {
 	local current_revision
 	# The copy boundary performs one full scan; settings only need identity here.
@@ -4924,6 +5337,11 @@ memory_writeback_locked_command() {
 	if [ -n "${1:-}" ]; then
 		current_revision="$(settings_current_revision)" || return 1
 		[ "$current_revision" = "$1" ] || return 2
+	fi
+	# A manual request has no scheduled interval. Recheck a timer after it
+	# reacquires the lock, in case a concurrent apply disabled or changed it.
+	if [ -n "${2:-}" ]; then
+		[ "$2" != 0 ] && [ "$memory_writeback_interval" = "$2" ] || return 2
 	fi
 	[ "$service_enabled" = 1 ] && [ "$memory_requested" = 1 ] &&
 		[ "$MEMORY_ACTIVE" = 1 ] &&
@@ -5013,6 +5431,7 @@ prepare_wrapper_locked() {
 	fi
 	if [ "$service_enabled" != 1 ]; then
 		clear_recorded_integration_locked || return 1
+		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
 		"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 		wait_for_core_stopped || return 1
 		if [ "$MEMORY_ACTIVE" = 1 ]; then
@@ -5039,13 +5458,7 @@ prepare_wrapper_locked() {
 		if [ "$MEMORY_ACTIVE" != 1 ] && ! official_running; then
 			ensure_config_file || return 1
 		fi
-		check_core_config && load_runtime_dns_port || return 1
-	fi
-	# Carry the idle-monitor decision across run_locked's subshell without
-	# suppressing service_started(), which still starts the official core.
-	if ! monitor_needed; then
-		clear_recorded_integration_locked || return 1
-		return 3
+		check_core_config || return 1
 	fi
 	return 0
 }
@@ -5145,7 +5558,7 @@ settings_update_locked() {
 		return 0
 	fi
 	OFFICIAL_SOCKET_SNAPSHOT_READY=0
-	if "$apply_action"; then
+	if "$apply_action" "$old_work_dir"; then
 		if [ "$force_restart" = 1 ]; then
 			if [ "$requested_enabled" = 1 ]; then
 				log_error "Force-applied AdGuard Home settings: coordinator and core restarted"
@@ -5241,12 +5654,18 @@ orchestrate_core_locked() {
 		fail_safe_locked >/dev/null 2>&1 || true
 		return 1
 	fi
+	# The settings transaction committed the new workdir before reloading UCI.
+	# A live RAM generation already carries its own authenticated old backing.
+	if [ "${MEMORY_ACTIVE:-0}" != 1 ] && [ -n "${1:-}" ]; then
+		previous_work_dir="$1"
+	fi
 
 	# Clean up before stopping the listener.  If cleanup fails, leave the working
 	# core alone rather than creating a DNS black hole.
 	"$OFFICIAL_SERVICE" disable >/dev/null 2>&1 || return 1
 	clear_recorded_integration_locked || return 1
 	# Delete even a stopped official instance and its pending trigger rules.
+	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
 	"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 	wait_for_core_stopped || return 1
 	# A coordinated reload/restart reaches this stopped-core boundary.  Directly
@@ -5287,7 +5706,6 @@ orchestrate_core_locked() {
 	validate_work_dir_mount_dependency "$persistent_work_dir" || return 1
 	sync_yaml_managed_fields_checked || return 1
 	memory_prepare_or_fallback_locked || return 1
-	load_runtime_dns_port || return 1
 	check_core_config || return 1
 	sync_official_uci || return 1
 	[ -x "$OFFICIAL_SERVICE" ] || return 1
@@ -5315,7 +5733,10 @@ reconcile_core_locked() {
 	# Periodic monitoring must not traverse every data file.  Any branch that
 	# copies, starts, switches or removes RAM state reaches a full guarded entry.
 	load_settings light || settings_rc=$?
-	[ "$settings_rc" != 2 ] || return 0
+	if [ "$settings_rc" = 2 ]; then
+		MONITOR_SETTINGS_BUSY=1
+		return 0
+	fi
 	if [ "$settings_rc" != 0 ]; then
 		fail_safe_locked >/dev/null 2>&1 || true
 		return 1
@@ -5332,6 +5753,7 @@ reconcile_core_locked() {
 	if [ "$service_enabled" != 1 ]; then
 		clear_recorded_integration_locked || return 1
 		if official_running; then
+			[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
 			"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 			wait_for_core_stopped || return 1
 		fi
@@ -5425,6 +5847,8 @@ apk_reconcile_locked() {
 	official_running && running=1
 	[ "$changed" = 1 ] || [ "$service_enabled" != "$running" ] || return 0
 	if [ "$service_enabled" = 1 ]; then
+		# An unrelated APK install must not undo an explicit coordinator stop.
+		[ "$changed" = 1 ] || coordinator_present || return 0
 		orchestrate_core_locked || return 1
 	else
 		stop_wrapper_locked 0 && sync_monitor_instance || return 1
@@ -5513,11 +5937,26 @@ monitor_terminate() {
 }
 
 monitor_interval_locked() {
-	local MONITOR_SETTINGS_READY=0
+	local MONITOR_SETTINGS_READY=0 MONITOR_SETTINGS_BUSY=0
 	# Return only this round's normalized scheduling value across run_locked's
 	# subshell.  A DNS-only reconciliation failure must not reset a valid RAM
 	# deadline; failed settings/RAM loading leaves this local flag unset.
 	ADGUARDHOME_LOG_SILENT=1 reconcile_core_locked >/dev/null || true
+	if [ "$MONITOR_SETTINGS_BUSY" = 1 ]; then
+		querylog_check_running || log_error "Unable to check live query log space"
+		printf 'busy\n'
+		return 0
+	fi
+	if [ "$MONITOR_SETTINGS_READY" = 1 ] && [ "$service_enabled" = 1 ] &&
+	   [ -n "${config_file:-}" ]; then
+		if [ "$MEMORY_ACTIVE" = 1 ]; then
+			querylog_guard ram "$MEMORY_BACKING_WORK_DIR" "$MEMORY_BACKING_DATA_MOUNT" ||
+				log_error "Unable to check RAM query log space"
+		else
+			querylog_guard disk "$persistent_work_dir" ||
+				log_error "Unable to check query log space"
+		fi
+	fi
 	if [ "$MONITOR_SETTINGS_READY" = 1 ] &&
 	   [ "$service_enabled" = 1 ] && [ "$memory_requested" = 1 ] &&
 	   [ "$MEMORY_ACTIVE" = 1 ] &&
@@ -5538,8 +5977,10 @@ monitor() {
 	exec 1000>&-
 	trap monitor_terminate TERM INT
 	while :; do
-		interval="$(run_locked monitor_interval_locked 2>/dev/null)" || interval=0
-		if [ "$interval" -eq 0 ] 2>/dev/null; then
+		interval="$(run_locked monitor_interval_locked)" || interval=busy
+		if [ "$interval" = busy ]; then
+			: # A pending UCI edit does not cancel a previously scheduled write.
+		elif [ "$interval" -eq 0 ] 2>/dev/null; then
 			last_interval=0
 			next_writeback=0
 		else
@@ -5559,7 +6000,7 @@ monitor() {
 			   [ "$next_writeback" -ne 0 ] 2>/dev/null &&
 			   [ "$now" -ge "$next_writeback" ] 2>/dev/null; then
 				writeback_rc=0
-				run_locked memory_writeback_locked_command >/dev/null 2>&1 || writeback_rc=$?
+				run_locked memory_writeback_locked_command "" "$interval" >/dev/null 2>&1 || writeback_rc=$?
 				now="$(monotonic_seconds)" || now=0
 				if [ "$now" -ne 0 ] 2>/dev/null; then
 					case "$writeback_rc" in
@@ -5587,9 +6028,8 @@ isrunning() {
 }
 
 monitor_needed() {
-	[ "$service_enabled" = 1 ] &&
-		{ [ "$redirect_mode" != none ] ||
-		  { [ "$memory_requested" = 1 ] && [ "$memory_writeback_interval" != 0 ]; }; }
+	# Disk-only installations and disabled timers also need space protection.
+	[ "$service_enabled" = 1 ]
 }
 
 declare_monitor_instance() {
@@ -5645,9 +6085,9 @@ start_service() {
 	run_locked prepare_wrapper_locked || prepare_rc=$?
 	case "$prepare_rc" in
 		0) START_PREPARED=1 ;;
-		2|3)
+		2)
 			START_PREPARED=1
-			[ "$prepare_rc" != 2 ] || START_DISABLED=1
+			START_DISABLED=1
 			return 0
 			;;
 	esac
@@ -5691,6 +6131,7 @@ stop_wrapper_locked() {
 	[ "$shutdown_mode" = 1 ] && RELOAD_SERVICES=0
 	load_settings || settings_rc=$?
 	clear_recorded_integration_locked || return 1
+	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
 	if [ "$settings_rc" != 0 ]; then
 		[ ! -x "$OFFICIAL_SERVICE" ] || "$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || true
 		return 1
@@ -5722,7 +6163,7 @@ restart_wrapper_locked() {
 			remaining=$((remaining - 1))
 		done
 	fi
-	orchestrate_core_locked
+	orchestrate_core_locked "${1:-}"
 }
 
 stop_service() {

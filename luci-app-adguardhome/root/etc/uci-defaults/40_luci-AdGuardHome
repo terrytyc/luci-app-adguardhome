@@ -145,10 +145,17 @@ set_luci_option() {
 }
 
 select_clean_install_source() {
-	local configured_work configured_file packaged
-	configured_work="$(uci -q get "$UCI_CONFIG.$OFFICIAL_SECTION.work_dir")"
+	local configured_work configured_file packaged legacy_file
+	# Match the precedence used by the official init script. Read the effective
+	# paths before normalizing UCI and retiring its compatibility options.
+	configured_work="$(uci -q get "$UCI_CONFIG.$OFFICIAL_SECTION.workdir")" || configured_work=""
+	[ -n "$configured_work" ] ||
+		configured_work="$(uci -q get "$UCI_CONFIG.$OFFICIAL_SECTION.work_dir")" || configured_work=""
 	[ -n "$configured_work" ] || configured_work="$OFFICIAL_DEFAULT_WORK_DIR"
-	configured_file="$(uci -q get "$UCI_CONFIG.$OFFICIAL_SECTION.config_file")"
+	legacy_file="$(uci -q get "$UCI_CONFIG.$OFFICIAL_SECTION.config")" || legacy_file=""
+	configured_file="$legacy_file"
+	[ -n "$configured_file" ] ||
+		configured_file="$(uci -q get "$UCI_CONFIG.$OFFICIAL_SECTION.config_file")" || configured_file=""
 	[ -n "$configured_file" ] || configured_file="$OFFICIAL_DEFAULT_CONFIG"
 
 	if valid_managed_work_dir "$configured_work"; then
@@ -158,6 +165,8 @@ select_clean_install_source() {
 	else
 		case "$configured_work" in
 		/var/*|/tmp/*)
+			run_bounded 5 1 /etc/init.d/AdGuardHome check_work_dir "$configured_work" volatile \
+				>/dev/null 2>&1 || return 1
 			if [ -e "$configured_work" ] || [ -L "$configured_work" ]; then
 				SOURCE_WORK_DIR="$(resolve_source_work_dir "$configured_work")" ||
 					return 1
@@ -173,6 +182,9 @@ select_clean_install_source() {
 
 	if [ -e "$configured_file" ] || [ -L "$configured_file" ]; then
 		SOURCE_CONFIG_FILE="$(resolve_source_file "$configured_file")" || return 1
+	elif [ -n "$legacy_file" ] || [ "$configured_file" != "$OFFICIAL_DEFAULT_CONFIG" ]; then
+		echo "The configured official YAML is missing. Refusing to substitute a template." >&2
+		return 1
 	elif [ -e "$TARGET_CONFIG_FILE" ] || [ -L "$TARGET_CONFIG_FILE" ]; then
 		SOURCE_CONFIG_FILE="$(resolve_source_file "$TARGET_CONFIG_FILE")" ||
 			return 1
@@ -186,6 +198,7 @@ select_clean_install_source() {
 	else
 		USING_TEMPLATE=0
 	fi
+	echo "Selected AdGuard Home YAML $SOURCE_CONFIG_FILE and work directory $configured_work"
 }
 
 initialize_clean_options() {

@@ -188,6 +188,18 @@ fi
 
 expect_rc 124 run_bounded 1 1 /bin/sleep 10
 
+# Simulate ENOSPC after the marker is truncated. Failure to record expiry
+# must still kill the command and report a timeout.
+(
+	sed '/printf .* >"\$marker" 2>\/dev\/null/s/printf .* >"/false >"/' \
+		"${temp_dir}/init.helper" >"${temp_dir}/full.helper"
+	grep -q 'false >"\$marker"' "${temp_dir}/full.helper"
+	. "${temp_dir}/full.helper"
+	expect_rc 124 run_bounded 1 1 /bin/sleep 6
+	mktemp() { return 1; }
+	expect_rc 125 run_bounded 1 1 /bin/true
+)
+
 tree_dir="${temp_dir}/tree"
 mkdir "$tree_dir"
 set +e

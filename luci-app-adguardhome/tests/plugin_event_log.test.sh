@@ -15,6 +15,7 @@ for name in record_ready_core_runtime service_started stop_service wait_for_core
 done
 
 log_file="$test_tmp/events"
+validate_dedicated_work_dir() { :; }
 log_error() { printf '%s\n' "$*" >>"$log_file"; }
 run_locked() { "$@"; }
 fail_safe_locked() { return 0; }

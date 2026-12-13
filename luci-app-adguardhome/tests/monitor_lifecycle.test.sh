@@ -1,6 +1,9 @@
 #!/bin/sh
 
 set -eu
+memory_verify_running_mount() { :; }
+MEMORY_BACKING_DATA_MOUNT=/tmp/backing-data
+querylog_guard() { :; }
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
@@ -64,7 +67,7 @@ memory_reconcile_requested_storage_locked() { TEST_BACKING="$persistent_work_dir
 ensure_config_file() { return 0; }
 start_official_core() { "$OFFICIAL_SERVICE" start; }
 validate_work_dir_mount_dependency() { return 0; }
-check_core_config() { return 0; }
+check_core_config() { dns_port=53335; }
 core_runtime_fingerprint() { printf 'fixture\n'; }
 remember_core_runtime() { return 0; }
 sync_yaml_managed_fields_checked() { return 0; }
@@ -211,70 +214,52 @@ done
 	for TEST_INTERVAL in 0 60; do
 		for TEST_MODE in dnsmasq-upstream redirect none; do
 			for TEST_RAM in 0 1; do
-				idle=0
-				case "$TEST_MODE:$TEST_RAM:$TEST_INTERVAL" in none:0:*|none:1:0) idle=1 ;; esac
 				unset service_enabled redirect_mode memory_requested
 				: >"$events"
 				procd_open_service AdGuardHome "$initscript"
 				start_service
 				[ "$START_PREPARED:$START_DISABLED" = 1:0 ]
-				if [ "$idle" = 1 ]; then
-					[ -z "$TX_DEFINITION" ]
-					# Withdraw old DNS takeover before removing its monitor.
-					grep -qx cleanup "$events"
-				else
-					[ "$TX_DEFINITION" = "$expected" ]
-				fi
+				[ "$TX_DEFINITION" = "$expected" ]
 				procd_close_service
 				service_started
 				read_monitor_state
 				grep -qx start "$events"
 				grep -qx cleanup "$events"
-				if [ "$idle" = 1 ]; then
-					[ -z "$LIVE_DEFINITION" ] && [ "$MONITOR_PID" = 0 ]
-				else
-					[ "$LIVE_DEFINITION" = "$expected" ] && [ "$MONITOR_PID" -gt 0 ]
-				fi
+				[ "$LIVE_DEFINITION" = "$expected" ] && [ "$MONITOR_PID" -gt 0 ]
 			done
 		done
 	done
-	# Interval-only changes add and remove the monitor without starting/stopping
-	# the core. Exercise both directions with RAM active and DNS unmanaged.
+	# Even with no takeover or schedule, protect the query log partition.
 	TEST_MODE=none TEST_RAM=1
 	: >"$events"
 	for TEST_INTERVAL in 0 60 0; do
 		load_settings
 		sync_monitor_instance
 		read_monitor_state
-		if [ "$TEST_INTERVAL" = 0 ]; then
-			[ -z "$LIVE_DEFINITION" ] && [ "$MONITOR_PID" = 0 ]
-		else
-			[ "$LIVE_DEFINITION" = "$expected" ] && [ "$MONITOR_PID" -gt 0 ]
-		fi
+		[ "$LIVE_DEFINITION" = "$expected" ] && [ "$MONITOR_PID" -gt 0 ]
 	done
 	[ ! -s "$events" ]
 	for TEST_MODE in redirect none dnsmasq-upstream none; do
 		load_settings
 		sync_monitor_instance
 		read_monitor_state
-		if [ "$TEST_MODE" = none ]; then
-			[ -z "$LIVE_DEFINITION" ] && [ "$MONITOR_PID" = 0 ]
-		else
-			[ "$LIVE_DEFINITION" = "$expected" ] && [ "$MONITOR_PID" -gt 0 ]
-		fi
+		[ "$LIVE_DEFINITION" = "$expected" ] && [ "$MONITOR_PID" -gt 0 ]
 	done
 	[ ! -s "$events" ]
-	# A service without a monitor still runs its normal core-stop/cleanup hook.
+	# Space-only monitoring still runs the normal core-stop/cleanup hook.
 	TEST_MODE=none TEST_RAM=0 TEST_RUNNING=1
 	: >"$events"
 	run_locked stop_wrapper_locked 0
 	[ "$(cat "$events")" = "$(printf 'cleanup\nstop')" ]
 	# Disabling only the schedule must keep manual write-back and the RAM-stop
-	# boundary available even when there is no monitor instance.
+	# boundary available even when the timer is disabled.
 	TEST_RAM=1 TEST_INTERVAL=0 TEST_RUNNING=1
 	memory_copy_live_data_locked() { printf 'writeback\n' >>"$events"; }
 	memory_deactivate_locked() { printf 'deactivate\n' >>"$events"; }
 	: >"$events"
+	rc=0
+	memory_writeback_locked_command "" 60 || rc=$?
+	[ "$rc" = 2 ] && [ ! -s "$events" ] || exit 1
 	memory_writeback_locked_command
 	run_locked stop_wrapper_locked 0
 	[ "$(cat "$events")" = "$(printf 'writeback\ncleanup\nstop\ndeactivate')" ]

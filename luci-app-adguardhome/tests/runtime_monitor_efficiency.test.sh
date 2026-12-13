@@ -4,6 +4,8 @@ if ! (eval 'exec 1000<&0 && exec 1000<&-') 2>/dev/null; then
 	exec busybox ash "$0" "$@"
 fi
 set -eu
+memory_verify_running_mount() { :; }
+querylog_guard() { :; }
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
@@ -222,6 +224,10 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 	TEST_BACKING=/etc/AdGuardHome
 	TEST_INTERVAL=0
 	[ "$(monitor_interval_locked)" = 0 ]
+	load_settings() { return 2; }
+	querylog_check_running() { echo checked >"$test_tmp/busy-guard"; }
+	[ "$(monitor_interval_locked)" = busy ]
+	[ -s "$test_tmp/busy-guard" ]
 	load_settings() { return 1; }
 	[ "$(monitor_interval_locked)" = 0 ]
 )
@@ -240,6 +246,7 @@ events="${test_tmp}/monitor"
 		[ "$ROUND" -le 16 ]
 	}
 	monitor_terminate() { exit 0; }
+	querylog_check_running() { record "guard:$ROUND"; }
 	reconcile_core_locked() {
 		record "reconcile:$ROUND"
 		MONITOR_SETTINGS_READY=1
@@ -253,7 +260,8 @@ events="${test_tmp}/monitor"
 			1) MEMORY_ACTIVE=0; memory_writeback_interval=60 ;;
 			2) service_enabled=0; memory_writeback_interval=60 ;;
 			5) memory_writeback_interval=0 ;;
-			13|14|15) memory_writeback_interval=60 ;;
+			13|15) memory_writeback_interval=60 ;;
+			14) MONITOR_SETTINGS_BUSY=1; MONITOR_SETTINGS_READY=0 ;;
 			9) record dns-reconcile-failed; return 1 ;;
 			16) MONITOR_SETTINGS_READY=0; record settings-failed; return 1 ;;
 		esac
@@ -262,6 +270,7 @@ events="${test_tmp}/monitor"
 		case "$1" in
 			monitor_interval_locked) "$1" ;;
 			memory_writeback_locked_command)
+				[ -z "$2" ] && [ "$3" = "$interval" ] || exit 1
 				record "writeback:$ROUND"
 				case "$ROUND" in 8) return 1 ;; 12) return 2 ;; esac
 				;;
@@ -299,8 +308,10 @@ events="${test_tmp}/monitor"
 	monitor
 )
 [ "$(grep -c '^reconcile:' "$events")" = 16 ]
-[ "$(grep -c '^clock:' "$events")" = 16 ]
-if grep -Eq '^clock:(1|2|5|16)$|^unexpected-(clock|uci|normalization)$' "$events"; then
+[ "$(grep -c '^clock:' "$events")" = 15 ]
+grep -qx 'guard:14' "$events"
+grep -qx 'state:14:4000:60' "$events"
+if grep -Eq '^clock:(1|2|5|14|16)$|^unexpected-(clock|uci|normalization)$' "$events"; then
 	printf 'inactive write-back still reads the clock/UCI or scheduling leaked\n' >&2
 	exit 1
 fi

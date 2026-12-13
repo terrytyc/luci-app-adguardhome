@@ -145,6 +145,17 @@ function yamlActiveLine(content, cursor) {
 	return activeLine;
 }
 
+function yamlTextOrigin(element) {
+	const bounds = element.getBoundingClientRect();
+	const style = window.getComputedStyle(element);
+	return {
+		x: bounds.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft) - element.scrollLeft,
+		y: bounds.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop) - element.scrollTop,
+		fontSize: style.fontSize,
+		lineHeight: style.lineHeight,
+	};
+}
+
 return view.extend({
 	async load() {
 		const pageScope = operation.createPageScope();
@@ -171,10 +182,28 @@ return view.extend({
 
 		this.yamlHash = result.sha256;
 		this.loadedYaml = result.content;
-		if (this.yamlBeforeUnload)
-			window.removeEventListener('beforeunload', this.yamlBeforeUnload);
-		if (this.yamlPageHide)
-			window.removeEventListener('pagehide', this.yamlPageHide);
+		this.yamlPageHide?.();
+		const mobile = window.matchMedia?.('(max-width: 700px), (any-pointer: coarse)');
+		const useMobile = () => mobile?.matches === true || window.navigator?.maxTouchPoints > 0;
+		this.yamlMobile = useMobile();
+		this.yamlMisaligned = false;
+		this.yamlStylesLoaded = false;
+		let layoutFrame = null;
+		const checkLayout = () => {
+			if (layoutFrame != null || !operation.isPageActive(pageScope))
+				return;
+			layoutFrame = window.requestAnimationFrame(() => {
+				layoutFrame = null;
+				if (!operation.isPageActive(pageScope))
+					return;
+				const nextMobile = useMobile();
+				if (this.yamlMobile !== nextMobile) {
+					this.yamlMobile = nextMobile;
+					this.refreshYamlEditor();
+				} else
+					this.checkYamlAlignment();
+			});
+		};
 		const beforeUnload = event => {
 			if (!operation.isPageActive(pageScope) || !this.hasDraft())
 				return;
@@ -182,8 +211,19 @@ return view.extend({
 			event.returnValue = '';
 		};
 		this.yamlBeforeUnload = beforeUnload;
-		this.yamlPageHide = () => window.removeEventListener('beforeunload', beforeUnload);
+		this.yamlPageHide = () => {
+			window.removeEventListener('beforeunload', beforeUnload);
+			window.removeEventListener('pagehide', this.yamlPageHide);
+			window.removeEventListener('resize', checkLayout);
+			window.removeEventListener('orientationchange', checkLayout);
+			mobile?.removeEventListener?.('change', checkLayout);
+			if (layoutFrame != null)
+				window.cancelAnimationFrame(layoutFrame);
+		};
 		window.addEventListener('pagehide', this.yamlPageHide, { once: true });
+		window.addEventListener('resize', checkLayout);
+		window.addEventListener('orientationchange', checkLayout);
+		mobile?.addEventListener?.('change', checkLayout);
 		this.editorNotice = E('p', { class: 'alert-message error', role: 'status', hidden: true });
 		this.draftStatus = E('span', { class: 'adguardhome-yaml-draft', role: 'status', hidden: true }, _('Unsaved changes'));
 		this.highlightNotice = E('span', { hidden: true }, [
@@ -207,6 +247,7 @@ return view.extend({
 			wrap: 'off',
 			readonly: result.error || !result.sha256 || !L.hasViewPermission() ? 'readonly' : null,
 			input: () => this.scheduleYamlEditorRefresh(),
+			focus: checkLayout,
 			scroll: () => this.syncYamlEditorScroll(),
 			click: () => this.updateActiveYamlLine(),
 			keyup: () => this.updateActiveYamlLine(),
@@ -218,6 +259,8 @@ return view.extend({
 			this.yamlEditor,
 		]);
 		this.yamlLineCount = null;
+		this.yamlLines = null;
+		this.yamlPlainText = null;
 		this.refreshYamlEditor();
 		this.pathValue = E('span', {}, [ result.path || _('Unavailable') ]);
 		this.saveButton = E('button', {
@@ -248,7 +291,22 @@ return view.extend({
 				: _('The YAML configuration is unavailable.'));
 
 		const root = E('div', { class: 'adguardhome-view' }, [
-			E('link', { rel: 'stylesheet', href: L.resource('adguardhome/style.css') }),
+			E('link', {
+				rel: 'stylesheet',
+				href: operation.stylesheet(),
+				load: () => {
+					if (operation.isPageActive(pageScope)) {
+						this.yamlStylesLoaded = true;
+						checkLayout();
+					}
+				},
+				error: () => {
+					if (operation.isPageActive(pageScope)) {
+						this.yamlMisaligned = true;
+						this.refreshYamlEditor();
+					}
+				},
+			}),
 			E('h2', {}, _('AdGuard Home')),
 			E('div', { class: 'cbi-map-descr' }, [
 				_('Edit the active AdGuard Home configuration file directly.'),
@@ -358,6 +416,60 @@ return view.extend({
 		});
 	},
 
+	checkYamlAlignment() {
+		if (!this.yamlStylesLoaded || this.yamlPlainText || !this.yamlEditor.isConnected)
+			return;
+		this.syncYamlEditorScroll();
+		const editor = yamlTextOrigin(this.yamlEditor);
+		const highlight = yamlTextOrigin(this.yamlHighlight);
+		if (Math.abs(editor.x - highlight.x) > 1 || Math.abs(editor.y - highlight.y) > 1 ||
+		    editor.fontSize !== highlight.fontSize || editor.lineHeight !== highlight.lineHeight) {
+			// Keep the same native textarea, selection, undo stack and draft.
+			this.yamlMisaligned = true;
+			this.refreshYamlEditor();
+		}
+	},
+
+	renderYamlLines(lines, activeLine) {
+		const previous = this.yamlLines;
+		const layer = this.yamlHighlight;
+		const rows = layer.children;
+		if (!previous || rows.length !== previous.length) {
+			layer.innerHTML = highlightYaml(lines, activeLine);
+			return;
+		}
+
+		if (previous.length === lines.length) {
+			for (let i = 0; i < lines.length; i++)
+				if (lines[i] !== previous[i])
+					rows[i].innerHTML = highlightYamlLine(lines[i]) || '&#8203;';
+			if (this.activeYamlLine === activeLine)
+				return;
+			rows[this.activeYamlLine].classList.remove('active');
+		} else {
+			// Preserve the unchanged prefix and suffix when splitting, joining,
+			// pasting or undoing lines. Each line is tokenized independently.
+			let first = 0, end = lines.length, oldEnd = previous.length;
+			while (first < end && first < oldEnd && lines[first] === previous[first])
+				first++;
+			while (end > first && oldEnd > first && lines[end - 1] === previous[oldEnd - 1]) {
+				end--;
+				oldEnd--;
+			}
+			rows[this.activeYamlLine].classList.remove('active');
+			for (let i = oldEnd - 1; i >= first; i--)
+				rows[i].remove();
+			if (end > first) {
+				const html = highlightYaml(lines.slice(first, end), -1);
+				if (rows[first])
+					rows[first].insertAdjacentHTML('beforebegin', html);
+				else
+					layer.insertAdjacentHTML('beforeend', html);
+			}
+		}
+		rows[activeLine].classList.add('active');
+	},
+
 	refreshYamlEditor() {
 		if (this.yamlRefreshFrame != null) {
 			window.cancelAnimationFrame(this.yamlRefreshFrame);
@@ -368,11 +480,14 @@ return view.extend({
 		const cursor = Number.isInteger(this.yamlEditor.selectionStart)
 			? this.yamlEditor.selectionStart
 			: 0;
-		const lines = content.length > MAX_HIGHLIGHT_LENGTH ? null : content.split('\n');
+		const native = this.yamlMobile || this.yamlMisaligned;
+		const lines = native || content.length > MAX_HIGHLIGHT_LENGTH ? null : content.split('\n');
 		const plainText = lines == null || lines.length > MAX_HIGHLIGHT_LINES;
 		const activeLine = plainText ? 0 : yamlActiveLine(content, cursor);
 
-		if (plainText !== this.yamlPlainText || (!plainText && lines.length !== this.yamlLineCount)) {
+		const left = this.yamlEditor.scrollLeft, top = this.yamlEditor.scrollTop;
+		const switching = plainText !== this.yamlPlainText;
+		if (switching || (!plainText && lines.length !== this.yamlLineCount)) {
 			this.yamlLineNumbers.textContent = plainText
 				? ''
 				: Array.from({ length: lines.length }, (_, index) => index + 1).join('\n');
@@ -380,13 +495,29 @@ return view.extend({
 				plainText ? '0px' : `max(3rem, calc(${String(lines.length).length}ch + 1rem))`);
 			this.yamlLineCount = plainText ? null : lines.length;
 		}
+		this.yamlEditorFrame.classList.toggle('adguardhome-yaml-plain', plainText);
+		this.yamlEditorFrame.classList.toggle('adguardhome-yaml-mobile', this.yamlMobile);
+		// An older cached stylesheet may lack both native-mode rules.
+		if (switching)
+			this.yamlLineNumbers.hidden = plainText;
+		this.yamlEditor.style.fontSize = this.yamlMobile ? '16px' : '';
+		this.highlightNotice.hidden = native || !plainText;
+		if (!plainText)
+			this.renderYamlLines(lines, activeLine);
+		else if (switching)
+			this.yamlHighlight.innerHTML = '';
+		this.yamlLines = plainText ? null : lines;
 		this.yamlPlainText = plainText;
-		this.yamlEditorFrame.classList.toggle('adguardhome-yaml-plain', this.yamlPlainText);
-		this.highlightNotice.hidden = !this.yamlPlainText;
-		this.yamlHighlight.innerHTML = this.yamlPlainText ? '' : highlightYaml(lines, activeLine);
 		this.activeYamlLine = activeLine;
-		this.syncYamlEditorScroll();
+		if (switching) {
+			this.yamlEditor.scrollLeft = left;
+			this.yamlEditor.scrollTop = top;
+		}
+		this.syncYamlEditorScroll(left, top);
 		this.updateDraftStatus();
+		// A large file can shrink below the limit without another focus event.
+		if (switching && !plainText)
+			this.checkYamlAlignment();
 	},
 
 	updateActiveYamlLine() {
@@ -408,10 +539,7 @@ return view.extend({
 		this.activeYamlLine = activeLine;
 	},
 
-	syncYamlEditorScroll() {
-		const left = Number(this.yamlEditor.scrollLeft) || 0;
-		const top = Number(this.yamlEditor.scrollTop) || 0;
-
+	syncYamlEditorScroll(left = this.yamlEditor.scrollLeft, top = this.yamlEditor.scrollTop) {
 		this.yamlLineNumbers.style.transform = `translateY(${-top}px)`;
 		this.yamlHighlight.style.transform = `translate(${-left}px, ${-top}px)`;
 	},
@@ -470,7 +598,7 @@ return view.extend({
 					throw uncertainYamlUpdateError();
 				});
 			if (typeof accepted?.error === 'string' && accepted.error)
-				throw new Error(accepted.error);
+				throw new Error(_(accepted.error));
 			if (accepted?.accepted !== true)
 				throw new Error(_('The server did not accept the YAML update job.'));
 			if (typeof accepted.token !== 'string' || !/^[0-9a-f]{32}$/.test(accepted.token))

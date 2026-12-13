@@ -17,6 +17,8 @@ status_body="$(function_body "$init_file" memory_status)"
 stopped_body="$(function_body "$init_file" memory_copy_stopped_data_locked)"
 quarantine_body="$(function_body "$init_file" memory_quarantine_stopped_conflicts_locked)"
 prune_body="$(function_body "$init_file" memory_prune_stopped_data_locked)"
+eval "$(function_body "$init_file" memory_walk_data)"
+eval "$(function_body "$init_file" memory_collect_old_rules)"
 
 printf '%s\n' "$load_body" | grep -Fq 'Unsafe or incomplete AdGuard Home memory namespace'
 printf '%s\n' "$load_body" | grep -Fq 'return 1'
@@ -30,7 +32,7 @@ temporary="$(mktemp -d /tmp/luci-agh-stopped-writeback.XXXXXX)"
 trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 
 # Both stopped CLI commands load only identities at entry. The actual copy
-# still performs a full state check and must fail before any write or unmount.
+# still authenticates both mounts before the full source walk, write or unmount.
 (
 	eval "$checkpoint_body"
 	eval "$cleanup_body"
@@ -51,7 +53,7 @@ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 	for action in memory_checkpoint_locked_command memory_cleanup_locked_command; do
 		: >"$events"
 		if "$action"; then exit 1; fi
-		[ "$(cat "$events")" = "$(printf 'load:light\nstate:full')" ]
+		[ "$(cat "$events")" = "$(printf 'load:light\nstate:light')" ]
 	done
 
 	# Even after a successful copy and bind suspension, cleanup must validate
@@ -109,8 +111,8 @@ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 				*) shift ;;
 			esac
 		done
-		[ "$executable" = /usr/bin/find ] || return 1
-		"$executable" "$@"
+		[ "$executable" = /bin/sh ] || return 1
+		busybox ash "$@"
 	}
 
 	memory_prune_stopped_data_locked
@@ -130,7 +132,7 @@ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 		printf 'failed stopped copy unexpectedly pruned data\n' >&2
 		exit 1
 	fi
-	[ "$(cat "$events")" = "$(printf 'copy\nquarantine')" ]
+	[ "$(cat "$events")" = copy ]
 	: >"$events"
 	memory_copy_live_data_locked() { printf 'copy\n' >>"$events"; }
 	memory_copy_stopped_data_locked
@@ -185,10 +187,11 @@ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 				*) shift ;;
 			esac
 		done
-		"$executable" "$@"
+		[ "$executable" = /bin/sh ] || return 1
+		busybox ash "$@"
 	}
 	memory_copy_live_data_locked() {
-		busybox cp -pR "$MEMORY_WORK_DIR/data/." "$MEMORY_BACKING_DATA_MOUNT/" 2>/dev/null
+		busybox cp -pR "$MEMORY_WORK_DIR/data/." "$MEMORY_BACKING_DATA_MOUNT/" 2>/dev/null || return 3
 	}
 	memory_durability_barrier() { :; }
 

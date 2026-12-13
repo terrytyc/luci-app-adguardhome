@@ -143,10 +143,14 @@ if memory_prepare_or_fallback_locked; then exit 1; fi
 	# onto overlay and cannot cause cleanup to delete the sole backup.
 	clear_recorded_integration_locked() { :; }
 	official_running() { return 1; }
+	YAML_BACKUP_REVISION=backup
+	yaml_file_hash() { echo backup; }
+	yaml_bound_target_matches() { validate_work_dir_mount_dependency "$actual"; }
 	YAML_BACKUP_CLEANUP="$backup"
 	# rc.common permits optional arguments omitted by the real restore helper.
 	set +u
 	if attempt_yaml_rollback "$backup" 1; then exit 1; fi
+	[ "$(grep -c '^mount$' "$events")" = 5 ]
 	[ -z "$YAML_BACKUP_CLEANUP" ]
 	[ "$(cat "$backup")" = 'retained backup' ]
 	[ "$(cat "$config_file")" = 'unchanged YAML' ]

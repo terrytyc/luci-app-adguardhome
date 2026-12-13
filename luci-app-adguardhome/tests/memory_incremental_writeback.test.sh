@@ -2,10 +2,14 @@
 set -eu
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 . "$script_dir/lib/function-body.sh"
-eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_copy_live_data_locked)"
+for name in memory_copy_live_data_locked memory_walk_data memory_verify_running_mount \
+	memory_collect_old_rules; do
+	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" "$name")"
+done
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 MEMORY_ACTIVE=1
+MEMORY_RUNTIME_DIR="$temporary"
 MEMORY_WORK_DIR="$temporary/ram"
 MEMORY_BACKING_WORK_DIR="$temporary/backing"
 MEMORY_BACKING_DATA_MOUNT="$temporary/disk"
@@ -31,6 +35,16 @@ memory_state_load() {
 }
 memory_backing_identity() { MEMORY_IDENTITY_DEVICE=1 MEMORY_IDENTITY_INODE=2; }
 memory_bindings_valid() { :; }
+memory_runtime_dir_valid() { :; }
+tree_is_mount_free() { :; }
+official_socket_snapshot() { OFFICIAL_SOCKET_PIDS=123; }
+official_memory_data_mount_visible() { [ "${WRONG_MOUNT:-0}" = 0 ]; }
+querylog_before_writeback() {
+	[ "$1:$2" = "$source:$target" ] || return 1
+	QUERYLOG_SKIP_RELATIVE="${TEST_SKIP_LOG:-}"
+	QUERYLOG_SKIP_CURRENT="${TEST_SKIP_CURRENT:-0}"
+	[ "${TEST_LOG_FAILURE:-0}" = 0 ]
+}
 uid853_mounted_tree_is_writable() { :; }
 official_pid() { printf '123\n'; }
 official_running() { return 1; }
@@ -45,14 +59,51 @@ run_bounded() {
 	executable="$2"
 	shift 3
 	if [ "$operation" = AGHMemorySave ]; then
+		case " $* " in *" --fsync "*) ;; *) return 1 ;; esac
 		[ "${FAIL_TRANSFER:-0}" != 1 ] || return 1
 		[ "$executable" = /usr/bin/rsync ] || return 1
 		LC_ALL=C "$executable" --stats "$@" >"$temporary/stats"
+	elif [ "$executable" = /bin/sh ]; then
+		busybox ash "$@"
 	else
 		"$executable" "$@"
 	fi
 }
 stat_value() { sed -n "s/^$1: *//p" "$temporary/stats" | tr -cd 0-9; }
+
+# Test the actual command boundaries. Failed find and any failed xargs
+# batch must propagate, including the first batch when later ones succeed.
+(
+	batch="$temporary/batch"
+	counts="$temporary/counts"
+	mkdir "$batch"
+	memory_walk_data AGHMemoryCheck "$batch" "$counts" 'exit 1' -mindepth 1
+	if memory_walk_data AGHMemoryCheck "$batch/missing" "$counts" ':' 2>/dev/null; then
+		exit 1
+	fi
+	i=0
+	while [ "$i" -lt 300 ]; do
+		: >"$batch/item $i"
+		i=$((i + 1))
+	done
+	# shellcheck disable=SC2016
+	memory_walk_data AGHMemoryCheck "$batch" "$counts" '
+		counts="$2"; shift 2
+		printf "%s\n" "$#" >>"$counts"
+	' -mindepth 1
+	awk '$1 > 128 { exit 1 } { n += $1 } END { if (NR < 3 || NR >= 300 || n != 300) exit 1 }' "$counts"
+	for fail in 1 "$(wc -l <"$counts")"; do
+		printf '%s\n' "$fail" >"$counts"
+		# shellcheck disable=SC2016
+		if memory_walk_data AGHMemoryCheck "$batch" "$counts" '
+			read -r fail <"$2"
+			current=$(wc -l <"$2")
+			printf "batch\n" >>"$2"
+			[ "$current" -ne "$fail" ]
+		' -mindepth 1; then exit 1; fi
+	done
+)
+
 memory_copy_live_data_locked
 [ "$(stat_value 'Number of regular files transferred')" = 3 ]
 [ "$(cat "$target/changed")" = 'new!' ]
@@ -106,6 +157,59 @@ for name in .123abc.txt456 .123.txt456abc .123.txt .txt456 123.txt .hidden .999.
 done
 cmp "$source/other/.123.txt456" "$target/other/.123.txt456"
 
+# A low-space decision affects only the exact managed path, and only for
+# this copy. A refused check must never reach rsync.
+for dir in . other; do
+	printf 'current\n' >"$source/$dir/querylog.json"
+	printf 'rotated\n' >"$source/$dir/querylog.json.1"
+done
+TEST_LOG_FAILURE=1
+if memory_copy_live_data_locked; then exit 1; fi
+[ ! -e "$target/querylog.json" ]
+TEST_LOG_FAILURE=0 TEST_SKIP_LOG=. TEST_SKIP_CURRENT=1
+memory_copy_live_data_locked
+[ ! -e "$target/querylog.json" ]
+[ ! -e "$target/querylog.json.1" ]
+cmp "$source/other/querylog.json.1" "$target/other/querylog.json.1"
+TEST_SKIP_LOG=other TEST_SKIP_CURRENT=0
+printf 'update\n' >>"$source/other/querylog.json"
+printf 'update\n' >>"$source/other/querylog.json.1"
+memory_copy_live_data_locked
+cmp "$source/querylog.json.1" "$target/querylog.json.1"
+cmp "$source/other/querylog.json" "$target/other/querylog.json"
+[ "$(cat "$target/other/querylog.json.1")" = rotated ]
+TEST_SKIP_LOG=""
+
+# A live jail mismatch blocks both this transfer and later stopped copies,
+# even after the supervisor disappears. A new healthy generation can copy.
+WRONG_MOUNT=1
+if memory_copy_live_data_locked; then exit 1; fi
+[ -f "$MEMORY_RUNTIME_DIR/mount-mismatch" ]
+WRONG_MOUNT=0
+if memory_copy_live_data_locked 0; then exit 1; fi
+[ "$(cat "$target/other/querylog.json.1")" = rotated ]
+rm "$MEMORY_RUNTIME_DIR/mount-mismatch"
+(
+	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" stop_wrapper_locked)"
+	load_settings() { :; }
+	clear_recorded_integration_locked() { :; }
+	official_running() { return 0; }
+	wait_for_core_stopped() { :; }
+	memory_deactivate_locked() { :; }
+	OFFICIAL_SERVICE=stop_probe
+	stop_probe() { : >"$temporary/stop-called"; }
+	WRONG_MOUNT=1
+	if stop_wrapper_locked 0; then exit 1; fi
+	[ ! -e "$temporary/stop-called" ]
+	[ -e "$MEMORY_RUNTIME_DIR/mount-mismatch" ]
+	rm "$MEMORY_RUNTIME_DIR/mount-mismatch"
+	WRONG_MOUNT=0
+	stop_wrapper_locked 0
+	[ -e "$temporary/stop-called" ]
+)
+memory_copy_live_data_locked
+cmp "$source/other/querylog.json.1" "$target/other/querylog.json.1"
+
 # Old rules survive live write-back and failed stopped copies; only a completed
 # stopped copy collects unreferenced numeric .old files and old download copies.
 eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_prune_stopped_data_locked)"
@@ -139,9 +243,43 @@ printf 'old\n' >"$source/filters/400.txt.old"
 printf 'url: "\\x34\\x30\\x30.txt.old"\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 memory_copy_stopped_data_locked
 [ -f "$source/filters/400.txt.old" ] && [ -f "$target/filters/400.txt.old" ]
+
+# Only decimal list IDs count. Ports, comments, percentages in unrelated
+# fields and longer IDs must not protect a deleted short ID.
+cat >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml" <<-'EOF'
+	dns:
+	  port: 1
+	user_rules:
+	  - "allow 100%!" # id: 1
+	filters:
+	  - enabled: true
+	    url: https://example.org/list%20A
+	    id: 10
+	whitelist_filters:
+	  - id: 123_456  # 1
+	    enabled: false
+EOF
+for id in 1 10 123456; do printf 'old\n' >"$source/filters/$id.txt.old"; done
+memory_copy_stopped_data_locked
+[ ! -e "$source/filters/1.txt.old" ]
+[ ! -e "$target/filters/1.txt.old" ]
+for id in 10 123456; do
+	cmp "$source/filters/$id.txt.old" "$target/filters/$id.txt.old"
+done
+for reference in '0x1e240' '*alias' '123456.0'; do
+	printf 'filters:\n  - id: %s\n' "$reference" >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
+	memory_copy_stopped_data_locked
+	[ -f "$source/filters/123456.txt.old" ]
+done
+printf 'old\n' >"$source/filters/400.txt.old"
+printf 'filters:\n  - id: 10\n    url: "\\x34\\x30\\x30.txt.old"\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
+memory_copy_stopped_data_locked
+[ -f "$source/filters/400.txt.old" ]
+[ -f "$target/filters/400.txt.old" ]
 rm "$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 memory_copy_stopped_data_locked
-[ -f "$source/filters/400.txt.old" ] && [ -f "$target/filters/400.txt.old" ]
+[ -f "$source/filters/400.txt.old" ]
+[ -f "$target/filters/400.txt.old" ]
 
 # Type conflicts fail without deleting disk data or nesting the wrong file.
 mkdir "$target/conflict"

@@ -313,13 +313,14 @@ load_settings() {
 }
 run_locked() { "$@"; }
 official_running() { [ "$CORE_RUNNING" = 1 ]; }
+memory_verify_running_mount() { :; }
 clear_recorded_integration_locked() { :; }
 wait_for_core_stopped() { CORE_RUNNING=0; }
 memory_reconcile_requested_storage_locked() { :; }
 memory_copy_stopped_data_locked() { record copy-back; }
 ensure_config_file() { record ensure; }
 validate_work_dir_mount_dependency() { record mount-check; }
-check_core_config() { record check-config; }
+check_core_config() { dns_port=53335; record check-config; }
 sync_yaml_managed_fields_checked() { :; }
 memory_prepare_or_fallback_locked() { record copy-in; RAM_ACTIVE=1 MEMORY_ACTIVE=1; }
 sync_official_uci() { record uci-sync; }

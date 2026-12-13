@@ -74,7 +74,7 @@ function loadOperation() {
 	const LuCIClass = createLuCIClass();
 	const sandbox = {
 		E: (tag, attrs, child) => ({ tag, attrs, text: String(child) }),
-		L: { env: { apply_display: 2, apply_holdoff: 1, apply_rollback: 90 } },
+		L: { env: { apply_display: 2, apply_holdoff: 1, apply_rollback: 90 }, resource: value => value },
 		_: translated,
 		window: fakeWindow,
 		document: fakeDocument,
@@ -165,7 +165,13 @@ function loadView(name, operation, ui, rpcHandlers = {}) {
 	loadedView.beforeUnloadListenerCount = () => getEventListeners(windowEvents, 'beforeunload').length;
 	loadedView.translatedMessages = translatedMessages;
 	loadedView.pageHideListenerCount = () => getEventListeners(windowEvents, 'pagehide').length;
-	loadedView.dispatchWindowEvent = event => windowEvents.dispatchEvent(event);
+	loadedView.dispatchWindowEvent = event => {
+		// Node 18 Event has a getter only, unlike browser BeforeUnloadEvent.
+		if (event.type === 'beforeunload')
+			Object.defineProperty(event, 'returnValue', { writable: true, value: '' });
+		return windowEvents.dispatchEvent(event);
+	};
+	loadedView.browserWindow = sandbox.window;
 	loadedView.pendingAnimationFrames = () => animationFrames.size;
 	loadedView.flushAnimationFrames = () => {
 		for (const [ id, callback ] of [ ...animationFrames ]) {
@@ -238,7 +244,10 @@ async function runSettingsSubmissionScenario(kind, mode) {
 	const map = {
 		readonly: false,
 		checkDepends() {},
-		async parse() {},
+		async parse() {
+			for (const [ key, value ] of visibleValues)
+				values.set(key, value);
+		},
 		async load() {
 			loadCalls++;
 			if (kind === 'reload-failure')
@@ -274,7 +283,10 @@ async function runSettingsSubmissionScenario(kind, mode) {
 	context = Object.assign(Object.create(view), {
 		pageScope: {},
 		settingsMap: map,
-		committedSettings: { revision: oldRevision, memoryWritebackInterval: 60 },
+		committedSettings: {
+			revision: oldRevision, memoryWritebackInterval: 60, enabled: true,
+			workDir: '/etc/AdGuardHome', verbose: false, redirect: 'none', runFromMemory: false,
+		},
 		async statusPollCallback() {
 			refreshCalls++;
 			assert.equal(context.settingsSubmission, null);
@@ -323,7 +335,7 @@ async function testYamlTemplateReset() {
 			},
 		});
 		Object.assign(view, {
-			pageScope: scope, yamlHash: oldHash, yamlEditor: { value: draft },
+			pageScope: scope, yamlHash: oldHash, yamlEditor: { value: draft, style: {} },
 			yamlLineNumbers: { style: {} }, yamlHighlight: { children: [], style: {} },
 			yamlEditorFrame: { style: { setProperty() {} }, classList: { toggle() {} } }, highlightNotice: {},
 			loadedYaml: '# active YAML\n', editorNotice: {}, draftStatus: {},
@@ -395,7 +407,7 @@ async function testYamlSubmissions() {
 			},
 		});
 		Object.assign(view, {
-			pageScope: scope, yamlHash: oldHash, yamlEditor: { value: draft },
+			pageScope: scope, yamlHash: oldHash, yamlEditor: { value: draft, style: {} },
 			yamlLineNumbers: { style: {} }, yamlHighlight: { children: [], style: {} },
 			yamlEditorFrame: { style: { setProperty() {} }, classList: { toggle() {} } }, highlightNotice: {},
 			loadedYaml: '# active YAML\n', editorNotice: {}, draftStatus: {},
@@ -571,7 +583,7 @@ async function testYamlEditing() {
 	});
 	const root = view.render(await view.load());
 	assert.equal(root.attrs.class, 'adguardhome-view');
-	assert.equal(root.children[0].attrs.href, 'adguardhome/style.css');
+	assert.match(root.children[0].attrs.href, /^adguardhome\/style\.css\?v=[a-f0-9]{12}$/);
 	assert.equal(view.yamlEditor.attrs.class, 'adguardhome-editor',
 		'the YAML overlay must not inherit theme textarea backgrounds');
 	assert.equal(view.yamlEditor.attrs.autocapitalize, 'none');
@@ -807,6 +819,91 @@ async function testYamlEditing() {
 	assert.equal(view.pageHideListenerCount(), 0);
 	assert.equal(view.beforeUnloadListenerCount(), 0,
 		'leaving YAML must remove its current draft warning');
+}
+
+async function testYamlModes() {
+	const state = loadOperation();
+	const view = loadView('yaml', state.operation, { createHandlerFn: () => () => {} }, {
+		get_yaml: () => ({ content: 'key: value\n', sha256: 'a'.repeat(64) }),
+	});
+	const media = new EventTarget();
+	const browser = view.browserWindow;
+	browser.matchMedia = () => media;
+	browser.navigator = { maxTouchPoints: 5 };
+	media.matches = false;
+	view.render(await view.load());
+	assert.equal(view.yamlPlainText, true, 'a wide touch tablet must still use native text');
+	assert.equal(view.yamlLineNumbers.hidden, true);
+	assert.equal(view.yamlLineNumbers.textContent, '');
+	assert.equal(view.yamlEditor.style.fontSize, '16px');
+	assert.equal(view.highlightNotice.hidden, true, 'mobile text must not show a large-file warning');
+	browser.navigator.maxTouchPoints = 0;
+	media.matches = true;
+	const root = view.render(await view.load());
+	assert.equal(view.yamlPlainText, true, 'a narrow viewport must disable line numbers');
+	media.matches = false;
+	media.dispatchEvent(new Event('change'));
+	view.flushAnimationFrames();
+	assert.equal(view.yamlPlainText, false);
+	assert.equal(view.yamlLineNumbers.hidden, false);
+
+	const editor = view.yamlEditor;
+	const lines = Array.from({ length: 5000 }, (_, i) => 'key' + i + ': true');
+	editor.value = lines.join('\n');
+	view.refreshYamlEditor();
+	const layer = view.yamlHighlight;
+	const changed = [];
+	const active = new Set([ 0 ]);
+	layer.children = lines.map((_, index) => ({
+		set innerHTML(value) { changed.push([ index, value ]); },
+		classList: { add: () => active.add(index), remove: () => active.delete(index) },
+	}));
+	Object.defineProperty(layer, 'innerHTML', {
+		set(value) { assert.equal(value, '', 'editing one row must not recreate the entire layer'); },
+	});
+	lines[37] = '示例: <img>';
+	editor.value = lines.join('\n');
+	editor.selectionStart = editor.value.indexOf('示例');
+	editor.attrs.input();
+	view.flushAnimationFrames();
+	assert.equal(changed.length, 1);
+	assert.equal(changed[0][0], 37);
+	assert.match(changed[0][1], /&lt;img&gt;/);
+	assert.deepEqual([ ...active ], [ 37 ]);
+
+	Object.assign(editor, {
+		isConnected: true, scrollLeft: 27, scrollTop: 120,
+		selectionEnd: editor.selectionStart + 2, selectionDirection: 'backward',
+		getBoundingClientRect: () => ({ left: 64, top: 14 }),
+	});
+	layer.getBoundingClientRect = () => ({ left: 64 - 27, top: 14 - 120 });
+	let padding = 12;
+	browser.getComputedStyle = element => ({
+		borderLeftWidth: '0px', borderTopWidth: '0px', paddingTop: '12px',
+		paddingLeft: element === layer ? padding + 'px' : '12px',
+	});
+	editor.attrs.focus();
+	view.flushAnimationFrames();
+	assert.equal(view.yamlPlainText, false, 'focus while the stylesheet is pending must not lock in a fallback');
+	root.children[0].attrs.load();
+	view.flushAnimationFrames();
+	assert.equal(view.yamlPlainText, false, 'scrolling alone must not cause a fallback');
+	padding += 1;
+	view.dispatchWindowEvent(new Event('orientationchange'));
+	view.flushAnimationFrames();
+	assert.equal(view.yamlPlainText, false, 'tolerate one CSS pixel of rounding');
+	padding += 1;
+	view.dispatchWindowEvent(new Event('resize'));
+	view.flushAnimationFrames();
+	assert.equal(view.yamlPlainText, true);
+	assert.equal(view.yamlLineNumbers.hidden, true);
+	assert.equal(editor, view.yamlEditor);
+	assert.equal(editor.value, lines.join('\n'));
+	assert.equal(editor.value.slice(editor.selectionStart, editor.selectionEnd), '示例');
+	assert.equal(editor.selectionDirection, 'backward');
+	assert.equal(editor.scrollLeft, 27);
+	assert.equal(editor.scrollTop, 120);
+	assert.equal(view.hasDraft(), true);
 }
 
 async function main() {
@@ -1215,6 +1312,7 @@ async function main() {
 	await testYamlSubmissions();
 	await testMemoryWriteback();
 	await testYamlEditing();
+	await testYamlModes();
 	console.log('navigation lifecycle, shared job polling and settings/YAML reconciliation tests passed');
 }
 

@@ -73,6 +73,13 @@ config_load() { return 0; }
 validate_loaded_merged_sections() { return 0; }
 config_get_bool() { [ "$1" = service_enabled ] && read -r service_enabled </fixture-enabled; }
 official_running() { [ -f /core-running ]; }
+# Model procd independently of the official core PID. A manual coordinator
+# stop removes the object. Losing only the supervised core leaves it present.
+ubus() {
+	[ "$*" = '-S call service list {"name":"AdGuardHome"}' ] || return 1
+	if [ -f /coordinator-active ]; then printf '{"AdGuardHome":{}}\n'; else printf '{}\n'; fi
+}
+jsonfilter() { [ "$*" = '-e @.AdGuardHome' ] && sed -n 's/^{"AdGuardHome":{}}$/{}/p'; }
 run_locked() { printf 'decision:%s:changed=%s\n' "$1" "$2" >>/events; "$@"; }
 orchestrate_core_locked() { printf 'orchestrate\n' >>/events; "$OFFICIAL_SERVICE" start; }
 stop_wrapper_locked() { [ "$1" = 0 ] && "$OFFICIAL_SERVICE" stop; }
@@ -80,7 +87,7 @@ sync_monitor_instance() { printf 'monitor:sync\n' >>/events; }
 log_error() { :; }
 SH
 for name in entry_metadata root_private_directory root_private_file bounded_private_file \
-	core_package_fingerprint apk_reconcile_locked apk_commit; do
+	core_package_fingerprint coordinator_present apk_reconcile_locked apk_commit; do
 	function_body "$temporary/init.expanded" "$name" >>"$root/etc/init.d/AdGuardHome"
 done
 cat >>"$root/etc/init.d/AdGuardHome" <<'SH'
@@ -211,6 +218,20 @@ for enabled in 0 1; do
 	printf 'ok - native unrelated package repairs autostart without changing runtime (enabled=%s)\n' "$enabled"
 done
 
+# The same unrelated transaction must honor an explicit stop but repair an
+# unexpected core exit while the coordinator still owns the enabled service.
+chroot "$root" /etc/init.d/adguardhome stop
+: >"$root/events"
+apk_transaction del unrelated-hook-test
+[[ ! -e $root/core-running && $(<"$root/events") == "$expected" ]] ||
+	die 'unrelated APK transaction undid a manual coordinator stop'
+: >"$root/coordinator-active"
+: >"$root/events"
+apk_transaction add "$temporary/unrelated-1.apk"
+[[ -f $root/core-running && $(<"$root/events") == "$expected"$'\norchestrate\ncore:start:v3' ]] ||
+	die 'unrelated APK transaction failed to recover the supervised core'
+printf 'ok - native unrelated APK keeps a manual stop and recovers a lost supervised core\n'
+
 # A native pre-commit failure must prevent even unrelated payload replacement.
 # The production hook uses real UCI; package-script failures cannot substitute
 # for this boundary because APK still unpacks and runs later scripts.
@@ -323,6 +344,9 @@ cached_apk --network=no add --simulate --upgrade cache-main@fixture cache-locale
 [[ -f $cache_root/core-running && ! -s $cache_root/events ]] || die 'cache preparation or simulation touched the core'
 [[ $(cksum <"$cache_root/lib/apk/db/installed") == "$cache_installed" ]] || die 'cache preparation changed installed packages'
 pending=$(chroot "$cache_root" /sbin/uci -q changes)
+# Only the lowercase core stops during offline upgrade. The coordinator is
+# still active and must restore it when APK finishes.
+[[ -f $cache_root/coordinator-active ]] || die 'offline upgrade lost its coordinator'
 [[ -z $pending ]] && chroot "$cache_root" /etc/init.d/adguardhome stop && \
 	cached_apk --network=no add --upgrade cache-main@fixture cache-locale@fixture \
 	>"$temporary/cache-offline.log" 2>&1
