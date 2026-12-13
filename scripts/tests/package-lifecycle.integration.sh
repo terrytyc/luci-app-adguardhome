@@ -82,7 +82,10 @@ done
 for revision in 1 2 3; do
 	payload=$temporary/payload-$revision
 	mkdir -p "$payload/lib/apk/packages"
-	cp -a "$package/root/." "$payload/"
+	# Mirror SDK packaging. The checkout belongs to the unprivileged CI
+	# runner, while the installed template and its ancestors belong to root.
+	cp -a --no-preserve=ownership "$package/root/." "$payload/"
+	[[ $(stat -c '%u:%g' "$payload/usr/share/luci-app-adguardhome/default.yaml") == 0:0 ]]
 	for path in etc/init.d/AdGuardHome etc/uci-defaults/40_luci-AdGuardHome; do
 		awk -v helper_dir="$package/scripts" -f "$package/scripts/expand-helpers.awk" \
 			"$package/root/$path" > "$payload/$path"
