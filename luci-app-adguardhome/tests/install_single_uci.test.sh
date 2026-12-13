@@ -20,8 +20,9 @@ reject_text() {
 	fi
 }
 
-grep -Eq '^PKG_VERSION:=3\.[0-9]+\.[0-9]+$' "$makefile"
-grep -Eq '^PKG_RELEASE:=[1-9][0-9]*$' "$makefile"
+grep -Eq '^PKG_VERSION:=([3-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' "$makefile"
+grep -qx 'PKG_RELEASE:=' "$makefile"
+grep -Fxq 'PKG_PO_VERSION:=$(PKG_VERSION)' "$makefile"
 reject_text "$makefile" '/usr/lib/opkg/'
 require_text "$makefile" 'run_bounded 180 5 /etc/init.d/AdGuardHome stop'
 reject_text "$makefile" 'managed_dnsmasq_upstream'

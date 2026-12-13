@@ -31,6 +31,12 @@ check_selection '' v3.0.0-r1 'current=v3.0.0-r1'
 check_selection v3.0.0-r10 $'v3.0.0-r9\nv3.0.0-r2\nv3.0.0-r10' 'current=v3.0.0-r10'
 check_selection '' $'v3.0.0-r9\nv3.0.0-r10\nv3.1.0-r1' 'current=v3.1.0-r1'
 check_selection v3.0.0-r9 $'v3.0.0-r9\nv3.0.0-r10' ''
+check_selection '' $'v3.5.0-r1\nv3.5.1' 'current=v3.5.1'
+check_selection v3.5.10 $'v3.5.9\nv3.5.10\nv3.5.10-r1\nv3.6.0-rc1' 'current=v3.5.10'
+check_selection '' $'v3.5.10\nv3.6.0' 'current=v3.6.0'
+check_selection v3.9.9 $'v3.9.9\nv4.0.0' ''
+check_selection v4.0.0 $'v3.10.0\nv4.0.0\nv4.0.1-r1\nv5.0\nv05.0.0' 'current=v4.0.0'
+check_selection '' $'v9.0.0\nv10.0.0' 'current=v10.0.0'
 [[ $(grep -Fc "if: steps.releases.outputs.current != ''" "$workflow") == 7 ]] || die 'build steps must skip old releases'
 grep -Fq "if: needs.build.outputs.current != ''" "$workflow" || die 'deploy must skip old releases'
 ! grep -Fq 'inputs.tag' "$workflow" || die 'manual publication must use the latest release'
@@ -184,8 +190,8 @@ git -C "$fixture" config user.email test@example.invalid
 git -C "$fixture" add .
 git -C "$fixture" commit -qm r1
 git -C "$fixture" tag v3.0.0-r1
-printf 'PKG_VERSION:=3.0.0\nPKG_RELEASE:=2\n' >"$package_dir/Makefile"
-git -C "$fixture" commit -qam r2
+printf 'PKG_VERSION:=3.5.1\nPKG_RELEASE:=\n' >"$package_dir/Makefile"
+git -C "$fixture" commit -qam 3.5.1
 printf 'PKG_VERSION:=99.0.0\nPKG_RELEASE:=9\n' >"$package_dir/Makefile"
 printf 'uncommitted\n' >"$package_dir/root/marker"
 printf 'must not ship\n' >"$package_dir/root/untracked"
@@ -203,7 +209,10 @@ pkg=$sdk/package/feeds/local/luci-app-adguardhome
 [[ -z ${FAIL_BUILD:-} ]] || exit 7
 [[ -z ${HANGUP_BUILD:-} ]] || { kill -HUP "$PPID"; exit 0; }
 [[ " $* " == *' package/luci-app-adguardhome/compile '* ]] || exit 0
-version=3.0.0-r$(sed -n 's/^PKG_RELEASE:=//p' "$pkg/Makefile")
+version=$(sed -n 's/^PKG_VERSION:=//p' "$pkg/Makefile")
+revision=$(sed -n 's/^PKG_RELEASE:=//p' "$pkg/Makefile")
+[[ -z $revision ]] || version=$version-r$revision
+[[ " $* " == *" PKG_PO_VERSION=$version "* ]]
 out=$sdk/bin/packages/x86_64/local
 mkdir -p "$out"
 origin=$(readlink -f "$pkg")
@@ -302,7 +311,7 @@ done
 for artifact in "$temporary/first/"*; do
 	cmp "$artifact" "$temporary/second/${artifact##*/}"
 done
-archive=$temporary/first/luci-app-adguardhome-3.0.0-r2.tar.gz
+archive=$temporary/first/luci-app-adguardhome-3.5.1.tar.gz
 [[ $(tar -xOf "$archive" luci-app-adguardhome/root/marker) == committed ]] || die 'dirty file shipped'
 tar -tzf "$archive" >"$temporary/archive.list"
 ! grep -q untracked "$temporary/archive.list" || die 'untracked file shipped'
@@ -328,8 +337,8 @@ expect_failure() {
 	}
 }
 apk=$sdk/staging_dir/host/bin/apk
-main_name=luci-app-adguardhome-3.0.0-r2.apk
-i18n_name=luci-i18n-adguardhome-zh-cn-3.0.0-r2.apk
+main_name=luci-app-adguardhome-3.5.1.apk
+i18n_name=luci-i18n-adguardhome-zh-cn-3.5.1.apk
 bad_count=0
 check_apk_failure() {
 	local package=$1 reason=$2 edit=$3 target=$main_name
@@ -339,7 +348,7 @@ check_apk_failure() {
 	mkdir "$bad_dir"
 	cp "$temporary/first/"*.apk "$bad_dir/"
 	sed -i "$edit" "$bad_dir/$target"
-	expect_failure "$reason" sh "$repo/scripts/verify-apk.sh" "$apk" 3.0.0-r2 \
+	expect_failure "$reason" sh "$repo/scripts/verify-apk.sh" "$apk" 3.5.1 \
 		"$bad_dir/$main_name" "$bad_dir/$i18n_name"
 }
 check_apk_failure main 'APK name mismatch' 's/^  name: .*/  name: unrelated/'
@@ -399,18 +408,20 @@ openssl pkey -in "$temporary/private-key.pem" -pubout \
 APK_SIGNING_KEY_B64=$(base64 <"$temporary/private-key.pem" | tr -d '\n')
 export APK_SIGNING_KEY_B64
 publish=$repo/scripts/publish-feed.sh
-sh "$publish" "$apk" "$temporary/public-key.pem" v3.0.0-r2 "$temporary/first" "$temporary/feed"
+expect_failure 'not a stable release tag' sh "$publish" "$apk" "$temporary/public-key.pem" \
+	v3.5.1-r1 "$temporary/first" "$temporary/bad-suffix"
+sh "$publish" "$apk" "$temporary/public-key.pem" v3.5.1 "$temporary/first" "$temporary/feed"
 [[ $(<"$temporary/feed/packages.adb") == "$main_name"$'\n'"$i18n_name" ]] || die 'feed indexed the wrong release pair'
 [[ -f $temporary/feed/$main_name && -f $temporary/feed/$i18n_name ]] || die 'current feed pair is missing'
 [[ $(find "$temporary/feed" -maxdepth 1 -type f -name '*.apk' | wc -l) == 2 ]] ||
 	die 'feed retained APKs outside the current release'
 expect_failure 'current APK version does not match its release tag' sh "$publish" "$apk" \
 	"$temporary/public-key.pem" v3.0.0-r1 "$temporary/first" "$temporary/rejected-current"
-expect_failure 'Usage:' sh "$publish" "$apk" "$temporary/public-key.pem" v3.0.0-r2 \
+expect_failure 'Usage:' sh "$publish" "$apk" "$temporary/public-key.pem" v3.5.1 \
 	"$temporary/first" "$temporary/rejected-history" v3.0.0-r1 "$temporary/tag"
 check_apk_failure main 'pre-upgrade UCI guard no longer checks all default deltas' '/^  pre-upgrade: |$/,/^  [-a-z]*: |$/{ /pending_uci_changes=/d; }'
 expect_failure 'pre-upgrade UCI guard no longer checks all default deltas' sh "$publish" "$apk" \
-	"$temporary/public-key.pem" v3.0.0-r2 "$bad_dir" "$temporary/rejected-hook"
+	"$temporary/public-key.pem" v3.5.1 "$bad_dir" "$temporary/rejected-hook"
 for rejected in current history hook; do
 	[[ ! -e $temporary/rejected-$rejected ]] || die "invalid $rejected feed was published"
 done

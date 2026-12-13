@@ -7,8 +7,10 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/run-bounded.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.5.0
-PKG_RELEASE:=1
+PKG_VERSION:=3.5.1
+# Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
+PKG_RELEASE:=
+PKG_PO_VERSION:=$(PKG_VERSION)
 PKG_LICENSE:=Apache-2.0 BSD-3-Clause
 
 LUCI_TITLE:=LuCI support for AdGuard Home
@@ -92,7 +94,7 @@ finish_yaml_maintenance() {
 endef
 
 define Build/Prepare/luci-app-adguardhome
-	printf '%s\n' '$(PKG_VERSION)-r$(PKG_RELEASE)' >$(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/version
+	printf '%s\n' '$(PKG_VERSION)' >$(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/version
 	mkdir -p $(PKG_BUILD_DIR)/root/etc/AdGuardHome
 	cp -p $(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/default.yaml \
 		$(PKG_BUILD_DIR)/root/etc/AdGuardHome/AdGuardHome.yaml

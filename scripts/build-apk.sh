@@ -65,18 +65,23 @@ staged_package=$stage/source/$PACKAGE_REL
 [[ -f $staged_package/Makefile ]] || die 'source snapshot omitted the package Makefile'
 
 read_make_value() {
-	awk -F':=' -v key="$1" '$1 == key { sub(/^[[:space:]]*/, "", $2); print $2 }' \
-		"$staged_package/Makefile"
+	awk -F':=' -v key="$1" '
+		$1 == key && NF == 2 { count++; sub(/^[[:space:]]*/, "", $2); print $2 }
+		END { if (count != 1) exit 1 }
+	' "$staged_package/Makefile" || die "expected one explicit $1 assignment"
 }
 
 version=$(read_make_value PKG_VERSION)
 release=$(read_make_value PKG_RELEASE)
-[[ -n $version && $version != *$'\n'* ]] || die 'PKG_VERSION must be one literal value'
-[[ -n $release && $release != *$'\n'* ]] || die 'PKG_RELEASE must be one literal value'
-case "$version$release" in
-	*[!0-9A-Za-z.+_~-]*) die 'package version contains unsafe filename characters' ;;
-esac
-package_version=$version-r$release
+[[ $version =~ ^[1-9][0-9]*\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+	die 'PKG_VERSION must be X.Y.Z'
+package_version=$version
+# Historical snapshots up to 3.5.0-r1 still need their original filenames.
+if [[ -n $release ]]; then
+	[[ $version-r$release =~ ^3\.([0-4]\.[0-9]+-r[1-9][0-9]*|5\.0-r1)$ ]] ||
+		die 'leave PKG_RELEASE empty and increment PKG_VERSION'
+	package_version=$version-r$release
+fi
 source_name=luci-app-adguardhome-$package_version.tar.gz
 
 # A real directory inside the SDK gives both APKs a stable, SDK-relative

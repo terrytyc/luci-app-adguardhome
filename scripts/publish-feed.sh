@@ -28,12 +28,17 @@ output_dir=$5
 
 tag_version() {
 	case "$1" in
-		v3.?*) version=${1#v} ;;
-		*) die "not a stable v3 release tag: $1" ;;
+		v?*) version=${1#v} ;;
+		*) die "not a stable release tag: $1" ;;
 	esac
 	case "$version" in
-		*[!0-9A-Za-z.+_~-]*) die "unsafe release tag: $1" ;;
+		*[!0-9.r-]*) die "unsafe release tag: $1" ;;
 	esac
+	# Manual republication must still work for the last revisioned releases.
+	printf '%s\n' "$version" | grep -Exq \
+		-e '([3-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
+		-e '3\.([0-4]\.[0-9]+-r[1-9][0-9]*|5\.0-r1)' ||
+		die "not a stable release tag: $1"
 	printf '%s\n' "$version"
 }
 

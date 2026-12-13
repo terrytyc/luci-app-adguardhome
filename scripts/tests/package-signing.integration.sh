@@ -12,6 +12,11 @@ main=("$packages"/luci-app-adguardhome-*.apk)
 [[ ${#main[@]} == 1 && -f ${main[0]} ]]
 version=${main[0]##*/luci-app-adguardhome-}
 version=${version%.apk}
+# Check the upgrade boundary and numeric sorting with the real APK tool.
+for pair in '3.5.0-r1 3.5.1' '3.5.9 3.5.10' '3.5.10 3.6.0' '3.6.0 4.0.0'; do
+	read -r old new <<<"$pair"
+	[[ $("$apk" version -t "$old" "$new") == '<' ]]
+done
 sha256sum "$packages/"*.apk >"$temporary/input.sha256"
 mkdir "$temporary/keys" "$temporary/empty-keys" "$temporary/download"
 openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 \
