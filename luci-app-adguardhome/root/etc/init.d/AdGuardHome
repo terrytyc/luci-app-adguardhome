@@ -1669,6 +1669,13 @@ memory_copy_live_data_locked() (
 			for path do
 				relative="${path#"$source"/}"
 				[ "$relative" != "$path" ] || exit 1
+				case "$relative" in
+					filters/.[0-9]*.txt[0-9]*)
+						name="${relative#filters/.}"
+						id="${name%%.txt*}"; suffix="${name#*.txt}"
+						case "$id$suffix" in *[!0-9]*) ;; *) [ -f "$path" ] && continue ;; esac
+						;;
+				esac
 				destination="$target/$relative"
 				[ ! -L "$path" ] && [ ! -L "$destination" ] || exit 1
 				[ -f "$path" ] || [ -d "$path" ] || exit 1
@@ -1685,7 +1692,11 @@ memory_copy_live_data_locked() (
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHMemorySave -x /usr/bin/rsync -- \
-		-rtpc --inplace --no-whole-file --max-delete=0 -- "$source/" "$target/" || exit 1
+		-rtpc --inplace --no-whole-file --max-delete=0 \
+		--include='/filters/*/' \
+		--include='/filters/.*[!0-9]*.txt*' \
+		--include='/filters/.*.txt*[!0-9]*' \
+		--exclude='/filters/.[0-9]*.txt[0-9]*' -- "$source/" "$target/" || exit 1
 	run_bounded 5 1 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHDataMode -x /bin/chmod -- 0700 "$target" || exit 1
@@ -1788,6 +1799,26 @@ memory_prune_stopped_data_locked() (
 	[ "$state_rc" = 0 ] || exit 1
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	uid853_mounted_tree_is_writable "$target" || exit 1
+	# Only collect generated old rules after a successful stopped copy.  Keep
+	# ambiguous/encoded references rather than interpreting YAML in shell.
+	run_bounded 120 2 \
+		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
+		-n AGHOldRules -x /usr/bin/find -- \
+		"$source" -xdev -maxdepth 2 -type f -name '*.txt.old' -exec /bin/sh -c '
+			filters="$1/filters"; config="$2/AdGuardHome.yaml"; shift 2
+			[ -f "$config" ] && [ ! -L "$config" ] && [ -r "$config" ] || exit 0
+			yaml="$(dd if="$config" bs=4096 count=129 2>/dev/null)" || exit 0
+			[ -n "$yaml" ] && [ "${#yaml}" -le 524288 ] || exit 0
+			case "$yaml" in *\\*|*%*|*\!*) exit 0 ;; esac
+			for path do
+				[ "${path%/*}" = "$filters" ] || continue
+				name="${path##*/}"; id="${name%.txt.old}"
+				case "$id" in ""|*[!0-9]*) continue ;; esac
+				case "$yaml" in *"$id"*) continue ;; esac
+				[ ! -e "$filters/$id.txt" ] || continue
+				[ ! -L "$path" ] && [ -f "$path" ] && rm -f "$path" || exit 1
+			done
+		' sh "$source" "$MEMORY_BACKING_WORK_DIR" '{}' + || exit 1
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHDataPrune -x /usr/bin/find -- \
@@ -1798,6 +1829,15 @@ memory_prune_stopped_data_locked() (
 			for path do
 				relative="${path#"$target"/}"
 				[ "$relative" != "$path" ] || exit 1
+				case "$relative" in
+					filters/.[0-9]*.txt[0-9]*)
+						name="${relative#filters/.}"
+						id="${name%%.txt*}"; suffix="${name#*.txt}"
+						case "$id$suffix" in *[!0-9]*) ;; *)
+							if [ -f "$path" ]; then rm -f "$path" || exit 1; continue; fi ;;
+						esac
+						;;
+				esac
 				[ -e "$source/$relative" ] && continue
 				if [ -d "$path" ]; then
 					rmdir "$path"

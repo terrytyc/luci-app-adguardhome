@@ -92,6 +92,57 @@ printf 'truncated\n' >"$source/large"
 memory_copy_live_data_locked 0
 cmp "$source/large" "$target/large"
 
+# Only the core numeric download naming convention is excluded, at one level.
+mkdir -p "$source/filters/.999.txt123" "$source/other"
+for name in .123.txt456 .123abc.txt456 .123.txt456abc .123.txt .txt456 123.txt .hidden; do
+	printf 'rule\n' >"$source/filters/$name"
+done
+printf 'child\n' >"$source/filters/.999.txt123/child"
+printf 'other\n' >"$source/other/.123.txt456"
+memory_copy_live_data_locked
+[ ! -e "$target/filters/.123.txt456" ]
+for name in .123abc.txt456 .123.txt456abc .123.txt .txt456 123.txt .hidden .999.txt123/child; do
+	cmp "$source/filters/$name" "$target/filters/$name"
+done
+cmp "$source/other/.123.txt456" "$target/other/.123.txt456"
+
+# Old rules survive live write-back and failed stopped copies; only a completed
+# stopped copy collects unreferenced numeric .old files and old download copies.
+eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_prune_stopped_data_locked)"
+eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_copy_stopped_data_locked)"
+memory_durability_barrier() { :; }
+memory_quarantine_stopped_conflicts_locked() { return 1; }
+printf 'filters:\n  - id: 200\n    url: https://example.org/rules\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
+for name in 100.txt.old 200.txt.old 300.txt.old custom.txt.old; do
+	printf 'old\n' >"$source/filters/$name"
+done
+printf 'current\n' >"$source/filters/300.txt"
+cp "$source/filters/.123.txt456" "$target/filters/.123.txt456"
+memory_copy_live_data_locked
+[ -f "$source/filters/100.txt.old" ] && [ -f "$target/filters/100.txt.old" ]
+FAIL_TRANSFER=1
+if memory_copy_stopped_data_locked; then exit 1; fi
+[ -f "$source/filters/100.txt.old" ] && [ -f "$target/filters/100.txt.old" ]
+FAIL_TRANSFER=0
+official_running() { return 0; }
+if memory_prune_stopped_data_locked; then exit 1; fi
+[ -f "$source/filters/100.txt.old" ]
+official_running() { return 1; }
+memory_copy_stopped_data_locked
+[ ! -e "$source/filters/100.txt.old" ] && [ ! -e "$target/filters/100.txt.old" ]
+[ ! -e "$target/filters/.123.txt456" ] && [ -f "$source/filters/.123.txt456" ]
+for name in 200.txt.old 300.txt.old custom.txt.old .123abc.txt456 .123.txt456abc; do
+	cmp "$source/filters/$name" "$target/filters/$name"
+done
+# Escaped/encoded YAML references and missing configuration fail closed.
+printf 'old\n' >"$source/filters/400.txt.old"
+printf 'url: "\\x34\\x30\\x30.txt.old"\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
+memory_copy_stopped_data_locked
+[ -f "$source/filters/400.txt.old" ] && [ -f "$target/filters/400.txt.old" ]
+rm "$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
+memory_copy_stopped_data_locked
+[ -f "$source/filters/400.txt.old" ] && [ -f "$target/filters/400.txt.old" ]
+
 # Type conflicts fail without deleting disk data or nesting the wrong file.
 mkdir "$target/conflict"
 printf 'new\n' >"$source/conflict"

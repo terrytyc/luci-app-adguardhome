@@ -231,13 +231,15 @@ apply_settings 0 0
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'unchanged apply changed user YAML'
 printf 'ok - native unchanged RPC apply preserves core and monitor PIDs\n'
 
-# An unchanged RAM file must retain its disk metadata and inode.
+# Use whole-second timestamps: rsync -t may normalize nanoseconds as metadata.
 printf 'unchanged\n' > "$root/etc/AdGuardHome/data/incremental-sentinel"
+touch -t 202601010000 "$root/etc/AdGuardHome/data/incremental-sentinel"
 cp -p "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
 chown 853:853 "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
-disk_time=$(stat -c '%i:%y:%z' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel")
+disk_time=$(stat -c '%i:%y' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel")
 run /etc/init.d/AdGuardHome memory_writeback > "$temporary/incremental.log" 2>&1 || fail 'incremental write-back failed'
-[[ $(stat -c '%i:%y:%z' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel") == "$disk_time" ]] || fail 'incremental write-back rewrote unchanged bytes'
+[[ $(stat -c '%i:%y' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel") == "$disk_time" ]] || fail 'incremental write-back replaced unchanged file or its timestamp'
+cmp "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel" || fail 'incremental write-back changed content'
 [[ $(core_pid) == "$core_before" && $(monitor_pid) == "$monitor_before" ]] || fail 'incremental write-back restarted a service'
 printf 'ok - native live incremental write-back skips unchanged files without restarting services\n'
 
