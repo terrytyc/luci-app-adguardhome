@@ -84,7 +84,7 @@ require_text "$init_file" 'memory_copy_live_data_locked() ('
 require_text "$init_file" 'sync_yaml_workdir_pattern() {'
 require_text "$init_file" 'memory_copy_live_data_locked || return $?'
 # shellcheck disable=SC2016
-require_text "$init_file" '-n AGHMemorySave -x /bin/cp -- -pR "${source}/." "$target/"'
+require_text "$init_file" '-n AGHMemorySave -x /usr/bin/find --'
 require_text "$init_file" 'PACKAGED_CONFIG_TEMPLATE="/usr/share/luci-app-adguardhome/default.yaml"'
 require_text "$overview_file" "'memory_writeback_interval',"
 require_text "$overview_file" 'option.default = String(DEFAULT_MEMORY_WRITEBACK_INTERVAL);'
@@ -173,6 +173,8 @@ fi
 # Every data-tree mutator must run behind start-stop-daemon's uid-853 boundary;
 # the live-copy subprocess must not execute a root chown/chmod/mkdir/rm itself.
 root_mutators="$(printf '%s\n' "$copy_body" |
+	# Exclude the explicitly lowered find child, whose mkdir creates only children.
+	sed '/-n AGHMemorySave -x \/usr\/bin\/find --/,/sh "\$source" "\$target"/d' |
 	sed '/^[[:space:]]*#/d' |
 	grep -E '(^|[[:space:]])(/bin/)?(chown|chmod|mkdir|rm)([[:space:]]|$)' |
 	grep -Fv -- '-x /bin/' || true)"
@@ -186,7 +188,7 @@ fi
 # shellcheck disable=SC2016
 for unprivileged_mutator in \
 	'-n AGHDataMode -x /bin/chmod -- 0700 "$target"' \
-	'-n AGHMemorySave -x /bin/cp -- -pR "${source}/." "$target/"'; do
+	'-n AGHMemorySave -x /usr/bin/find --'; do
 	if ! printf '%s\n' "$copy_body" | grep -Fq -- "$unprivileged_mutator"; then
 		printf 'direct live data copy lacks an unprivileged target mutation: %s\n' \
 			"$unprivileged_mutator" >&2
@@ -224,7 +226,7 @@ printf '%s\n' "$copy_body" | grep -Fq -- 'target="$MEMORY_BACKING_DATA_MOUNT"' |
 }
 # shellcheck disable=SC2016
 printf '%s\n' "$copy_body" | grep -Fq -- \
-	'-n AGHMemorySave -x /bin/cp -- -pR "${source}/." "$target/"' || {
+	'-n AGHMemorySave -x /usr/bin/find --' || {
 	printf 'direct live data copy command is missing\n' >&2
 	exit 1
 }

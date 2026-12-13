@@ -230,6 +230,18 @@ apply_settings 0 0
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'unchanged apply changed user YAML'
 printf 'ok - native unchanged RPC apply preserves core and monitor PIDs\n'
 
+# An unchanged RAM file must retain the disk file timestamp, proving that the
+# lowered write-back skips its cp even when RAM and disk timestamps differ.
+printf 'unchanged\n' > "$root/etc/AdGuardHome/data/incremental-sentinel"
+cp "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
+touch -t 202001010000 "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
+chown 853:853 "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
+disk_time=$(stat -c %Y "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel")
+run /etc/init.d/AdGuardHome memory_writeback > "$temporary/incremental.log" 2>&1 || fail 'incremental write-back failed'
+[[ $(stat -c %Y "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel") == "$disk_time" ]] || fail 'incremental write-back rewrote unchanged bytes'
+[[ $(core_pid) == "$core_before" && $(monitor_pid) == "$monitor_before" ]] || fail 'incremental write-back restarted a service'
+printf 'ok - native live incremental write-back skips unchanged files without restarting services\n'
+
 printf 'write-back-on-force\n' > "$root/etc/AdGuardHome/data/force-sentinel"
 chown 853:853 "$root/etc/AdGuardHome/data/force-sentinel"
 chmod 0600 "$root/etc/AdGuardHome/data/force-sentinel"

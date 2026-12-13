@@ -1621,7 +1621,7 @@ memory_backing_identity() {
 
 # A scheduled or manual live write-back deliberately trades consistency for
 # availability.  The official core keeps using its RAM tree;
-# copy the currently visible files directly over the persistent data directory.
+# copy only new or changed files over the persistent data directory.
 # Existing files that have no matching RAM file are intentionally retained.  A
 # power loss or a concurrent database write can therefore leave an incomplete
 # persistent copy, which is acceptable for this mode.
@@ -1656,12 +1656,36 @@ memory_copy_live_data_locked() (
 	esac
 
 	memory_bindings_valid "$MEMORY_BACKING_WORK_DIR" || exit 1
-	# Direct write-back only overwrites matching paths and deliberately retains
+	# Incremental write-back only overwrites changed paths and deliberately retains
 	# extra persistent files.  Never clear or replace the persistent data root.
 	uid853_mounted_tree_is_writable "$target" || exit 1
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
-		-n AGHMemorySave -x /bin/cp -- -pR "${source}/." "$target/" || exit 1
+		-n AGHMemorySave -x /usr/bin/find -- \
+		"$source" -xdev -mindepth 1 -exec /bin/sh -c '
+			source="$1"
+			target="$2"
+			shift 2
+			umask 077
+			for path do
+				relative="${path#"$source"/}"
+				[ "$relative" != "$path" ] || exit 1
+				destination="$target/$relative"
+				[ ! -L "$path" ] && [ ! -L "$destination" ] || exit 1
+				if [ -d "$path" ]; then
+					[ -d "$destination" ] || mkdir "$destination" || exit 1
+					continue
+				fi
+				[ -f "$path" ] || exit 1
+				if [ -e "$destination" ]; then
+					[ -f "$destination" ] || exit 1
+					comparison=0
+					cmp -s "$path" "$destination" || comparison=$?
+					case "$comparison" in 0) continue ;; 1) ;; *) exit 1 ;; esac
+				fi
+				cp -p "$path" "$destination" || exit 1
+			done
+		' sh "$source" "$target" '{}' + || exit 1
 	run_bounded 5 1 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHDataMode -x /bin/chmod -- 0700 "$target" || exit 1
