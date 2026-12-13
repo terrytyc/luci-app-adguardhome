@@ -237,9 +237,15 @@ touch -t 202601010000 "$root/etc/AdGuardHome/data/incremental-sentinel"
 cp -p "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
 chown 853:853 "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
 disk_time=$(stat -c '%i:%y' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel")
+mkdir -p "$root/etc/AdGuardHome/data/filters"
+printf 'download\n' > "$root/etc/AdGuardHome/data/filters/.9876543210987.txt123456"
+printf 'old rule\n' > "$root/etc/AdGuardHome/data/filters/9876543210987.txt.old"
+chown -R 853:853 "$root/etc/AdGuardHome/data/filters"
 run /etc/init.d/AdGuardHome memory_writeback > "$temporary/incremental.log" 2>&1 || fail 'incremental write-back failed'
 [[ $(stat -c '%i:%y' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel") == "$disk_time" ]] || fail 'incremental write-back replaced unchanged file or its timestamp'
 cmp "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel" || fail 'incremental write-back changed content'
+[[ ! -e $root/tmp/luci-app-adguardhome-memory/backing-data/filters/.9876543210987.txt123456 ]] || fail 'live write-back persisted a rule download'
+[[ -f $root/etc/AdGuardHome/data/filters/9876543210987.txt.old && -f $root/tmp/luci-app-adguardhome-memory/backing-data/filters/9876543210987.txt.old ]] || fail 'live write-back removed an old rule'
 [[ $(core_pid) == "$core_before" && $(monitor_pid) == "$monitor_before" ]] || fail 'incremental write-back restarted a service'
 printf 'ok - native live incremental write-back skips unchanged files without restarting services\n'
 
@@ -255,6 +261,7 @@ monitor_after=$(monitor_pid)
 [[ ! -e /proc/$core_before && ! -e /proc/$monitor_before ]] || fail 'force apply left an old core or monitor process'
 [[ -f $root/tmp/luci-app-adguardhome-memory/state ]] || fail 'force apply fell back from RAM'
 [[ $(cat "$root/tmp/luci-app-adguardhome-memory/backing-data/force-sentinel") == write-back-on-force ]] || fail 'force apply lost RAM write-back'
+[[ ! -e $root/etc/AdGuardHome/data/filters/9876543210987.txt.old && ! -e $root/tmp/luci-app-adguardhome-memory/backing-data/filters/9876543210987.txt.old ]] || fail 'stopped write-back retained an unreferenced old rule'
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'force apply changed user YAML'
 run /etc/init.d/AdGuardHome install_check || fail 'force apply failed service verification'
 printf 'ok - native forced RPC apply replaces core and monitor, writes RAM data back and preserves YAML\n'
