@@ -32,6 +32,7 @@ awk -v helper_dir="$script_dir/../scripts" \
 	sed 's@/bin/mount -o bind@test_mount -o bind@g' >"$test_tmp/init"
 # shellcheck disable=SC1090
 . "$test_tmp/init"
+. "$script_dir/lib/memory-plan.sh"
 chmod 0755 "$test_tmp"
 
 # Only the bind syscall boundary is intercepted for failure injection; normal
@@ -84,7 +85,7 @@ validate_managed_work_dir_namespace() {
 official_running() { return 1; }
 adguard_uid_process_exists() { return 1; }
 memory_capacity_available() { [ "${1:-}" != copied ] || [ "${TEST_CAPACITY_DROP:-0}" != 1 ]; }
-querylog_before_writeback() { return 0; }
+querylog_before_writeback() { [ "${TEST_FAIL_CAPACITY:-0}" = 0 ]; }
 memory_durability_barrier() { return 0; }
 clear_recorded_integration_locked() { return 0; }
 memory_restore_official_persistent_paths() { return 0; }
@@ -255,7 +256,7 @@ remove_prepared
 	[ "$(wc -l <"$test_tmp/identity-calls")" = 14 ]
 	remove_prepared
 
-	for failure in copy prune; do
+	for failure in capacity copy prune; do
 		set_fixture "writeback-$failure-failure"
 		seed_data
 		memory_prepare_runtime_locked
@@ -264,6 +265,7 @@ remove_prepared
 		printf 'keep on failure\n' >"$MEMORY_BACKING_DATA_MOUNT/stale"
 		chown "$ADGUARD_UID:$ADGUARD_GID" "$MEMORY_BACKING_DATA_MOUNT/stale"
 		case "$failure" in
+			capacity) TEST_FAIL_CAPACITY=1 ;;
 			copy) TEST_FAIL_COPY=1 ;;
 			prune) TEST_FAIL_PRUNE=1 ;;
 		esac
@@ -275,7 +277,7 @@ remove_prepared
 		[ "$persistent_work_dir/data" -ef "$MEMORY_DATA_DIR" ]
 		[ "$(cat "$MEMORY_DATA_DIR/saved")" = 'RAM update' ]
 		[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/stale")" = 'keep on failure' ]
-		TEST_FAIL_COPY=0 TEST_FAIL_PRUNE=0
+		TEST_FAIL_CAPACITY=0 TEST_FAIL_COPY=0 TEST_FAIL_PRUNE=0
 		remove_prepared
 		[ "$(cat "$persistent_work_dir/data/saved")" = 'RAM update' ]
 	done

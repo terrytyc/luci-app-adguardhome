@@ -371,6 +371,7 @@ async function testYamlSubmissions() {
 		const state = loadOperation();
 		const scope = state.operation.createPageScope();
 		const oldHash = 'a'.repeat(64), newHash = 'b'.repeat(64), token = 'c'.repeat(32);
+		const path = '/etc/AdGuardHome/AdGuardHome.yaml', contentHash = 'd'.repeat(64);
 		const draft = 'dns:\r\n  port: 5354\r\n';
 		const committed = 'dns:\n  port: 5354\n';
 		let accepted = false, setCalls = 0, reads = 0;
@@ -395,7 +396,7 @@ async function testYamlSubmissions() {
 				polls.push(args);
 				if (kind === 'leave-status')
 					state.dispatch('pagehide');
-				return terminalFailures[kind] ?? { state: 'done', ok: true, sha256: newHash };
+				return terminalFailures[kind] ?? { state: 'done', ok: true, sha256: contentHash };
 			},
 			async get_yaml() {
 				reads++;
@@ -403,11 +404,11 @@ async function testYamlSubmissions() {
 					throw new Error('post-save read failed');
 				if (kind === 'leave-reload')
 					state.dispatch('pagehide');
-				return { content: committed, sha256: newHash, path: '/etc/AdGuardHome/AdGuardHome.yaml' };
+				return { content: committed, sha256: newHash, content_sha256: contentHash, path };
 			},
 		});
 		Object.assign(view, {
-			pageScope: scope, yamlHash: oldHash, yamlEditor: { value: draft, style: {} },
+			pageScope: scope, yamlHash: oldHash, yamlPath: path, yamlEditor: { value: draft, style: {} },
 			yamlLineNumbers: { style: {} }, yamlHighlight: { children: [], style: {} },
 			yamlEditorFrame: { style: { setProperty() {} }, classList: { toggle() {} } }, highlightNotice: {},
 			loadedYaml: '# active YAML\n', editorNotice: {}, draftStatus: {},
@@ -475,6 +476,81 @@ async function testYamlSubmissions() {
 				assert.equal(view.saveButton.disabled, false);
 			}
 		}
+		state.operation._clearTimer();
+	}
+}
+
+async function testYamlReadback() {
+	const path = '/mnt/A/AdGuardHome.yaml', other = '/mnt/B/AdGuardHome.yaml';
+	const original = 'dns:\n  port: 53335\n', draft = 'dns:\n  port: 53336\n';
+	const migrated = draft + 'schema_version: 34\n';
+	const oldRevision = 'a'.repeat(64), nextRevision = 'b'.repeat(64), finalHash = 'c'.repeat(64);
+	for (const kind of [ 'migrated', 'changed-path', 'changed-content', 'missing-digest' ]) {
+		const state = loadOperation();
+		const modals = [], calls = [];
+		const current = {
+			path: kind === 'changed-path' ? other : path,
+			content: kind === 'changed-content' ? '# someone else\n' : migrated,
+			sha256: nextRevision,
+			content_sha256: kind === 'changed-content' ? 'd'.repeat(64) : finalHash,
+		};
+		if (kind === 'missing-digest')
+			delete current.content_sha256;
+		const view = loadView('yaml', state.operation, {
+			createHandlerFn: () => () => {},
+			showModal: (title, children) => modals.push({ title: String(title), children }),
+			hideModal() {},
+		}, {
+			get_yaml() {
+				calls.push('read');
+				return calls.length === 1 ? { content: original, path, sha256: oldRevision } : current;
+			},
+			set_yaml(content, revision) {
+				calls.push([ 'save', content, revision ]);
+				return { accepted: true, token: 'f'.repeat(32) };
+			},
+			get_yaml_update: () => ({ state: 'done', ok: true, sha256: finalHash }),
+		});
+		view.render(await view.load());
+		const editor = view.yamlEditor;
+		Object.assign(editor, { value: draft, selectionStart: 2, selectionEnd: 6, scrollLeft: 7, scrollTop: 24 });
+		view.refreshYamlEditor();
+		await view.saveYaml();
+		assert.deepEqual(calls, [ 'read', [ 'save', draft, oldRevision ], 'read' ]);
+		if (kind === 'migrated') {
+			assert.equal(editor.value, migrated, 'the job hash identifies the final file, even if the core migrated it');
+			assert.equal(state.rendered.at(-1).text, 'Configuration changes applied.');
+		} else {
+			assert.equal(view.yamlEditor, editor);
+			assert.equal(editor.value, draft, kind);
+			assert.deepEqual([ editor.selectionStart, editor.selectionEnd, editor.scrollLeft, editor.scrollTop ], [ 2, 6, 7, 24 ]);
+			assert.equal(view.pathValue.textContent, path);
+			assert.equal(view.loadedYaml, original);
+			assert.equal(view.yamlHash, '');
+			assert.ok(editor.readOnly && view.saveButton.disabled && view.resetButton.disabled);
+			assert.equal(view.reloadButton.disabled, false);
+			assert.equal(view.beforeUnloadListenerCount(), 1);
+			assert.equal(view.editorNotice.hidden, false);
+			assert.match(view.editorNotice.textContent, /YAML was saved.*draft has been kept.*Use Reload from disk/);
+			assert.equal(state.rendered.at(-1).text, view.editorNotice.textContent);
+			assert.equal(state.operation._timer, null);
+			await view.saveYaml();
+			await view.handleReload();
+			assert.equal(modals.at(-1).title, 'Discard unsaved changes?');
+			modals.at(-1).children[1].children[0].attrs.click();
+			assert.equal(editor.value, draft);
+			assert.equal(calls.length, 3, 'no retry or implicit reload after a conflicting readback');
+			await view.handleReload();
+			await modals.at(-1).children[1].children.at(-1).attrs.click();
+			assert.equal(calls.length, 4);
+			assert.equal(editor.value, current.content);
+		}
+		assert.equal(view.yamlPath, current.path);
+		assert.equal(view.pathValue.textContent, current.path);
+		assert.equal(view.yamlHash, nextRevision, 'the next save must use the path-bound revision');
+		assert.equal(editor.readOnly, false);
+		assert.equal(view.editorNotice.hidden, true);
+		assert.equal(view.beforeUnloadListenerCount(), 0);
 		state.operation._clearTimer();
 	}
 }
@@ -875,7 +951,9 @@ async function testYamlModes() {
 		isConnected: true, scrollLeft: 27, scrollTop: 120,
 		selectionEnd: editor.selectionStart + 2, selectionDirection: 'backward',
 		getBoundingClientRect: () => ({ left: 64, top: 14 }),
+		before(input) { Object.assign(input, { scrollWidth: 350, remove() {} }); },
 	});
+	layer.append = row => Object.assign(row, { offsetWidth: 351, remove() {} });
 	layer.getBoundingClientRect = () => ({ left: 64 - 27, top: 14 - 120 });
 	let padding = 12;
 	browser.getComputedStyle = element => ({
@@ -904,6 +982,51 @@ async function testYamlModes() {
 	assert.equal(editor.scrollLeft, 27);
 	assert.equal(editor.scrollTop, 120);
 	assert.equal(view.hasDraft(), true);
+}
+
+async function testYamlTypography() {
+	for (const mismatch of [ 'fontFamily', 'fontWeight', 'fontStyle', 'letterSpacing', 'wordSpacing', 'tabSize', 'measured' ]) {
+		const state = loadOperation();
+		const view = loadView('yaml', state.operation, { createHandlerFn: () => () => {} }, {
+			get_yaml: () => ({ content: 'key: value\n', sha256: 'a'.repeat(64) }),
+		});
+		const fonts = new EventTarget();
+		const browser = view.browserWindow;
+		browser.document = { fonts };
+		const root = view.render(await view.load());
+		const { yamlEditor: editor, yamlHighlight: layer } = view;
+		let changed = false, probes = 0;
+		editor.isConnected = true;
+		editor.getBoundingClientRect = layer.getBoundingClientRect = () => ({ left: 8, top: 12 });
+		browser.getComputedStyle = element => ({
+			borderLeftWidth: '0px', borderTopWidth: '0px', paddingTop: '12px', paddingLeft: '12px',
+			[mismatch]: changed && element === layer ? 'different' : 'same',
+		});
+		editor.before = input => {
+			probes++;
+			assert.equal(input.tag, 'textarea');
+			assert.doesNotMatch(input.value, /key: value/, 'measurement must never copy YAML');
+			input.scrollWidth = 350;
+			input.remove = () => probes--;
+		};
+		layer.append = row => {
+			probes++;
+			assert.match(row.innerHTML, /adguardhome-yaml-key/);
+			row.offsetWidth = changed && mismatch === 'measured' ? 352 : 350;
+			row.remove = () => probes--;
+		};
+		root.children[0].attrs.load();
+		view.flushAnimationFrames();
+		assert.equal(view.yamlPlainText, false);
+		assert.equal(probes, 0);
+		changed = true;
+		fonts.dispatchEvent(new Event('loadingdone'));
+		view.flushAnimationFrames();
+		assert.equal(view.yamlPlainText, true, mismatch);
+		assert.equal(probes, 0);
+		view.dispatchWindowEvent(new Event('pagehide'));
+		assert.equal(getEventListeners(fonts, 'loadingdone').length, 0);
+	}
 }
 
 async function main() {
@@ -1310,9 +1433,11 @@ async function main() {
 
 	await testYamlTemplateReset();
 	await testYamlSubmissions();
+	await testYamlReadback();
 	await testMemoryWriteback();
 	await testYamlEditing();
 	await testYamlModes();
+	await testYamlTypography();
 	console.log('navigation lifecycle, shared job polling and settings/YAML reconciliation tests passed');
 }
 

@@ -148,7 +148,7 @@ async function checkCaret(page, mobile) {
 	await page.evaluate(() => app.reloadYaml());
 }
 
-async function checkDraft(page, mobile, native) {
+async function checkDraft(page, mobile, native, override) {
 	const editor = page.locator('textarea');
 	if (mobile)
 		await editor.tap();
@@ -203,14 +203,15 @@ async function checkDraft(page, mobile, native) {
 	});
 	await checkMode(page, native, mobile);
 	if (!native) {
-		// A late theme override moves only one text origin. The check must
-		// account for scrolling, preserve the existing textarea and fall back.
+		// A late theme override may shift the origin, character spacing or
+		// only a nested syntax token. In every case preserve the scrolled draft.
+		await page.addStyleTag({ content: override ?? '.adguardhome-yaml-highlight { padding-left: 60px !important; }' });
 		await page.evaluate(async () => {
-			app.yamlHighlight.style.paddingLeft = '60px';
 			window.dispatchEvent(new Event('resize'));
 			await window.frame();
 		});
 		await checkMode(page, true, false);
+		assert.equal(await page.locator('textarea').count(), 1, 'temporary layout probes must be removed');
 	}
 	assert.deepEqual(await page.evaluate(() => window.snapshot()), snapshot);
 }
@@ -255,20 +256,30 @@ async function run(name) {
 	try {
 		console.log(JSON.stringify({ name, version: browser.version(), argon: argon.map(hash) }));
 		for (const [ label, stylesheet ] of styles) {
-			for (const [ width, height, mobile ] of [ [ 1280, 860, false ], [ 390, 844, true ], [ 1024, 768, true ] ]) {
+			const scenarios = [ [ 1280, 860, false ], [ 390, 844, true ], [ 1024, 768, true ] ];
+			if (label !== 'legacy') {
+				for (const override of [
+					'.adguardhome-editor { letter-spacing: 1px !important; }',
+					'.adguardhome-yaml-highlight { font-family: sans-serif !important; }',
+					'.adguardhome-yaml-key { letter-spacing: 2px !important; }',
+				])
+					scenarios.push([ 1280, 860, false, override ]);
+			}
+			for (const [ width, height, mobile, override ] of scenarios) {
 				const page = await browser.newPage({
 					viewport: { width, height }, hasTouch: mobile, isMobile: mobile, deviceScaleFactor: mobile ? 2 : 1,
 				});
 				const errors = [];
 				page.on('pageerror', error => errors.push(error.message));
-				console.log(JSON.stringify({ label, width, hash: hash(stylesheet) }));
+				console.log(JSON.stringify({ label, width, hash: hash(stylesheet), override }));
 				await mount(page, stylesheet);
 				const native = mobile || label === 'legacy';
 				await checkMode(page, native, mobile);
-				if (!native)
+				if (!native && !override)
 					await benchmark(page);
-				await checkCaret(page, mobile);
-				await checkDraft(page, mobile, native);
+				if (!override)
+					await checkCaret(page, mobile);
+				await checkDraft(page, mobile, native, override);
 				assert.deepEqual(errors, []);
 				await page.close();
 			}

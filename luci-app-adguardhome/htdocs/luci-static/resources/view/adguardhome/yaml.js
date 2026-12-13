@@ -14,7 +14,7 @@ const MAX_HIGHLIGHT_LINES = 5000;
 const callGetYaml = rpc.declare({
 	object: 'luci.adguardhome',
 	method: 'get_yaml',
-	expect: { '': { content: '', sha256: '', path: '' } },
+	expect: { '': { content: '', sha256: '', content_sha256: '', path: '' } },
 	reject: true,
 });
 
@@ -46,6 +46,7 @@ function normalizeYaml(result) {
 	return {
 		content: typeof result?.content === 'string' ? result.content.replace(/\r\n?/g, '\n') : '',
 		sha256: typeof result?.sha256 === 'string' ? result.sha256 : '',
+		contentHash: typeof result?.content_sha256 === 'string' ? result.content_sha256 : '',
 		path: typeof result?.path === 'string' ? result.path : '',
 		error: typeof result?.error === 'string' && result.error ? result.error : null,
 	};
@@ -151,9 +152,37 @@ function yamlTextOrigin(element) {
 	return {
 		x: bounds.left + parseFloat(style.borderLeftWidth) + parseFloat(style.paddingLeft) - element.scrollLeft,
 		y: bounds.top + parseFloat(style.borderTopWidth) + parseFloat(style.paddingTop) - element.scrollTop,
-		fontSize: style.fontSize,
-		lineHeight: style.lineHeight,
+		style,
 	};
+}
+
+function yamlTextWidthsMatch(editor, layer, editorStyle, layerStyle) {
+	const typography = [ 'fontFamily', 'fontSize', 'fontStyle', 'fontWeight', 'fontStretch',
+		'fontFeatureSettings', 'fontVariationSettings', 'letterSpacing', 'wordSpacing',
+		'lineHeight', 'tabSize', 'textIndent', 'textTransform' ];
+	if (typography.some(key => editorStyle[key] !== layerStyle[key]))
+		return false;
+
+	// A theme can also change only the nested syntax spans. Measure a fixed
+	// line in both renderers on layout checks, never on each keystroke.
+	const sample = 'WiMi_key_0123456789: 53335 # example text';
+	const hidden = 'position:absolute;visibility:hidden;pointer-events:none;left:0;top:0;min-width:0;';
+	const input = E('textarea', {
+		wrap: 'off', tabindex: '-1', 'aria-hidden': 'true',
+		style: hidden + 'width:1px;height:1px;padding:0;border:0;overflow:hidden;white-space:pre;',
+	}, [ sample ]);
+	for (const key of typography)
+		input.style[key] = editorStyle[key];
+	const row = E('span', { class: 'adguardhome-yaml-line active', style: hidden + 'width:max-content;' });
+	row.innerHTML = highlightYamlLine(sample);
+	try {
+		editor.before(input);
+		layer.append(row);
+		return Math.abs(input.scrollWidth - row.offsetWidth) <= 1;
+	} finally {
+		row.remove();
+		input.remove();
+	}
 }
 
 return view.extend({
@@ -181,6 +210,7 @@ return view.extend({
 			return operation.abandonInactiveLoad(operation.pageInactiveError());
 
 		this.yamlHash = result.sha256;
+		this.yamlPath = result.path;
 		this.loadedYaml = result.content;
 		this.yamlPageHide?.();
 		const mobile = window.matchMedia?.('(max-width: 700px), (any-pointer: coarse)');
@@ -216,6 +246,7 @@ return view.extend({
 			window.removeEventListener('pagehide', this.yamlPageHide);
 			window.removeEventListener('resize', checkLayout);
 			window.removeEventListener('orientationchange', checkLayout);
+			window.document?.fonts?.removeEventListener('loadingdone', checkLayout);
 			mobile?.removeEventListener?.('change', checkLayout);
 			if (layoutFrame != null)
 				window.cancelAnimationFrame(layoutFrame);
@@ -223,6 +254,7 @@ return view.extend({
 		window.addEventListener('pagehide', this.yamlPageHide, { once: true });
 		window.addEventListener('resize', checkLayout);
 		window.addEventListener('orientationchange', checkLayout);
+		window.document?.fonts?.addEventListener('loadingdone', checkLayout);
 		mobile?.addEventListener?.('change', checkLayout);
 		this.editorNotice = E('p', { class: 'alert-message error', role: 'status', hidden: true });
 		this.draftStatus = E('span', { class: 'adguardhome-yaml-draft', role: 'status', hidden: true }, _('Unsaved changes'));
@@ -368,7 +400,7 @@ return view.extend({
 		}
 	},
 
-	async reloadYaml() {
+	async reloadYaml(saved = null) {
 		const result = normalizeYaml(await operation.requestActive(
 			callGetYaml,
 			this.pageScope,
@@ -378,14 +410,21 @@ return view.extend({
 		if (!result.sha256)
 			throw new Error(_('The YAML configuration is unavailable.'));
 
+		// The job reports the final bytes after any core migration. The CAS
+		// revision also includes the path and is only used for the next save.
+		if (saved && (!saved.path || result.path !== saved.path || result.contentHash !== saved.contentHash))
+			return false;
+
 		this.yamlEditor.value = result.content;
 		this.loadedYaml = result.content;
 		this.yamlHash = result.sha256;
+		this.yamlPath = result.path;
 		this.pathValue.textContent = result.path || _('Unavailable');
 		this.editorNotice.hidden = true;
 		this.editorNotice.textContent = '';
 		this.refreshYamlEditor();
 		this.yamlEditor.readOnly = this.operationBusy || !this.yamlHash || !L.hasViewPermission();
+		return true;
 	},
 
 	hasDraft() {
@@ -423,7 +462,7 @@ return view.extend({
 		const editor = yamlTextOrigin(this.yamlEditor);
 		const highlight = yamlTextOrigin(this.yamlHighlight);
 		if (Math.abs(editor.x - highlight.x) > 1 || Math.abs(editor.y - highlight.y) > 1 ||
-		    editor.fontSize !== highlight.fontSize || editor.lineHeight !== highlight.lineHeight) {
+		    !yamlTextWidthsMatch(this.yamlEditor, this.yamlHighlight, editor.style, highlight.style)) {
 			// Keep the same native textarea, selection, undo stack and draft.
 			this.yamlMisaligned = true;
 			this.refreshYamlEditor();
@@ -587,6 +626,7 @@ return view.extend({
 			return;
 
 		this.setBusy(true);
+		const path = this.yamlPath;
 		const content = String(this.yamlEditor.value ?? '').replace(/\r\n?/g, '\n');
 		const operationTicket = operation.start();
 
@@ -619,7 +659,11 @@ return view.extend({
 
 			this.invalidateYamlEditor();
 			try {
-				await this.reloadYaml();
+				if (!await this.reloadYaml({ path, contentHash: result.sha256 })) {
+					this.invalidateYamlEditor(_('YAML was saved. The editor could not verify that the current path and content still match the saved file. Your draft has been kept.'));
+					operation.failure(this.editorNotice.textContent, operationTicket);
+					return;
+				}
 			} catch (error) {
 				if (operation.isPageInactiveError(error) || !operation.isPageActive(scope))
 					return;

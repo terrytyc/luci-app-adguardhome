@@ -6,6 +6,7 @@ for name in memory_copy_live_data_locked memory_walk_data memory_verify_running_
 	memory_collect_old_rules; do
 	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" "$name")"
 done
+. "$script_dir/lib/memory-plan.sh"
 temporary="$(mktemp -d)"
 trap 'rm -rf "$temporary"' EXIT
 MEMORY_ACTIVE=1
@@ -41,6 +42,8 @@ official_socket_snapshot() { OFFICIAL_SOCKET_PIDS=123; }
 official_memory_data_mount_visible() { [ "${WRONG_MOUNT:-0}" = 0 ]; }
 querylog_before_writeback() {
 	[ "$1:$2" = "$source:$target" ] || return 1
+	[ -n "$3" ] || return 1
+	printf '%s\n' "$3" >"$temporary/last-plan"
 	QUERYLOG_SKIP_RELATIVE="${TEST_SKIP_LOG:-}"
 	QUERYLOG_SKIP_CURRENT="${TEST_SKIP_CURRENT:-0}"
 	[ "${TEST_LOG_FAILURE:-0}" = 0 ]
@@ -156,6 +159,32 @@ for name in .123abc.txt456 .123.txt456abc .123.txt .txt456 123.txt .hidden .999.
 	cmp "$source/filters/$name" "$target/filters/$name"
 done
 cmp "$source/other/.123.txt456" "$target/other/.123.txt456"
+
+# A second real preflight must budget neither the skipped download nor
+# any bytes for the already allocated unchanged files. A new database is
+# charged, even if an unrelated persistent file will eventually be pruned.
+if [ -n "${UCODE:-}" ]; then
+	memory_copy_live_data_locked
+	read -r growth _ <"$temporary/last-plan"
+	[ "$growth" = 0 ]
+	dd if=/dev/zero of="$source/new.db" bs=1024 count=128 2>/dev/null
+	memory_copy_live_data_locked
+	read -r growth _ <"$temporary/last-plan"
+	[ "$growth" = 128 ]
+fi
+(
+	# A partial plan or walk failure must never authorize an offline
+	# quarantine, even if the other pipeline stage succeeds.
+	memory_walk_data() { return 1; }
+	rc=0
+	memory_copy_live_data_locked 0 || rc=$?
+	[ "$rc" = 1 ]
+	memory_walk_data() { return 0; }
+	memory_writeback_plan() { printf 'conflict\n'; return 1; }
+	rc=0
+	memory_copy_live_data_locked 0 || rc=$?
+	[ "$rc" = 1 ]
+)
 
 # A low-space decision affects only the exact managed path, and only for
 # this copy. A refused check must never reach rsync.

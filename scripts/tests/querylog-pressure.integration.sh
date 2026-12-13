@@ -30,10 +30,18 @@ chmod 755 "$base/lib" "$base/modules"
 chmod 644 "$base/guard.uc"
 # The dynamic loader and its libraries must be accessible after dropping uid.
 cp -P "$root"/usr/lib/*.so* "$base/lib/"
-guard() {
+probe() {
 	setpriv --reuid=853 --regid=853 --clear-groups \
 		"$base/lib/ld-musl-x86_64.so.1" --library-path "$base/lib" \
-		"$base/ucode" -L "$base/modules" "$base/guard.uc" "$1" "$work" "$target"
+		"$base/ucode" -L "$base/modules" "$base/guard.uc" "$1" "$work" "$target" "${2:-}"
+}
+plan() {
+	find "$data" -mindepth 1 -printf '%P\0' | probe plan "$data"
+}
+guard() {
+	local budget=
+	if [[ $1 == save ]]; then budget=$(plan) || return 1; fi
+	probe "$1" "$budget"
 }
 write() {
 	dd if=/dev/zero of="$1" bs=1024 count="$2" status=none
@@ -64,15 +72,56 @@ write "$data/$old" 1024
 write "$data/$current" 1024
 write "$target/$old" 1024
 write "$target/$current" 512
-write "$target/fill" 6080
+write "$target/fill" 5984
 [[ $(guard save) == '. 1' ]]
 [[ ! -e $target/$old && -s $target/$current && -s $data/$old && -s $data/$current ]]
-write "$target/fill" 7050
+write "$target/fill" 7000
 [[ $(guard save) == '. 2' ]]
 [[ ! -e $target/$current && -s $data/$current ]]
 write "$target/fill" 0
 [[ -z $(guard save) ]]
 echo 'ok - reserve calculated on backing partition, refill suppressed only under pressure'
+# 1024 KiB above reserve. The two managed logs already match in size.
+# Test database and rule growth together, including a pending shrink
+# which must not be counted as free space until it really happens.
+write "$data/$old" 512
+write "$data/$current" 512
+mkdir "$data/filters" "$target/filters"
+chown 853:853 "$data/filters" "$target/filters"
+write "$data/filters/8.txt" 512
+write "$target/filters/8.txt" 256
+for extra in 1024 1536 2048; do
+	write "$target/fill" 4864
+	write "$target/$old" 512
+	write "$target/$current" 512
+	write "$data/stats.db" "$extra"
+	[[ $(plan) == "$((extra + 256)) ." ]]
+	case "$extra" in
+		1024) [[ $(guard save) == '. 1' && -s $target/$current ]] ;;
+		1536) [[ $(guard save) == '. 2' && ! -e $target/$current ]] ;;
+		2048) if guard save 2>/dev/null; then echo 'oversize write-back accepted' >&2; exit 1; fi ;;
+	esac
+	[[ ! -e $target/$old && -s $data/$old && -s $data/$current && -s $data/stats.db ]]
+done
+write "$target/fill" 0
+write "$data/stats.db" 128
+write "$data/$old" 1024
+write "$data/$current" 1024
+truncate -s 128K "$target/stats.db"
+[[ $(plan) == '384 .' ]]
+write "$target/stats.db" 128
+[[ $(plan) == '256 .' ]]
+if printf 'stats.db' | probe plan "$data" 2>/dev/null; then echo 'partial input accepted' >&2; exit 1; fi
+stale=$(plan)
+config "$base/external"
+if probe save "$stale" 2>/dev/null; then echo 'stale plan accepted' >&2; exit 1; fi
+write "$target/fill" 6400
+if guard save 2>/dev/null; then echo 'external path bypassed data budget' >&2; exit 1; fi
+write "$target/fill" 0
+write "$target/filters/8.txt" 0
+write "$target/stats.db" 0
+write "$data/filters/8.txt" 0
+echo 'ok - positive DB/rule growth, sparse files, space after both removals and changed paths'
 config '../../unknown'
 guard save
 write "$target/fill" 7050

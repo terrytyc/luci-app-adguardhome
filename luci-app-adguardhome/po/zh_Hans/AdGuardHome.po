@@ -360,6 +360,9 @@ msgstr "无法保存 YAML 配置：%s"
 msgid "The YAML configuration was saved and applied, but the editor could not reload it: %s. Refresh this page before editing again."
 msgstr "YAML 配置已保存并应用，但编辑器无法重新载入：%s。请刷新此页面后再继续编辑。"
 
+msgid "YAML was saved. The editor could not verify that the current path and content still match the saved file. Your draft has been kept."
+msgstr "YAML 已保存。无法确认当前文件的路径和内容是否仍与保存时一致，已为你保留草稿。"
+
 msgid "The server did not accept the YAML update job."
 msgstr "服务器未接受 YAML 更新任务。"
 

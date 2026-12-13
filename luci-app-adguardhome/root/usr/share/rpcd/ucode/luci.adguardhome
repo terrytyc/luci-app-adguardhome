@@ -2110,7 +2110,8 @@ const methods = {
 		call: function() {
 			let yaml = read_yaml();
 			return yaml
-				? { content: yaml.content, sha256: yaml.sha256, path: yaml.path }
+				? { content: yaml.content, sha256: yaml.sha256, path: yaml.path,
+					content_sha256: yaml.raw_hash }
 				: { error: 'YAML configuration is unavailable' };
 		},
 	},

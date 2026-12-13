@@ -198,13 +198,11 @@ assert.doesNotMatch(overview + yaml, /POLL_LIMIT|consecutiveErrors/,
 	'all three update flows must share the bounded job polling implementation');
 assert.doesNotMatch(log, /operation\.(?:start|success|failure)\(/,
 	'read-only log refreshes must not show an apply countdown or apply result');
-const reloadBody = yaml.slice(yaml.indexOf('\tasync handleReload('), yaml.indexOf('\tasync reloadYaml()'));
+const reloadBody = yaml.slice(yaml.indexOf('\tasync handleReload('), yaml.indexOf('\tasync reloadYaml('));
 assert.doesNotMatch(reloadBody, /operation\.(?:start|success|failure)\(/,
 	'reloading YAML from disk must not claim configuration changes were applied');
 assert.doesNotMatch(overview, /this\.settingsRevision/,
 	'the authoritative settings snapshot must own its revision');
-assert.doesNotMatch(yaml, /this\.yamlPath/,
-	'the displayed YAML path must not have an unused mirrored property');
 assert.doesNotMatch(log, /this\.logLines/,
 	'the selected line count must come directly from the select control');
 

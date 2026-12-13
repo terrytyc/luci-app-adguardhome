@@ -135,7 +135,12 @@ if (ARGV[0] == 'template') {
 		let status = methods.get_yaml_update.call({ args: { token: submit.token } });
 		if (status.error || (status.state == 'done' && !status.ok))
 			die(sprintf('Template migration failed: %J', status));
-		if (status.state == 'done') exit(0);
+		if (status.state == 'done') {
+			let saved = methods.get_yaml.call();
+			if (saved.path != yaml.path || !status.sha256 || saved.content_sha256 != status.sha256)
+				die('Final YAML digest/path did not match the migration result');
+			exit(0);
+		}
 	}
 	die('Template worker did not finish');
 }
