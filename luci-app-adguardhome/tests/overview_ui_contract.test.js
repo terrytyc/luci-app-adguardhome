@@ -187,7 +187,9 @@ assert.match(css, /details\.cbi-section > summary\s*\{[^}]*min-height:\s*40px;[^
 	'the collapsible log headings must keep their native marker and section spacing');
 assert.match(css, /\.cbi-value-description\s*\{[^}]*font-size:\s*13px;[^}]*line-height:\s*1\.5;[^}]*color:\s*inherit;[^}]*opacity:\s*1/,
 	'help must remain readable without overriding light or dark theme text colors');
-assert.match(source, /Only data is copied to RAM; the core executable and YAML stay in place/);
+assert.match(source, /Local mode uses the persistent directory directly\. Memory mode copies data to a separate working directory in RAM/);
+assert.match(source, /form\.ListValue,\s*'run_from_memory',[\s\S]*?option\.value\('0', _\('Local storage'\)\);\s*option\.value\('1', _\('Memory'\)\);/);
+assert.match(css, /\.adguardhome-status-grid dd\s*\{[^}]*overflow-wrap: anywhere/);
 assert.equal((source.match(/power loss/g) ?? []).length, 1,
 	'the RAM consistency warning should be explained once, not repeated for the interval');
 assert.match(source, /0 disables scheduled write-back\. A normal stop or restart still writes data back/);

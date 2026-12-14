@@ -30,7 +30,7 @@ MAX_UCI_CONFIG_SIZE=1048576
 # Linux permits 4095 pathname bytes; reserve the 55-byte LuCI stage suffix.
 MAX_WORK_DIR_LENGTH=4040
 MAX_WORK_DIR_COMPONENT_LENGTH=255
-# v4 has 148 literal bytes, one work directory and six unsigned 64-bit fields.
+# v5 has 148 literal bytes, one work directory and six unsigned 64-bit fields.
 MAX_MEMORY_STATE_LENGTH=$((MAX_WORK_DIR_LENGTH + 148 + 6 * 20))
 MANAGED_JAIL_OPTION="managed_jail_mount"
 MANAGED_TLS_FINGERPRINT="managed_tls_fingerprint"
@@ -52,7 +52,6 @@ KEEP_FILE="/lib/upgrade/keep.d/luci-app-adguardhome"
 MEMORY_RUNTIME_DIR="/tmp/luci-app-adguardhome-memory"
 MEMORY_WORK_DIR="${MEMORY_RUNTIME_DIR}/work"
 MEMORY_DATA_DIR="${MEMORY_WORK_DIR}/data"
-MEMORY_BACKING_DATA_MOUNT="${MEMORY_RUNTIME_DIR}/backing-data"
 MEMORY_STATE_FILE="${MEMORY_RUNTIME_DIR}/state"
 MEMORY_MIN_TMP_RESERVE_KIB=16384
 MEMORY_MIN_SYSTEM_RESERVE_KIB=32768
@@ -488,14 +487,12 @@ recover_yaml_install_stage() {
 }
 
 official_work_tree_safe() (
-	local directory="$1" ram=0
-	# The official service chowns the complete tree. Permit only the
-	# authenticated RAM bind beneath it, including same-device mounts.
+	local directory="$1"
+	# The official init recursively changes ownership of both trees.
 	if [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
 		memory_state_load light || exit 1
 		[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$directory" ] || exit 1
-		memory_bindings_valid "$directory" || exit 1
-		ram=1
+		uid853_data_tree_is_writable "$MEMORY_WORK_DIR" || exit 1
 	fi
 	# BusyBox find has no -links. Batch quoted metadata without reading
 	# untrusted file contents. Do not follow links, even inside data/.
@@ -504,7 +501,7 @@ official_work_tree_safe() (
 		set -o pipefail
 		export LC_ALL=C
 		before="$(/usr/bin/sha256sum /proc/self/mountinfo)" || exit 1
-		awk -v base="$1/" -v ram="$3" "$4" /proc/self/mountinfo || exit 1
+		awk -v base="$1/" "$3" /proc/self/mountinfo || exit 1
 		/usr/bin/find "$1" -print0 |
 			xargs -0 -r -n 128 ls -ldnQ |
 			awk "$2" || exit 1
@@ -515,8 +512,8 @@ official_work_tree_safe() (
 		$1 ~ /^-/ && $2 == 1 { next }
 		{ exit 1 }
 		END { if (!NR) exit 1 }
-	' "$ram" '
-		index($5, base) == 1 && !(ram && $5 == base "data") { exit 1 }
+	' '
+		index($5, base) == 1 { exit 1 }
 	' >/dev/null 2>&1
 )
 
@@ -725,12 +722,7 @@ memory_active_layout_valid() {
 		found=1
 	done
 	[ "$found" = 1 ] || return 1
-	# The active pair and the unmounted RAM source share one mountinfo read.
-	if [ "${MEMORY_MOUNTS_SUSPENDED:-0}" = 1 ]; then
-		tree_is_mount_free "$MEMORY_WORK_DIR"
-	else
-		memory_bindings_valid "$backing"
-	fi
+	memory_bindings_valid "$backing"
 }
 
 memory_active_tree_valid() {
@@ -772,7 +764,13 @@ memory_state_load() {
 			*) return 2 ;;
 		esac
 	done <"$MEMORY_STATE_FILE"
-	[ "$version" = 4 ] || return 2
+	# Only the pre-upgrade adapter can authenticate an intact v4 pair
+	# after APK replaced the old coordinator despite a failed preinst.
+	if [ "${1:-}" = upgrade_v4 ]; then
+		[ "$version" = 4 ] && type agh_validate_v4 >/dev/null 2>&1 || return 2
+	else
+		[ "$version" = 5 ] || return 2
+	fi
 	for numeric in "$device" "$inode" "$persistent_data_device" \
 		"$persistent_data_inode" "$memory_data_device" "$memory_data_inode"; do
 		case "$numeric" in ""|*[!0-9]*) return 2 ;; esac
@@ -781,20 +779,17 @@ memory_state_load() {
 	memory_backing_identity "$backing" || return 2
 	[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = "$device:$inode" ] || return 2
 	MEMORY_STATE_PERSISTENT_WORK_DIR="${backing%/}"
-	if [ "${1:-full}" = light ]; then
+	if [ "${1:-}" = upgrade_v4 ]; then
+		agh_validate_v4 "$backing" "$persistent_data_device" "$persistent_data_inode" \
+			"$memory_data_device" "$memory_data_inode" || return 2
+	elif [ "${1:-full}" = light ]; then
 		memory_active_layout_valid "$backing" || return 2
 	else
 		memory_active_tree_valid "$backing" || return 2
 	fi
-	if [ "${MEMORY_MOUNTS_SUSPENDED:-0}" = 1 ]; then
-		memory_suspended_identities_match "$backing" \
-			"$persistent_data_device" "$persistent_data_inode" \
-			"$memory_data_device" "$memory_data_inode" || return 2
-	else
-		memory_binding_identities_match "$backing" \
-			"$persistent_data_device" "$persistent_data_inode" \
-			"$memory_data_device" "$memory_data_inode" || return 2
-	fi
+	[ "${1:-}" = upgrade_v4 ] || memory_binding_identities_match "$backing" \
+		"$persistent_data_device" "$persistent_data_inode" \
+		"$memory_data_device" "$memory_data_inode" || return 2
 	MEMORY_STATE_PERSISTENT_WORK_DIR="${backing%/}"
 	MEMORY_STATE_BACKING_DEVICE="$device"
 	MEMORY_STATE_BACKING_INODE="$inode"
@@ -806,18 +801,9 @@ memory_state_load() {
 	return 0
 }
 
-memory_state_binds_persistent() {
-	local requested="${1%/}" state_rc=0
-	if [ "${MEMORY_STATE_VALIDATED:-0}" = 1 ] &&
-	   [ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$requested" ]; then
-		return 0
-	fi
-	memory_state_load "${MEMORY_STATE_CHECK:-full}" || state_rc=$?
-	[ "$state_rc" = 0 ] &&
-		[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$requested" ]
-}
-
 # @include runtime-settings
+
+# @include ram-paths
 
 # The official YAML is the sole runtime authority for the DNS listener.  The
 # packaged value 53335 is only present in the clean-install template; an
@@ -1243,30 +1229,10 @@ tree_has_no_nested_mounts() {
 	' /proc/self/mountinfo
 }
 
-memory_binding_mounts_valid() {
-	local backing="${1%/}" target="${2%/}" work="${MEMORY_WORK_DIR%/}"
-	case "$backing" in /*) ;; *) return 1 ;; esac
-	case "$target" in /*) ;; *) return 1 ;; esac
-	case "$work" in /*) ;; *) return 1 ;; esac
-	[ -r /proc/self/mountinfo ] || return 1
-	awk -v backing="$backing" -v target="$target" -v work="$work" '
-		{
-			path = $5
-			if (path == work || index(path, work "/") == 1) nested = 1
-			if (path == backing) backing_count++
-			else if (index(path, backing "/") == 1) nested = 1
-			if (path == target) target_count++
-			else if (index(path, target "/") == 1) nested = 1
-		}
-		END { exit backing_count == 1 && target_count == 1 && !nested ? 0 : 1 }
-	' /proc/self/mountinfo
-}
-
-uid853_mounted_tree_is_writable() {
+uid853_data_tree_is_writable() {
 	local tree="$1"
 	[ -d "$tree" ] && [ ! -L "$tree" ] || return 1
-	path_is_exact_mountpoint "$tree" || return 1
-	tree_has_no_nested_mounts "$tree" || return 1
+	tree_is_mount_free "$tree" || return 1
 	# BusyBox find lacks -links and -writable. Batch numeric metadata using
 	# quoted file names so a newline cannot forge a record. The service owns
 	# every entry, so only its owner bits grant access. An in-place update of
@@ -1274,7 +1240,7 @@ uid853_mounted_tree_is_writable() {
 	# shellcheck disable=SC2016
 	run_bounded 30 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
-		-n AGHMountedDataScan -x /bin/sh -- -c '
+		-n AGHDataAccess -x /bin/sh -- -c '
 			set -o pipefail
 			[ -w "$1" ] && [ -x "$1" ] || exit 1
 			export LC_ALL=C
@@ -1288,68 +1254,32 @@ uid853_mounted_tree_is_writable() {
 			{ exit 1 }
 			END { if (!NR) exit 1 }
 		' >/dev/null 2>&1 || return 1
-	tree_has_no_nested_mounts "$tree"
+	tree_is_mount_free "$tree"
 }
 
+# Bind the v5 record to the two real directories. There is no mount alias.
 memory_bindings_valid() {
 	local backing="${1%/}" target
-	[ -n "$backing" ] || return 1
-	validate_managed_work_dir_namespace "$backing" || return 1
-	target="${backing}/data"
-	[ -d "$MEMORY_BACKING_DATA_MOUNT" ] &&
-		[ ! -L "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
-	[ -d "$target" ] && [ ! -L "$target" ] || return 1
-	if [ "${MEMORY_DETACHED_COPY:-0}" = 1 ]; then
-		# Only the visible RAM overlay has been removed. The original
-		# disk alias must still be a single mount of the recorded inode.
-		[ "${MEMORY_MOUNTS_SUSPENDED:-0}:${MEMORY_STATE_VALIDATED:-0}" = 1:1 ] &&
-			[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$backing" ] &&
-			tree_is_mount_free "$target" &&
-			path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT" &&
-			tree_has_no_nested_mounts "$MEMORY_BACKING_DATA_MOUNT" &&
-			[ "$target" -ef "$MEMORY_BACKING_DATA_MOUNT" ] &&
-			memory_suspended_identities_match "$backing" \
+	[ -n "$backing" ] && validate_managed_work_dir_namespace "$backing" || return 1
+	target="$backing/data"
+	[ -d "$target" ] && [ ! -L "$target" ] &&
+		[ -d "$MEMORY_DATA_DIR" ] && [ ! -L "$MEMORY_DATA_DIR" ] &&
+		[ ! "$target" -ef "$MEMORY_DATA_DIR" ] || return 1
+	# One mountinfo scan for both trees, including same-device binds.
+	awk -v disk="$target" -v ram="$MEMORY_WORK_DIR" '
+		$5 == disk || index($5, disk "/") == 1 ||
+		$5 == ram || index($5, ram "/") == 1 { exit 1 }
+		END { if (!NR) exit 1 }
+	' /proc/self/mountinfo || return 1
+	if [ "${MEMORY_STATE_VALIDATED:-0}" = 1 ]; then
+		[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$backing" ] &&
+			memory_binding_identities_match "$backing" \
 				"$MEMORY_STATE_PERSISTENT_DATA_DEVICE" "$MEMORY_STATE_PERSISTENT_DATA_INODE" \
 				"$MEMORY_STATE_MEMORY_DATA_DEVICE" "$MEMORY_STATE_MEMORY_DATA_INODE"
-		return
-	fi
-	memory_binding_mounts_valid "$MEMORY_BACKING_DATA_MOUNT" "$target" || return 1
-	[ "$target" -ef "$MEMORY_DATA_DIR" ] || return 1
-	[ ! "$MEMORY_BACKING_DATA_MOUNT" -ef "$MEMORY_DATA_DIR" ] || return 1
-	if [ "${MEMORY_STATE_VALIDATED:-0}" = 1 ]; then
-		memory_binding_identities_match "$backing" \
-			"$MEMORY_STATE_PERSISTENT_DATA_DEVICE" \
-			"$MEMORY_STATE_PERSISTENT_DATA_INODE" \
-			"$MEMORY_STATE_MEMORY_DATA_DEVICE" \
-			"$MEMORY_STATE_MEMORY_DATA_INODE"
 	fi
 }
 
-# Prove that the private backing alias still names the original on-disk data
-# inode and that both the visible workdir/data mount and the RAM source name the
-# same tmpfs inode.  Path equality alone cannot authenticate a bind mount.
 memory_binding_identities_match() {
-	local backing="${1%/}" persistent_device="$2" persistent_inode="$3"
-	local memory_device="$4" memory_inode="$5" target
-	local actual_device actual_inode numeric
-	target="${backing}/data"
-	for numeric in "$persistent_device" "$persistent_inode" \
-		"$memory_device" "$memory_inode"; do
-		case "$numeric" in ""|*[!0-9]*) return 1 ;; esac
-	done
-	memory_backing_identity "$MEMORY_BACKING_DATA_MOUNT" || return 1
-	actual_device="$MEMORY_IDENTITY_DEVICE"
-	actual_inode="$MEMORY_IDENTITY_INODE"
-	[ "$actual_device:$actual_inode" = "$persistent_device:$persistent_inode" ] || return 1
-	memory_backing_identity "$MEMORY_DATA_DIR" || return 1
-	actual_device="$MEMORY_IDENTITY_DEVICE"
-	actual_inode="$MEMORY_IDENTITY_INODE"
-	[ "$actual_device:$actual_inode" = "$memory_device:$memory_inode" ] || return 1
-	[ -d "$target" ] && [ ! -L "$target" ] &&
-		[ "$target" -ef "$MEMORY_DATA_DIR" ]
-}
-
-memory_suspended_identities_match() {
 	local backing="${1%/}" persistent_device="$2" persistent_inode="$3"
 	local memory_device="$4" memory_inode="$5"
 	memory_backing_identity "${backing}/data" || return 1
@@ -1360,41 +1290,23 @@ memory_suspended_identities_match() {
 		"$memory_device:$memory_inode" ]
 }
 
-memory_activate_data_bindings() {
-	local backing="${1%/}" target
-	[ -n "$backing" ] || return 1
-	target="${backing}/data"
-	memory_runtime_dir_valid || return 1
-	[ -d "$MEMORY_DATA_DIR" ] && [ ! -L "$MEMORY_DATA_DIR" ] &&
-		uid853_tree_is_plain "$MEMORY_DATA_DIR" || return 1
-	[ -d "$target" ] && [ ! -L "$target" ] &&
-		tree_is_mount_free "$target" || return 1
-	[ ! -e "$MEMORY_BACKING_DATA_MOUNT" ] &&
-		[ ! -L "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
-	mkdir -m 0700 "$MEMORY_BACKING_DATA_MOUNT" || return 1
-	chown 0:0 "$MEMORY_BACKING_DATA_MOUNT" || {
-		rmdir "$MEMORY_BACKING_DATA_MOUNT" 2>/dev/null || true
-		return 1
-	}
-	if ! /bin/mount -o bind "$target" "$MEMORY_BACKING_DATA_MOUNT" ||
-	   ! path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT" ||
-	   ! [ "$MEMORY_BACKING_DATA_MOUNT" -ef "$target" ] ||
-	   ! uid853_mounted_tree_is_writable "$MEMORY_BACKING_DATA_MOUNT"; then
-		log_error "Cannot verify writable, service-owned, single-link backing data for RAM mode"
-		/bin/umount "$MEMORY_BACKING_DATA_MOUNT" >/dev/null 2>&1 || true
-		rmdir "$MEMORY_BACKING_DATA_MOUNT" 2>/dev/null || true
-		return 1
-	fi
-	if ! /bin/mount -o bind "$MEMORY_DATA_DIR" "$target" ||
-	   ! memory_bindings_valid "$backing"; then
-		if path_is_exact_mountpoint "$target" && [ "$target" -ef "$MEMORY_DATA_DIR" ]; then
-			/bin/umount "$target" >/dev/null 2>&1 || true
+# Only an upgrade from a busy v4 can leave old mount references here.
+# Never create a new mount. Recheck the exact inode before a normal unmount.
+memory_release_legacy_aliases() {
+	local path expected
+	for path in "$MEMORY_RUNTIME_DIR/legacy-overlay" "$MEMORY_RUNTIME_DIR/backing-data"; do
+		[ -e "$path" ] || [ -L "$path" ] || continue
+		[ -d "$path" ] && [ ! -L "$path" ] || return 1
+		case "$path" in
+			*/legacy-overlay) expected="$MEMORY_DATA_DIR" ;;
+			*) expected="$MEMORY_BACKING_WORK_DIR/data" ;;
+		esac
+		if path_is_exact_mountpoint "$path"; then
+			[ "$path" -ef "$expected" ] && tree_has_no_nested_mounts "$path" &&
+				/bin/umount "$path" || return 1
 		fi
-		/bin/umount "$MEMORY_BACKING_DATA_MOUNT" >/dev/null 2>&1 || true
-		rmdir "$MEMORY_BACKING_DATA_MOUNT" 2>/dev/null || true
-		return 1
-	fi
-	MEMORY_MOUNTS_SUSPENDED=0
+		tree_is_mount_free "$path" && root_private_directory "$path" && rmdir "$path" || return 1
+	done
 }
 
 memory_stop_error() {
@@ -1405,209 +1317,12 @@ memory_stop_error() {
 	return 1
 }
 
-memory_finish_busy_copy() (
-	# A short-lived writer can exit between EBUSY and the next process
-	# check. Recheck bytes after ordinary writers can no longer reach RAM.
-	local MEMORY_MOUNTS_SUSPENDED=1 MEMORY_DETACHED_COPY=1
-	# The logical data path now sees disk. Only this final pass may resolve
-	# the original query-log binding against the detached RAM directory.
-	export AGH_QUERYLOG_DETACHED_DATA="$MEMORY_DATA_DIR"
-	memory_bindings_valid "$1" && memory_copy_stopped_data_locked &&
-		memory_bindings_valid "$1"
-)
-
-memory_busy_holders() {
-	# Best effort, only after the last EBUSY. Bind aliases share inodes
-	# but have different mount IDs. Never emit paths, argv or process names.
-	local path="$2" holders
-	[ "$1" != backing ] || path="$MEMORY_BACKING_DATA_MOUNT"
-	holders="$(run_bounded 3 1 /usr/bin/ucode -e '
-		import * as fs from "fs";
-		function mount_id(info) {
-			return match(fs.readfile(info, 256) || "", /\nmnt_id:\s*([0-9]+)/)?.[1];
-		}
-		function directory_id(path) {
-			let dir = fs.open(path, "r");
-			if (!dir) return null;
-			let id = mount_id("/proc/self/fdinfo/" + dir.fileno());
-			dir.close();
-			return id;
-		}
-		let wanted = directory_id(ARGV[0]), proc = fs.opendir("/proc");
-		if (!wanted || !proc) exit(1);
-		let found = [], pid, budget = 8192;
-		while (length(found) < 4 && budget > 0 && (pid = proc.read())) {
-			if (!match(pid, /^[0-9]+$/)) continue;
-			let base = "/proc/" + pid + "/";
-			budget--;
-			if (directory_id(base + "cwd") == wanted) {
-				push(found, "pid=" + pid + " cwd");
-				continue;
-			}
-			let fds = fs.opendir(base + "fdinfo"), fd;
-			while (fds && budget > 0 && (fd = fds.read())) {
-				if (!match(fd, /^[0-9]+$/)) continue;
-				budget--;
-				if (mount_id(base + "fdinfo/" + fd) == wanted) {
-					push(found, "pid=" + pid + " fd=" + fd);
-					break;
-				}
-			}
-			fds?.close();
-		}
-		print(join(", ", found));
-	' "$path" 2>/dev/null)" || holders=""
-	memory_stop_error "$1 mount busy after retries${holders:+ ($holders)}. Run cd / in affected shells and close open files"
-}
-
-memory_suspend_data_bindings() {
-	local backing="${1%/}" target stage message delay=1
-	[ -n "$backing" ] || return 1
-	target="${backing}/data"
-	while :; do
-		memory_bindings_valid "$backing" || {
-			memory_stop_error "mount verification failed"
-			return 1
-		}
-		if ! message="$(LC_ALL=C /bin/umount "$target" 2>&1)" ||
-		   [ -L "$target" ] || ! tree_is_mount_free "$target"; then
-			stage=overlay
-		elif [ "$delay" -gt 1 ] && ! memory_finish_busy_copy "$backing"; then
-			stage="final write-back after busy mount"
-			message=""
-		elif ! message="$(LC_ALL=C /bin/umount "$MEMORY_BACKING_DATA_MOUNT" 2>&1)" ||
-		     ! tree_is_mount_free "$MEMORY_BACKING_DATA_MOUNT"; then
-			stage=backing
-		elif ! rmdir "$MEMORY_BACKING_DATA_MOUNT" 2>/dev/null; then
-			stage=directory
-			message=""
-		else
-			MEMORY_MOUNTS_SUSPENDED=1
-			return 0
-		fi
-		# Never wait with disk data exposed through the normal RAM path.
-		# Restore the authenticated pair first, including on a failed retry.
-		memory_restore_data_bindings_after_suspend_failure "$backing" || {
-			memory_stop_error "$stage cleanup failed and mounts could not be restored"
-			return 1
-		}
-		case "$message" in
-			*"Resource busy"*|*"resource busy"*|*"target is busy"*) ;;
-			*) memory_stop_error "$stage cleanup failed"; return 1 ;;
-		esac
-		if [ "$delay" -gt 4 ]; then
-			memory_busy_holders "$stage" "$target"
-			return 1
-		fi
-		log_error "AdGuard Home RAM stop: $stage mount busy, retrying in ${delay}s"
-		sleep "$delay" || return 1
-		delay=$((delay * 2))
-		# The integration lock remains held. Recheck external writers and
-		# mount identities before detaching and rechecking the final copy.
-		if official_running || adguard_uid_process_exists ||
-		   ! memory_private_state_file "$MEMORY_STATE_FILE"; then
-			memory_stop_error "unsafe to retry mount cleanup"
-			return 1
-		fi
-	done
-}
-
-# Reconstruct the exact authenticated active pair after any ordered-suspend
-# failure.  Restore the persistent alias first while workdir/data still exposes
-# the on-disk inode, then restore the RAM overlay.  A foreign mount or changed
-# inode is never hidden by a compensating bind.
-memory_restore_data_bindings_after_suspend_failure() {
-	local backing="${1%/}" target metadata mode links owner group remainder
-	local alias_mounted=0 target_mounted=0
-	[ -n "$backing" ] && [ "${MEMORY_STATE_VALIDATED:-0}" = 1 ] || return 1
-	target="${backing}/data"
-	memory_runtime_dir_valid || return 1
-	memory_backing_identity "$MEMORY_DATA_DIR" || return 1
-	[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = \
-		"$MEMORY_STATE_MEMORY_DATA_DEVICE:$MEMORY_STATE_MEMORY_DATA_INODE" ] || return 1
-	path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT" && alias_mounted=1
-	path_is_exact_mountpoint "$target" && target_mounted=1
-
-	if [ "$alias_mounted" = 1 ]; then
-		memory_backing_identity "$MEMORY_BACKING_DATA_MOUNT" || return 1
-		[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = \
-			"$MEMORY_STATE_PERSISTENT_DATA_DEVICE:$MEMORY_STATE_PERSISTENT_DATA_INODE" ] || return 1
-	else
-		# Without the alias, the persistent inode must still be visible at the
-		# ordinary data path.  A RAM or foreign mount here cannot be repaired.
-		[ "$target_mounted" = 0 ] || return 1
-		[ -d "$target" ] && [ ! -L "$target" ] || return 1
-		memory_backing_identity "$target" || return 1
-		[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = \
-			"$MEMORY_STATE_PERSISTENT_DATA_DEVICE:$MEMORY_STATE_PERSISTENT_DATA_INODE" ] || return 1
-		if [ -e "$MEMORY_BACKING_DATA_MOUNT" ] ||
-		   [ -L "$MEMORY_BACKING_DATA_MOUNT" ]; then
-			[ -d "$MEMORY_BACKING_DATA_MOUNT" ] &&
-				[ ! -L "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
-			metadata="$(LC_ALL=C ls -ldn "$MEMORY_BACKING_DATA_MOUNT" 2>/dev/null)" || return 1
-			read -r mode links owner group remainder <<-EOF
-			$metadata
-			EOF
-			[ "$mode:$owner:$group" = "drwx------:0:0" ] || return 1
-			rmdir "$MEMORY_BACKING_DATA_MOUNT" || return 1
-		fi
-		mkdir -m 0700 "$MEMORY_BACKING_DATA_MOUNT" || return 1
-		chown 0:0 "$MEMORY_BACKING_DATA_MOUNT" || {
-			rmdir "$MEMORY_BACKING_DATA_MOUNT" 2>/dev/null || true
-			return 1
-		}
-		if ! /bin/mount -o bind "$target" "$MEMORY_BACKING_DATA_MOUNT" ||
-		   ! path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT"; then
-			/bin/umount "$MEMORY_BACKING_DATA_MOUNT" >/dev/null 2>&1 || true
-			rmdir "$MEMORY_BACKING_DATA_MOUNT" 2>/dev/null || true
-			return 1
-		fi
-		memory_backing_identity "$MEMORY_BACKING_DATA_MOUNT" || return 1
-		[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = \
-			"$MEMORY_STATE_PERSISTENT_DATA_DEVICE:$MEMORY_STATE_PERSISTENT_DATA_INODE" ] || return 1
-	fi
-
-	if [ "$target_mounted" = 1 ]; then
-		memory_backing_identity "$target" || return 1
-		[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = \
-			"$MEMORY_STATE_MEMORY_DATA_DEVICE:$MEMORY_STATE_MEMORY_DATA_INODE" ] || return 1
-	else
-		# The alias can still point at the original disk inode after the
-		# exposed directory has been replaced. Never hide that change.
-		[ -d "$target" ] && [ ! -L "$target" ] &&
-			tree_is_mount_free "$target" &&
-			[ "$target" -ef "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
-		/bin/mount -o bind "$MEMORY_DATA_DIR" "$target" || return 1
-	fi
-	MEMORY_MOUNTS_SUSPENDED=0
-	memory_bindings_valid "$backing"
-}
-
-memory_remove_incomplete_bindings() {
-	local backing="${1%/}" target
-	[ -n "$backing" ] || return 1
-	target="${backing}/data"
-	if path_is_exact_mountpoint "$target"; then
-		[ -d "$MEMORY_DATA_DIR" ] && [ "$target" -ef "$MEMORY_DATA_DIR" ] || return 1
-		/bin/umount "$target" || return 1
-	fi
-	if path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT"; then
-		[ -d "$target" ] && [ ! -L "$target" ] &&
-			tree_is_mount_free "$target" &&
-			tree_has_no_nested_mounts "$MEMORY_BACKING_DATA_MOUNT" &&
-			[ "$target" -ef "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
-		/bin/umount "$MEMORY_BACKING_DATA_MOUNT" || return 1
-	fi
-	if [ -e "$MEMORY_BACKING_DATA_MOUNT" ] || [ -L "$MEMORY_BACKING_DATA_MOUNT" ]; then
-		[ -d "$MEMORY_BACKING_DATA_MOUNT" ] &&
-			[ ! -L "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
-		rmdir "$MEMORY_BACKING_DATA_MOUNT" || return 1
-	fi
-	MEMORY_MOUNTS_SUSPENDED=1
-}
-
 restore_workdir_access() {
-	chown "$2:$3" "$1" && chmod 0700 "$1"
+	local rc=0
+	# Revoke traversal even if restoring the original group fails.
+	chmod 0700 "$1" || rc=1
+	chown "$2:$3" "$1" || rc=1
+	return "$rc"
 }
 
 # Discard only a preparation that never published the volatile active-state
@@ -1626,7 +1341,7 @@ memory_discard_incomplete_runtime_locked() {
 		return
 	fi
 	# A published state belongs to the normal loader, including its full inode
-	# and bind-mount verification.  Never reinterpret or delete it here.
+	# and directory verification.  Never reinterpret or delete it here.
 	if [ -e "$MEMORY_STATE_FILE" ] || [ -L "$MEMORY_STATE_FILE" ]; then
 		return 0
 	fi
@@ -1634,7 +1349,7 @@ memory_discard_incomplete_runtime_locked() {
 	adguard_uid_process_exists && return 1
 	validate_managed_work_dir_namespace "$backing" || return 1
 	memory_prepare_runtime_dir_valid || return 1
-	memory_remove_incomplete_bindings "$backing" || return 1
+	tree_is_mount_free "$MEMORY_RUNTIME_DIR" || return 1
 	for entry in \
 		"$MEMORY_RUNTIME_DIR"/* \
 		"$MEMORY_RUNTIME_DIR"/.[!.]* \
@@ -1761,7 +1476,7 @@ memory_copy_data_to_runtime() {
 	local source="$1" target="$2"
 	[ -d "$source" ] && [ ! -L "$source" ] || return 1
 	[ ! -e "$target" ] && [ ! -L "$target" ] || return 1
-	uid853_tree_is_plain "$source" || return 1
+	uid853_data_tree_is_writable "$source" || return 1
 	mkdir -m 0700 "$target" || return 1
 	chown "${ADGUARD_UID}:${ADGUARD_GID}" "$target" || return 1
 	run_bounded 120 2 \
@@ -1830,7 +1545,7 @@ memory_write_state() {
 	device="$MEMORY_IDENTITY_DEVICE"
 	inode="$MEMORY_IDENTITY_INODE"
 	memory_bindings_valid "$backing" || return 1
-	memory_backing_identity "$MEMORY_BACKING_DATA_MOUNT" || return 1
+	memory_backing_identity "$backing/data" || return 1
 	persistent_data_device="$MEMORY_IDENTITY_DEVICE"
 	persistent_data_inode="$MEMORY_IDENTITY_INODE"
 	memory_backing_identity "$MEMORY_DATA_DIR" || return 1
@@ -1840,7 +1555,7 @@ memory_write_state() {
 		"$persistent_data_device" "$persistent_data_inode" \
 		"$memory_data_device" "$memory_data_inode" || return 1
 	temporary="$(mktemp "${MEMORY_RUNTIME_DIR}/.state.XXXXXX")" || return 1
-	if ! printf 'version=4\npersistent_work_dir=%s\nbacking_device=%s\nbacking_inode=%s\npersistent_data_device=%s\npersistent_data_inode=%s\nmemory_data_device=%s\nmemory_data_inode=%s\n' \
+	if ! printf 'version=5\npersistent_work_dir=%s\nbacking_device=%s\nbacking_inode=%s\npersistent_data_device=%s\npersistent_data_inode=%s\nmemory_data_device=%s\nmemory_data_inode=%s\n' \
 		"$backing" "$device" "$inode" \
 		"$persistent_data_device" "$persistent_data_inode" \
 		"$memory_data_device" "$memory_data_inode" >"$temporary" ||
@@ -1862,17 +1577,15 @@ memory_write_state() {
 }
 
 memory_remove_active_tree() (
-	local MEMORY_STATE_FILE="$MEMORY_STATE_FILE.retired" MEMORY_MOUNTS_SUSPENDED=1
+	local MEMORY_STATE_FILE="$MEMORY_STATE_FILE.retired"
 	official_running && exit 1
 	adguard_uid_process_exists && exit 1
 	tree_is_mount_free "$MEMORY_RUNTIME_DIR" || exit 1
-	# The retired record keeps the original v4 identity fields. Authenticate
+	# The retired record keeps the original v5 identity fields. Authenticate
 	# both unmounted data directories again, even on the first cleanup attempt.
 	memory_state_load full || exit 1
 	validate_work_dir_mount_dependency "$MEMORY_STATE_PERSISTENT_WORK_DIR" || exit 1
 	tree_is_mount_free "$MEMORY_STATE_PERSISTENT_WORK_DIR/data" || exit 1
-	[ ! -e "$MEMORY_BACKING_DATA_MOUNT" ] &&
-		[ ! -L "$MEMORY_BACKING_DATA_MOUNT" ] || exit 1
 	# MEMORY_RUNTIME_DIR is root-owned and non-writable by uid 853, so the work
 	# leaf cannot be replaced. After validation the tree is disposable; an
 	# interrupted rm can use the normal unpublished-tree cleanup on retry.
@@ -1889,6 +1602,10 @@ memory_prepare_runtime_locked() {
 	official_running && return 1
 	adguard_uid_process_exists && return 1
 	validate_work_dir_mount_dependency "$persistent_work_dir" || return 1
+	ram_paths_compatible "$persistent_config_file" "$persistent_work_dir" || {
+		log_error "A YAML file path is incompatible with the RAM work directory. Check statistics, querylog and local filters"
+		return 1
+	}
 	memory_capacity_available || return 1
 	memory_discard_incomplete_runtime_locked "$persistent_work_dir" || return 1
 	data_source="${persistent_work_dir}/data"
@@ -1923,11 +1640,10 @@ memory_prepare_runtime_locked() {
 				mkdir -m 0700 "$data_target" &&
 				chown "${ADGUARD_UID}:${ADGUARD_GID}" "$data_target" || exit 1
 		fi
-		MEMORY_MOUNTS_SUSPENDED=1
 		memory_capacity_available copied &&
 			chmod 0700 "$MEMORY_WORK_DIR" &&
 			memory_active_layout_valid "$persistent_work_dir" &&
-			memory_activate_data_bindings "$persistent_work_dir" || exit 1
+			uid853_data_tree_is_writable "$MEMORY_WORK_DIR" || exit 1
 		if [ "$restore_access" = 1 ]; then
 			restore_workdir_access "$persistent_work_dir" \
 				"$original_owner" "$original_group" || exit 1
@@ -1939,15 +1655,14 @@ memory_prepare_runtime_locked() {
 		return 1
 	fi
 	# The preparation subshell keeps its permission trap local; load the state
-	# it published so the caller retains the verified mount/inode identities.
-	MEMORY_MOUNTS_SUSPENDED=0
+	# it published so the caller retains the verified directory identities.
 	memory_state_load light || return 1
 	MEMORY_ACTIVE=1
 	MEMORY_BACKING_WORK_DIR="$persistent_work_dir"
 	previous_work_dir="$persistent_work_dir"
 	work_dir="$persistent_work_dir"
 	config_file="$persistent_config_file"
-	# Only the data child is bound into RAM; the persistent YAML needs no rewrite.
+	# The official service receives a separate work path at launch only.
 	log_error "AdGuard Home data directory prepared in memory from ${persistent_work_dir}/data"
 	return 0
 }
@@ -2038,7 +1753,7 @@ memory_verify_running_mount() (
 	local supervisor="${1:-}" mismatch="${MEMORY_RUNTIME_DIR}/mount-mismatch" visibility=0
 	[ "${MEMORY_ACTIVE:-0}" = 1 ] || exit 0
 	[ ! -e "$mismatch" ] && [ ! -L "$mismatch" ] || {
-		log_error "RAM write-back blocked after a core mount mismatch; check both data copies"
+		log_error "RAM write-back blocked after a core workdir mismatch; check both data copies"
 		exit 1
 	}
 	if [ -z "$supervisor" ]; then
@@ -2067,7 +1782,7 @@ memory_verify_running_mount() (
 		*) exit 1 ;;
 	esac
 	memory_runtime_dir_valid && (umask 077; set -C; : >"$mismatch") || true
-	log_error "Official core is not using the RAM data mount; refusing to overwrite persistent data"
+	log_error "Official core is not using the RAM work directory; refusing to overwrite persistent data"
 	exit 1
 )
 
@@ -2081,6 +1796,8 @@ memory_verify_running_mount() (
 # it computes a bounded plan. No second shell pipeline or timer is needed.
 memory_writeback_plan() {
 	local AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML=""
+	local AGH_QUERYLOG_DATA="$1"
+	export AGH_QUERYLOG_DATA
 	querylog_load_binding || AGH_QUERYLOG_BINDING=unverified
 	export AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML
 	run_bounded 120 2 \
@@ -2090,7 +1807,7 @@ memory_writeback_plan() {
 }
 
 memory_copy_live_data_locked() (
-	local source="${MEMORY_WORK_DIR}/data" target="$MEMORY_BACKING_DATA_MOUNT"
+	local source="${MEMORY_WORK_DIR}/data" target="${MEMORY_BACKING_WORK_DIR}/data"
 	local AGH_OLD_IDS=""
 	local backing_fd=/proc/self/fd/9
 	local backing_device backing_inode core_pid="" require_live="${1:-1}"
@@ -2140,7 +1857,7 @@ memory_copy_live_data_locked() (
 	fi
 	# Incremental write-back only overwrites changed paths and deliberately retains
 	# extra persistent files.  Never clear or replace the persistent data root.
-	uid853_mounted_tree_is_writable "$target" || exit 1
+	uid853_data_tree_is_writable "$target" || exit 1
 	export AGH_OLD_IDS
 	set -o pipefail
 	set --
@@ -2243,7 +1960,7 @@ memory_copy_live_data_locked() (
 )
 
 memory_quarantine_stopped_conflicts_locked() (
-	local source="${MEMORY_WORK_DIR}/data" target="$MEMORY_BACKING_DATA_MOUNT"
+	local source="${MEMORY_WORK_DIR}/data" target="${MEMORY_BACKING_WORK_DIR}/data"
 	local quarantine scan_rc=0 state_rc=0
 	[ "$MEMORY_ACTIVE" = 1 ] && [ -n "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	official_running && exit 1
@@ -2252,7 +1969,7 @@ memory_quarantine_stopped_conflicts_locked() (
 	[ "$state_rc" = 0 ] || exit 1
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	memory_bindings_valid "$MEMORY_BACKING_WORK_DIR" || exit 1
-	uid853_mounted_tree_is_writable "$target" || exit 1
+	uid853_data_tree_is_writable "$target" || exit 1
 	quarantine="$(mktemp -d "$target/.luci-writeback.XXXXXX")" || exit 1
 	case "$quarantine" in
 		"$target"/.luci-writeback.??????) ;;
@@ -2267,7 +1984,7 @@ memory_quarantine_stopped_conflicts_locked() (
 		exit 1
 	}
 	# The authenticated trees contain only files and directories.  Move each
-	# conflicting destination aside on the same bind mount, so no old data is
+	# conflicting destination aside on the same filesystem, so no old data is
 	# destroyed if the retry still fails.
 	chown "${ADGUARD_UID}:${ADGUARD_GID}" "$quarantine" "$quarantine/items" || exit 1
 	# shellcheck disable=SC2016
@@ -2292,7 +2009,7 @@ memory_quarantine_stopped_conflicts_locked() (
 				: >"$quarantine/.moved" || exit 1
 			done
 		' -mindepth 1 || scan_rc=$?
-	uid853_mounted_tree_is_writable "$target" || exit 1
+	uid853_data_tree_is_writable "$target" || exit 1
 	[ "$scan_rc" = 0 ] || exit 1
 	if [ ! -e "$quarantine/.moved" ]; then
 		rmdir "$quarantine/items" "$quarantine" || exit 1
@@ -2306,6 +2023,43 @@ memory_quarantine_stopped_conflicts_locked() (
 )
 
 memory_copy_stopped_data_locked() {
+	# The official service normally owns the workdir. A validation or
+	# launch failure can leave a freshly seeded parent private to root.
+	# The normal stop needs only the built-in owner test.
+	if [ "${MEMORY_STATE_VALIDATED:-0}" = 1 ] &&
+	   [ -O "$MEMORY_BACKING_WORK_DIR" ] && root_private_directory "$MEMORY_BACKING_WORK_DIR"; then
+		memory_copy_private_stopped_data_locked
+	else
+		memory_save_stopped_data_locked
+	fi
+}
+
+memory_copy_private_stopped_data_locked() (
+	local backing="$MEMORY_BACKING_WORK_DIR" held=/proc/self/fd/182
+	[ "$MEMORY_ACTIVE" = 1 ] && [ ! -L "$held" ] || exit 1
+	official_running && exit 1
+	adguard_uid_process_exists && exit 1
+	memory_verify_running_mount && memory_state_load light &&
+		[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$backing" ] &&
+		validate_work_dir_mount_dependency "$backing" &&
+		validate_dedicated_work_dir "$backing" || exit 1
+	# Grant traverse only on the authenticated directory. Keep it pinned for
+	# rollback even if its pathname is replaced while the copy is running.
+	exec 182<"$backing" || exit 1
+	memory_backing_identity "$held" &&
+		[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = \
+			"$MEMORY_STATE_BACKING_DEVICE:$MEMORY_STATE_BACKING_INODE" ] &&
+		root_private_directory "$held/." && [ "$held" -ef "$backing" ] || exit 1
+	trap 'restore_workdir_access /proc/self/fd/182/. 0 0 || exit 1' EXIT
+	trap 'exit 1' HUP INT QUIT TERM
+	chown "0:$ADGUARD_GID" "$held/." && chmod 0710 "$held/." &&
+		[ "$held" -ef "$backing" ] || exit 1
+	# The lowered walkers must not inherit a root-open directory descriptor.
+	(exec 182<&-; memory_save_stopped_data_locked) || exit 1
+	[ "$held" -ef "$backing" ]
+)
+
+memory_save_stopped_data_locked() {
 	local copy_rc=0 quarantine_rc=0 old_ids=""
 	if [ -n "${MEMORY_WORK_DIR:-}" ] && [ -d "$MEMORY_WORK_DIR/data/filters" ]; then
 		old_ids="$(memory_collect_old_rules "$MEMORY_WORK_DIR/data" "$MEMORY_BACKING_WORK_DIR" plan)" || return 1
@@ -2407,7 +2161,7 @@ memory_collect_old_rules() {
 # longer exist in the authenticated RAM tree.  The live copy remains additive
 # so a concurrent database update can never race a deletion.
 memory_prune_stopped_data_locked() (
-	local source="${MEMORY_WORK_DIR}/data" target="$MEMORY_BACKING_DATA_MOUNT"
+	local source="${MEMORY_WORK_DIR}/data" target="${MEMORY_BACKING_WORK_DIR}/data"
 	local state_rc=0
 	[ "$MEMORY_ACTIVE" = 1 ] && [ -n "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	official_running && exit 1
@@ -2417,7 +2171,7 @@ memory_prune_stopped_data_locked() (
 	memory_state_load light || state_rc=$?
 	[ "$state_rc" = 0 ] || exit 1
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
-	uid853_mounted_tree_is_writable "$target" || exit 1
+	uid853_data_tree_is_writable "$target" || exit 1
 	memory_collect_old_rules "$source" "$MEMORY_BACKING_WORK_DIR" prune "${1:-}" || exit 1
 	# shellcheck disable=SC2016
 	memory_walk_data AGHDataPrune "$target" "$source" '
@@ -3754,41 +3508,6 @@ uci_guard_rollback_configs() {
 	return 1
 }
 
-memory_commit_official_persistent_paths() {
-	local backing="${1%/}"
-	validate_managed_work_dir_namespace "$backing" || return 1
-	uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}" >/dev/null 2>&1 || return 1
-	uci_guard_no_delta "$OFFICIAL_CONFIG" || return 1
-	if ! uci -q set "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.config_file=${backing}/AdGuardHome.yaml" ||
-	   ! uci -q set "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.work_dir=${backing}"; then
-		uci -q revert "$OFFICIAL_CONFIG" >/dev/null 2>&1 || true
-		return 1
-	fi
-	if ! uci -q commit "$OFFICIAL_CONFIG"; then
-		uci -q revert "$OFFICIAL_CONFIG" >/dev/null 2>&1 || true
-		return 1
-	fi
-	[ "$(uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.config_file")" = "${backing}/AdGuardHome.yaml" ] &&
-		[ "$(uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.work_dir")" = "$backing" ] &&
-		uci_guard_no_delta "$OFFICIAL_CONFIG" &&
-		refresh_managed_config_snapshot
-}
-
-memory_restore_official_persistent_paths() {
-	local backing
-	[ "$MEMORY_ACTIVE" = 1 ] || return 0
-	backing="${MEMORY_BACKING_WORK_DIR%/}"
-	[ -n "$backing" ] && memory_state_binds_persistent "$backing" || return 1
-	# A pending edit never authorizes a commit. The read-only stop path
-	# already validated the saved paths, and must leave them unchanged.
-	if [ "${MEMORY_STOP_COMMITTED:-0}" = 1 ]; then
-		[ "$persistent_work_dir" = "$backing" ] &&
-			[ "$persistent_config_file" = "$backing/AdGuardHome.yaml" ]
-		return
-	fi
-	memory_commit_official_persistent_paths "$backing"
-}
-
 uci_guard_configs_unchanged() {
 	local directory="$1" snapshot target old_signature new_signature
 	snapshot="${directory}/${OFFICIAL_CONFIG}"
@@ -3954,19 +3673,14 @@ memory_data_jail_count() {
 	config_list_foreach "$OFFICIAL_SECTION" jail_mount_rw collect_memory_data_jail_mount
 }
 
-# The official jail already mounts work_dir read-write, but that ordinary bind
-# does not carry the nested RAM data bind into ujail.  Keep exactly one explicit
-# child mount while RAM mode is active.  This derived jail_mount_rw entry is the
-# sole persistent record; actual RAM state continues to require the authenticated
-# state file and mount identities.
+# Remove only obsolete data entries derived by the v4 coordinator.
+# The official service already exposes its config and work directories.
 sync_memory_data_jail_access_persistent() {
-	local desired="" backing candidate checked="" changed=0
-	[ "$MEMORY_ACTIVE" != 1 ] || desired="${MEMORY_BACKING_WORK_DIR%/}/data"
+	local backing candidate checked="" changed=0
 	for backing in "$previous_work_dir" "$persistent_work_dir" \
 		"$MEMORY_BACKING_WORK_DIR"; do
 		[ -n "$backing" ] || continue
 		candidate="${backing%/}/data"
-		[ "$candidate" = "$desired" ] && continue
 		line_list_contains "$candidate" "$checked" && continue
 		checked="${checked}
 ${candidate}"
@@ -3977,23 +3691,14 @@ ${candidate}"
 			>/dev/null 2>&1 || return 1
 		changed=1
 	done
-	if [ -n "$desired" ]; then
-		memory_data_jail_count "$desired" || return 1
-		case "$MEMORY_DATA_JAIL_COUNT" in
-			0)
-				uci -q add_list \
-					"${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.jail_mount_rw=${desired}" || return 1
-				changed=1
-				;;
-			1) ;;
-			*) return 1 ;;
-		esac
-	fi
-	[ "$changed" != 0 ] || return 0
+	[ "$changed" = 1 ] || return 0
 	uci -q commit "$OFFICIAL_CONFIG" || return 1
-	[ -z "$desired" ] && return 0
-	memory_data_jail_count "$desired" || return 1
-	[ "$MEMORY_DATA_JAIL_COUNT" = 1 ]
+	while IFS= read -r candidate; do
+		[ -n "$candidate" ] || continue
+		memory_data_jail_count "$candidate" && [ "$MEMORY_DATA_JAIL_COUNT" = 0 ] || return 1
+	done <<-EOF
+	$checked
+	EOF
 }
 
 sync_official_uci_persistent() {
@@ -5018,7 +4723,7 @@ install_check() (
 		OFFICIAL_SOCKET_SNAPSHOT_READY=1
 		if ! dns_port_listening; then
 			if ! official_memory_data_mount_visible; then
-				failure='the supervised core cannot see the active RAM data mount'
+				failure='the supervised core is not using the active RAM work directory'
 			else
 				failure="the supervised core is not listening on DNS port ${dns_port} for ${redirect_mode}"
 			fi
@@ -5080,7 +4785,16 @@ start_official_core() {
 	if [ -z "${QUERYLOG_START_PATH:-}" ]; then
 		QUERYLOG_START_PATH="$(querylog_guard inspect "$work_dir")" || QUERYLOG_START_PATH=unverified
 	fi
-	"$OFFICIAL_SERVICE" start >/dev/null 2>&1
+	if [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
+		[ "$MEMORY_BACKING_WORK_DIR" = "$work_dir" ] &&
+			[ "$config_file" = "$work_dir/AdGuardHome.yaml" ] &&
+			ram_paths_compatible "$config_file" "$work_dir" &&
+			memory_bindings_valid "$work_dir" || return 1
+		/bin/sh /etc/rc.common /usr/share/luci-app-adguardhome/ram-service.sh \
+			start_ram "$config_file"
+	else
+		"$OFFICIAL_SERVICE" start >/dev/null 2>&1
+	fi
 }
 
 official_running() {
@@ -5103,31 +4817,38 @@ official_pid() {
 }
 
 official_memory_data_mount_visible() {
-	local pid jail_data supervisor="${1:-}"
+	local pid jail_data supervisor="${1:-}" flag arg actual_work actual_config
 	[ "$MEMORY_ACTIVE" = 1 ] || return 0
 	[ -n "$OFFICIAL_SOCKET_PIDS" ] || return 1
 	for pid in $OFFICIAL_SOCKET_PIDS; do
-		jail_data="/proc/${pid}/root${MEMORY_BACKING_WORK_DIR}/data"
-		[ -d "$jail_data" ] && [ ! -L "$jail_data" ] || return 1
-		[ "$jail_data" -ef "$MEMORY_DATA_DIR" ] && continue
-		[ -n "$supervisor" ] || return 1
-		# Pin both directories and recheck the same supervised process before
-		# classifying a mismatch. Failed reads and disappearing PIDs are unknown.
-		if (
-			exec 7<"$jail_data" 8<"$MEMORY_DATA_DIR" || exit 1
-			[ -d /proc/self/fd/7 ] && [ -d /proc/self/fd/8 ] &&
-				[ ! /proc/self/fd/7 -ef /proc/self/fd/8 ] || exit 1
-			[ "$(official_pid)" = "$supervisor" ] &&
-				pid_is_supervised_descendant "$pid" "$supervisor" || exit 1
-			case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
-				"$CORE_BINARY"|"$CORE_BINARY (deleted)") ;;
-				*) exit 1 ;;
+		# A jail can see both the config directory and the RAM workdir.
+		# Check the live writer's arguments as well as its directory inode.
+		flag="" actual_work="" actual_config=""
+		[ -r "/proc/$pid/cmdline" ] || return 1
+		while IFS= read -r -d '' arg; do
+			case "$flag" in
+				--work-dir) [ -z "$actual_work" ] || return 1; actual_work="$arg" ;;
+				--config) [ -z "$actual_config" ] || return 1; actual_config="$arg" ;;
+				*) case "$arg" in
+					--work-dir|--config) flag="$arg"; continue ;;
+					--work-dir=*|--config=*|-c|-w) return 1 ;;
+				   esac ;;
 			esac
-			[ "$jail_data" -ef /proc/self/fd/7 ] &&
-				[ "$MEMORY_DATA_DIR" -ef /proc/self/fd/8 ]
-		); then
-			return 2
+			flag=""
+		done <"/proc/$pid/cmdline" || return 1
+		[ -z "$flag" ] && [ -n "$actual_work" ] && [ -n "$actual_config" ] || return 1
+		jail_data="/proc/$pid/root$MEMORY_DATA_DIR"
+		if [ "$actual_work" = "$MEMORY_WORK_DIR" ] &&
+		   [ "$actual_config" = "$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml" ] &&
+		   [ -d "$jail_data" ] && [ ! -L "$jail_data" ] &&
+		   [ "$jail_data" -ef "$MEMORY_DATA_DIR" ]; then
+			continue
 		fi
+		[ -n "$supervisor" ] && [ "$(official_pid)" = "$supervisor" ] &&
+			pid_is_supervised_descendant "$pid" "$supervisor" || return 1
+		case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
+			"$CORE_BINARY"|"$CORE_BINARY (deleted)") return 2 ;;
+		esac
 		return 1
 	done
 	return 0
@@ -6144,18 +5865,6 @@ fail_safe_locked() {
 	return "$rc"
 }
 
-memory_reactivate_after_deactivation_failure() {
-	local backing="${1%/}"
-	[ -n "$backing" ] || return 1
-	official_running && return 1
-	# Only the two bind mounts changed. Restore the exact recorded inodes,
-	# without allocating a temporary watchdog marker or rewriting v4 state.
-	memory_private_state_file "$MEMORY_STATE_FILE" &&
-		tree_is_mount_free "$MEMORY_RUNTIME_DIR" &&
-		tree_is_mount_free "$backing/data" &&
-		memory_restore_data_bindings_after_suspend_failure "$backing"
-}
-
 memory_deactivate_locked() {
 	local old_backing
 	[ "$MEMORY_ACTIVE" = 1 ] || return 0
@@ -6166,11 +5875,14 @@ memory_deactivate_locked() {
 	old_backing="$MEMORY_BACKING_WORK_DIR"
 	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped ||
 		log_error "Unable to check stopped RAM query log space"
-	# The core is stopped but both authenticated mounts remain present.  Copy
-	# RAM data through the backing alias, then prune stale entries only after a
-	# complete copy; never replace the data root.
 	memory_copy_stopped_data_locked || {
 		memory_stop_error "write-back, pruning or sync failed"
+		return 1
+	}
+	# A v4 upgrade can have parked a busy reference outside both trees.
+	# Let its user leave before retiring data. New generations have none.
+	memory_release_legacy_aliases || {
+		memory_stop_error "old v4 directory still in use; run cd / and close old files"
 		return 1
 	}
 	if ! memory_runtime_dir_valid || ! memory_private_state_file "$MEMORY_STATE_FILE" ||
@@ -6178,16 +5890,13 @@ memory_deactivate_locked() {
 		memory_stop_error "state verification failed"
 		return 1
 	fi
-	memory_suspend_data_bindings "$old_backing" || return 1
-	# Same-directory rename needs no new tmpfs data block. A failed final
-	# scan can be resumed without replaying rsync over the durable copy.
-	if ! memory_restore_official_persistent_paths ||
-	   ! mv "$MEMORY_STATE_FILE" "$MEMORY_STATE_FILE.retired"; then
-		memory_stop_error "persistent path restore or state retirement failed"
-		memory_reactivate_after_deactivation_failure "$old_backing" >/dev/null 2>&1 ||
-			memory_stop_error "mount restoration failed"
+	# UCI already contains the requested persistent paths. In particular do
+	# not roll a pending workdir transition back to the old directory.
+	memory_bindings_valid "$old_backing" &&
+		mv "$MEMORY_STATE_FILE" "$MEMORY_STATE_FILE.retired" || {
+		memory_stop_error "directory verification or state retirement failed"
 		return 1
-	fi
+	}
 	memory_remove_active_tree || {
 		memory_stop_error "retired directory cleanup failed"
 		return 1
@@ -6199,7 +5908,7 @@ memory_deactivate_locked() {
 	work_dir="$persistent_work_dir"
 	config_file="$persistent_config_file"
 	# The next regular start reconciles the jail entry. Do not commit or
-	# revert any staged plugin options while retiring an existing mount.
+	# revert any staged plugin options while retiring the current RAM directory.
 	[ "${MEMORY_STOP_COMMITTED:-0}" != 1 ] || return 0
 	# Only an enabled start needs a new YAML for TLS access. Stopping must not
 	# initialize or validate the newly selected workdir.
@@ -6232,7 +5941,7 @@ memory_prepare_or_fallback_locked() {
 	[ "$memory_requested" = 1 ] || return 0
 	[ "$MEMORY_ACTIVE" != 1 ] || return 0
 	memory_prepare_runtime_locked && return 0
-	# Never start a disk core through an unpublished leftover overlay, or
+	# Never start a disk core through an partial directory, or
 	# discard a generation whose state was published before preparation failed.
 	[ ! -e "$MEMORY_STATE_FILE" ] && [ ! -L "$MEMORY_STATE_FILE" ] &&
 		memory_discard_incomplete_runtime_locked "$persistent_work_dir" &&
@@ -6335,7 +6044,7 @@ querylog_load_binding() {
 
 querylog_bind_runtime() (
 	local record="$NORMALIZER_RUNTIME_DIR/querylog-runtime" process pid supervisor signature temporary
-	local QUERYLOG_PROCESS metadata baseline="${1:-}" expected="" previous="" revision=""
+	local QUERYLOG_PROCESS metadata baseline="${1:-}" expected="" previous="" revision="" runtime
 	if [ "${2:-}" = stop ]; then
 		# Reuse the supervisor and exact jail already authenticated by the
 		# caller. Never transfer permission to a different PID or directory.
@@ -6362,9 +6071,12 @@ querylog_bind_runtime() (
 	signature="${metadata%%$'\n'*}"
 	[ "$signature" != "$metadata" ] || exit 1
 	[ -z "$previous" ] || [ "$signature" = "$previous" ] || exit 1
+	runtime="$work_dir"
+	[ "${MEMORY_ACTIVE:-0}" != 1 ] || runtime="$MEMORY_WORK_DIR"
 	[ "${signature##*|}" = "$QUERYLOG_START_PATH" ] &&
 		[ "$work_dir" -ef "/proc/$pid/root$work_dir" ] &&
-		[ "$work_dir/data" -ef "/proc/$pid/root$work_dir/data" ] &&
+		[ "$runtime" -ef "/proc/$pid/root$runtime" ] &&
+		[ "$runtime/data" -ef "/proc/$pid/root$runtime/data" ] &&
 		[ "$work_dir/AdGuardHome.yaml" -ef "/proc/$pid/root$work_dir/AdGuardHome.yaml" ] &&
 		[ "$QUERYLOG_START_PATH" -ef "/proc/$pid/root$QUERYLOG_START_PATH" ] || exit 1
 	querylog_process_identity "$pid" && [ "$process" = "$QUERYLOG_PROCESS" ] &&
@@ -6468,7 +6180,15 @@ querylog_live_record() {
 
 querylog_guard() (
 	local child="" watchdog="" rc=0 close_fds
-	local AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML=""
+	local AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML="" AGH_QUERYLOG_DATA="$2/data"
+	# The config directory always remains on disk. A live monitor gets the
+	# data directory from the supervised command, never from pending UCI.
+	case "$1" in
+		live) AGH_QUERYLOG_DATA="${QUERYLOG_RUNTIME_DATA:-$AGH_QUERYLOG_DATA}" ;;
+		ram|save|backing|stopped) AGH_QUERYLOG_DATA="$MEMORY_DATA_DIR" ;;
+		bind|record|inspect|respawn)
+			[ "${MEMORY_ACTIVE:-0}" != 1 ] || AGH_QUERYLOG_DATA="$MEMORY_DATA_DIR" ;;
+	esac
 	case "$1" in
 		live)
 			if [ -n "${4:-}" ]; then
@@ -6480,7 +6200,7 @@ querylog_guard() (
 			fi ;;
 		save|backing|stopped|ram|disk) querylog_load_binding || AGH_QUERYLOG_BINDING=unverified ;;
 	esac
-	export AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML
+	export AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML AGH_QUERYLOG_DATA
 	# Close inherited locks only in fresh sh -c processes. The calling ash
 	# may have saved its own redirections on high descriptors for restoration.
 	# shellcheck disable=SC2016
@@ -6595,7 +6315,6 @@ querylog_recover_stopped() (
 	# The init script and its monitor also match pidof AdGuardHome. Require
 	# positive procd and UID evidence rather than relying on a process name.
 	local report filesystem total used available rest listing instances running
-	[ "${MEMORY_MOUNTS_SUSPENDED:-0}" = 0 ] || exit 0
 	[ ! -e "$MEMORY_RUNTIME_DIR/mount-mismatch" ] &&
 		[ ! -L "$MEMORY_RUNTIME_DIR/mount-mismatch" ] || exit 0
 	# This fast path is only about room for the transaction. The guard still
@@ -6629,7 +6348,8 @@ querylog_recover_stopped() (
 querylog_check_running() {
 	# A committed edit may still be waiting for reload, or its reload may
 	# have failed. Bind cleanup to one running instance and its actual jail.
-	local listing instance="" flags work="" supervisor command argument pid root OFFICIAL_SOCKET_PIDS="" record=""
+	local listing instance="" flags work runtime="" config="" supervisor command argument pid root
+	local OFFICIAL_SOCKET_PIDS="" record="" QUERYLOG_RUNTIME_DATA mode="${1:-}"
 	QUERYLOG_CHECK_STAGE="procd lookup"
 	listing="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null)" || return 1
 	QUERYLOG_CHECK_STAGE="procd response"
@@ -6674,13 +6394,21 @@ querylog_check_running() {
 		case "$supervisor" in ""|0*|*[!0-9]*) return 1 ;; esac
 		[ "$command" = "$CORE_BINARY" ] || return 1
 		while IFS= read -r argument; do
-			[ "$argument" = --work-dir ] || continue
-			[ -z "$work" ] && IFS= read -r work && [ -n "$work" ] || return 1
+			case "$argument" in
+				--work-dir)
+					[ -z "$runtime" ] && IFS= read -r runtime && [ -n "$runtime" ] || return 1 ;;
+				--config)
+					[ -z "$config" ] && IFS= read -r config && [ -n "$config" ] || return 1 ;;
+				--work-dir=*|--config=*|-c|-w) return 1 ;;
+			esac
 		done
 	} <<-EOF
 	$instance
 	EOF
-	[ -n "$work" ] || return 1
+	work="${config%/AdGuardHome.yaml}"
+	[ -n "$work" ] && [ "$config" = "$work/AdGuardHome.yaml" ] || return 1
+	[ "$runtime" = "$work" ] || [ "$runtime" = "$MEMORY_WORK_DIR" ] || return 1
+	QUERYLOG_RUNTIME_DATA="$runtime/data"
 	QUERYLOG_CHECK_STAGE="work directory"
 	validate_managed_work_dir_namespace "$work" || return 1
 	if [ "${QUERYLOG_MONITOR_TICK:-}" != 1 ] || [ -e /etc/config/fstab ] || [ -L /etc/config/fstab ]; then
@@ -6696,19 +6424,21 @@ querylog_check_running() {
 		official_core_pids "$supervisor" || return 1
 	fi
 	QUERYLOG_CHECK_STAGE="core mount identity"
-	for pid in $OFFICIAL_SOCKET_PIDS; do
-		root="/proc/$pid/root$work"
-		[ "$root" -ef "$work" ] && [ "$root/data" -ef "$work/data" ] &&
-			[ "$root/AdGuardHome.yaml" -ef "$work/AdGuardHome.yaml" ] || return 1
-	done
+	set -- $OFFICIAL_SOCKET_PIDS
+	[ "$#" = 1 ] || return 1
+	pid="$1"
+	root="/proc/$pid/root"
+	[ "$root$work" -ef "$work" ] && [ "$root$config" -ef "$config" ] &&
+		[ "$root$runtime" -ef "$runtime" ] &&
+		[ "$root$QUERYLOG_RUNTIME_DATA" -ef "$QUERYLOG_RUNTIME_DATA" ] || return 1
 	QUERYLOG_CHECK_STAGE="space probe"
 	if [ -n "$record" ]; then
 		querylog_guard live "$work" "$pid" "$record"
-	elif [ "${1:-}" = live ]; then
+	elif [ "$mode" = live ]; then
 		querylog_guard live "$work" "$pid"
-	elif [ "$work/data" -ef "$MEMORY_DATA_DIR" ]; then
+	elif [ "$runtime" = "$MEMORY_WORK_DIR" ]; then
 		memory_state_load light && [ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$work" ] &&
-			querylog_guard ram "$work" "$MEMORY_BACKING_DATA_MOUNT"
+			querylog_guard ram "$work" "$work/data"
 	else
 		querylog_guard disk "$work"
 	fi
@@ -6844,7 +6574,7 @@ memory_status() (
 		"$memory_requested" "$MEMORY_ACTIVE" "$persistent_work_dir"
 	if [ "$MEMORY_ACTIVE" = 1 ]; then
 		printf 'active_work_dir=%s\nactive_data_dir=%s\nactive_config_file=%s\nbacking_work_dir=%s\n' \
-			"$persistent_work_dir" "$MEMORY_DATA_DIR" "$config_file" \
+			"$MEMORY_WORK_DIR" "$MEMORY_DATA_DIR" "$config_file" \
 			"$MEMORY_BACKING_WORK_DIR"
 	else
 		printf 'active_work_dir=%s\nactive_config_file=%s\n' \
@@ -7637,7 +7367,7 @@ monitor_interval_locked() {
 	# the writer lock. The other instance protects the live volume.
 	if [ "$MONITOR_SETTINGS_READY" = 1 ] && [ "$service_enabled" = 1 ] &&
 	   [ -n "${config_file:-}" ] && [ "$MEMORY_ACTIVE" = 1 ]; then
-		querylog_guard backing "$MEMORY_BACKING_WORK_DIR" "$MEMORY_BACKING_DATA_MOUNT" ||
+		querylog_guard backing "$MEMORY_BACKING_WORK_DIR" "$MEMORY_BACKING_WORK_DIR/data" ||
 			log_error "Unable to check persistent query log space"
 	fi
 	if [ "$MONITOR_SETTINGS_READY" = 1 ] &&
@@ -7866,7 +7596,7 @@ stop_wrapper_locked() {
 		   [ "$service_enabled" = 1 ] && [ "$memory_requested" = 1 ] &&
 		   [ "$MEMORY_BACKING_WORK_DIR" = "$persistent_work_dir" ]; then
 			# The same lock covers monitor replacement and the stopped
-			# checkpoint in orchestrate_core_locked. Keep both binds.
+			# checkpoint in orchestrate_core_locked. Reuse the RAM tree.
 			memory_bindings_valid "$MEMORY_BACKING_WORK_DIR"
 			return
 		fi

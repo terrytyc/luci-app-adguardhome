@@ -54,14 +54,14 @@ msgstr "正在准备修改账号…"
 msgid "Syntax highlighting is off for large files or very long lines. Editing and validation remain available."
 msgstr "文件较大或单行过长，已关闭语法高亮。仍可编辑和校验。"
 
-msgid "Persistent data and AdGuardHome.yaml are stored in this directory."
-msgstr "持久化 data 和 AdGuardHome.yaml 保存在此目录。"
+msgid "Both modes keep AdGuardHome.yaml and the persistent data directory here."
+msgstr "两种模式都在这里保存 AdGuardHome.yaml 和持久化的 data 目录。"
 
 msgid "Choose how LAN DNS reaches AdGuard Home. The listening port is read from YAML."
 msgstr "选择 LAN DNS 接入 AdGuard Home 的方式，监听端口从 YAML 读取。"
 
-msgid "Only data is copied to RAM; the core executable and YAML stay in place. Live write-back does not restart services and cannot guarantee consistency during concurrent changes or power loss."
-msgstr "仅将 data 放入内存，主程序和 YAML 保留在持久目录。直接回写不重启服务，不保证并发修改或断电时的数据一致性。"
+msgid "Local mode uses the persistent directory directly. Memory mode copies data to a separate working directory in RAM. Live write-back keeps the service running. Concurrent changes or power loss can cause data loss."
+msgstr "本地模式直接使用持久目录。内存模式将 data 复制到内存中的独立工作目录。在线回写时服务继续运行，并发修改或断电可能导致数据丢失。"
 
 msgid "0 disables scheduled write-back. A normal stop or restart still writes data back. Use 60 minutes or longer to reduce flash wear."
 msgstr "0 关闭定时回写，正常停止或重启仍会回写。建议设为 60 分钟或更长，以减少闪存磨损。"
@@ -108,20 +108,20 @@ msgstr "概览"
 msgid "Service status"
 msgstr "服务状态"
 
-msgid "Active storage"
-msgstr "当前存储模式"
+msgid "Storage mode"
+msgstr "运行模式"
 
 msgid "Memory"
-msgstr "内存"
+msgstr "内存模式"
 
-msgid "Persistent storage"
-msgstr "持久化存储"
+msgid "Local storage"
+msgstr "本地模式"
 
-msgid "Persistent storage (memory fallback)"
-msgstr "持久化存储（内存模式回退）"
+msgid "Local storage (memory fallback)"
+msgstr "本地模式（内存模式回退）"
 
-msgid "Persistent storage (memory on next start)"
-msgstr "持久化存储（下次启动使用内存）"
+msgid "Memory (next start)"
+msgstr "内存模式（下次启动生效）"
 
 msgid "Running"
 msgstr "运行中"
@@ -165,14 +165,14 @@ msgstr "作为 dnsmasq 上游"
 msgid "Redirect port 53"
 msgstr "重定向 53 端口"
 
-msgid "Working directory"
-msgstr "工作目录"
+msgid "Persistent directory"
+msgstr "持久目录"
 
 msgid "Verbose logging"
 msgstr "详细日志"
 
-msgid "Run from memory"
-msgstr "从内存运行"
+msgid "Active working directory"
+msgstr "当前工作目录"
 
 msgid "Memory write-back interval (minutes)"
 msgstr "内存数据回写周期（分钟）"

@@ -230,7 +230,7 @@ for scenario in disabled disabled_running disabled_ram disabled_dns ready lock s
 		yaml) yaml_ready=0 reason='unable to read a valid DNS port from the active YAML' ;;
 		no_core) core_running=0 reason='the supervised core has no owned sockets' ;;
 		no_monitor) reason='the service monitor or query log monitor is not running' ;;
-		no_memory) memory_visible=0 reason='the supervised core cannot see the active RAM data mount' ;;
+		no_memory) memory_visible=0 reason='the supervised core is not using the active RAM work directory' ;;
 		no_listener) dns_ready=0 reason='the supervised core is not listening on DNS port 53335 for none' ;;
 		no_integration) integration_rc=1 reason='DNS integration does not match none on port 53335' ;;
 		invalid_integration) integration_rc=2 reason='DNS integration configuration is unavailable or has pending changes' ;;

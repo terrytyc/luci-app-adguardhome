@@ -33,7 +33,7 @@ function same_entry(path, original) {
 
 // Only trust the canonical, unambiguous scalar emitted by the core. An
 // unrecognized custom path must never redirect cleanup to the default path.
-function log_directory(work, live, snapshot) {
+function log_directory(work, data, live, snapshot) {
 	let path = snapshot || work + '/AdGuardHome.yaml', st = lstat(path);
 	if (st?.type != 'file' || st.nlink != 1 || st.size > 524288)
 		return null;
@@ -107,7 +107,7 @@ function log_directory(work, live, snapshot) {
 	}
 	if (!seen || dir == null || file.read(1) !== '' || file.error() || !same_entry(path, st))
 		return null;
-	return dir ? replace(dir, /\/+$/, '') : work + '/data';
+	return dir ? replace(dir, /\/+$/, '') : data;
 }
 
 function same_live_config(live) {
@@ -576,10 +576,11 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 					return 0;
 				}
 				if (live.proof != proof || !same_entry(live.proc, live.process) ||
-				    !directory(dir) || !same_entry(dir, original) ||
 				    !same_live_config(live))
 					die('Live query log identity changed\n');
 			}
+			if (!directory(dir) || !same_entry(dir, original))
+				die('Query log directory changed before cleanup\n');
 			if (!unlink(file))
 				die('Unable to remove query log\n');
 			report_cleanup(file);
@@ -633,33 +634,42 @@ function main(mode, work, backing, arg) {
 			exit(3);
 	}
 	let before = mode == 'record' ? lstat(work + '/AdGuardHome.yaml') : null;
-	let path = log_directory(work, live, mode == 'inspect' ? backing : null);
-	let data = work + '/data';
+	// The YAML never moves. An empty dir_path follows the core's actual
+	// --work-dir, which may be the independent RAM tree.
+	let disk = work + '/data', data = getenv('AGH_QUERYLOG_DATA') || disk;
+	let path = log_directory(work, data, live, mode == 'inspect' ? backing : null);
+	let separate = data != disk;
+	if (!separate && (saving || mode == 'stopped' || mode == 'ram' || mode == 'backing'))
+		die('Missing independent RAM data directory\n');
+	// Explicit references to the persistent data tree are not valid RAM
+	// log targets. Do not grant permission even after a manual YAML edit.
+	if (separate && path && (path == disk || index(path, disk + '/') == 0)) {
+		if (saving)
+			die('Persistent query log path conflicts with RAM write-back\n');
+		path = null;
+	}
 	if (mode == 'inspect') {
 		if (!safe_path(path))
 			exit(3);
 		print(path + '\n');
 		return;
 	}
-	let signature = null, logical = path;
-	let detached = saving && getenv('AGH_QUERYLOG_DETACHED_DATA');
-	if (detached) {
-		// After EBUSY the overlay is gone, but the authenticated RAM source
-		// and backing alias remain. Bind to the original inodes and YAML,
-		// retaining the configured path as part of the recorded signature.
-		if ((ARGV[4] != 'stopped' && ARGV[4] != 'verify') ||
-		    !getenv('AGH_QUERYLOG_STOPPED_YAML') || (mode == 'plan' && arg != detached) ||
-		    !same_entry(data, lstat(backing)) || !path ||
-		    (path != data && index(path, data + '/') != 0))
-			path = null;
-		else {
-			path = detached + substr(path, length(data));
-			data = detached;
-		}
+	let signature = null, diskID = '';
+	let actual = directory(data) ? lstat(data) : null;
+	if (separate) {
+		let persistent = directory(disk) ? lstat(disk) : null;
+		if (!actual || !persistent || identity(actual) == identity(persistent) ||
+		    ((saving || mode == 'ram' || mode == 'backing') && backing != disk) ||
+		    (mode == 'plan' && arg != data))
+			die('Invalid RAM and persistent query log directories\n');
+		// Replacing either directory invalidates a prior binding, including
+		// permission to remove a persistent copy under disk pressure.
+		diskID = identity(persistent) + '|';
 	}
-	if (directory(path) && directory(data))
-		signature = identity(lstat(work)) + '|' + identity(lstat(data)) +
-			'|' + identity(lstat(path)) + '|' + logical;
+	let logs = path == data ? actual : (directory(path) ? lstat(path) : null);
+	if (logs && actual)
+		signature = identity(lstat(work)) + '|' + diskID + identity(actual) +
+			'|' + identity(logs) + '|' + path;
 	let yaml = lstat(work + '/AdGuardHome.yaml');
 	let revision = yaml ? join(':', [ identity(yaml), yaml.size, yaml.mtime, yaml.ctime ]) : null;
 	if (mode == 'bind' || mode == 'record' || mode == 'respawn') {
@@ -694,7 +704,7 @@ function main(mode, work, backing, arg) {
 	let internal = path && (path == data || index(path, data + '/') == 0) && directory(path);
 	if (mode == 'stopped') {
 		// No process root is available for external directories. The caller
-		// authenticated the RAM bind pair before entering this mode.
+		// authenticated both RAM and disk directories before entering here.
 		if (internal)
 			protect(path, true, null, null, 0, 0, null, true);
 		return;

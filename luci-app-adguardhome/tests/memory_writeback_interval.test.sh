@@ -99,7 +99,7 @@ require_text "$po_file" 'msgid "Memory write-back interval (minutes)"'
 writeback_body="$(function_body "$init_file" memory_writeback_locked_command)"
 copy_body="$(function_body "$init_file" memory_copy_live_data_locked)"
 prepare_body="$(function_body "$init_file" memory_prepare_runtime_locked)"
-writable_body="$(function_body "$init_file" uid853_mounted_tree_is_writable)"
+writable_body="$(function_body "$init_file" uid853_data_tree_is_writable)"
 ensure_body="$(function_body "$init_file" ensure_config_file)"
 orchestrate_body="$(function_body "$init_file" orchestrate_core_locked)"
 stop_body="$(function_body "$init_file" stop_wrapper_locked)"
@@ -197,7 +197,7 @@ done
 # The persistent directory is always reused: cp overwrites matching files while
 # retaining unrelated files.  No clear/recreate path is permitted.
 # shellcheck disable=SC2016
-printf '%s\n' "$copy_body" | grep -Fq -- 'uid853_mounted_tree_is_writable "$target"' || {
+printf '%s\n' "$copy_body" | grep -Fq -- 'uid853_data_tree_is_writable "$target"' || {
 	printf 'direct live data copy does not detect an unwritable persistent data tree\n' >&2
 	exit 1
 }
@@ -218,8 +218,8 @@ for forbidden_mutator in 'AGHDataClear' 'AGHDataMake' '/bin/rm' '/bin/mkdir'; do
 	fi
 done
 # shellcheck disable=SC2016
-printf '%s\n' "$copy_body" | grep -Fq -- 'target="$MEMORY_BACKING_DATA_MOUNT"' || {
-	printf 'direct live data copy does not target the authenticated persistent alias\n' >&2
+printf '%s\n' "$copy_body" | grep -Fq -- 'target="${MEMORY_BACKING_WORK_DIR}/data"' || {
+	printf 'direct live data copy does not target the authenticated persistent data directory\n' >&2
 	exit 1
 }
 # shellcheck disable=SC2016
@@ -245,7 +245,7 @@ if grep -Fq -- 'memory_begin_live_checkpoint' "$init_file"; then
 	printf 'v2.4 runtime still contains a path that can create a live checkpoint marker\n' >&2
 	exit 1
 fi
-# A normal wrapper restart directly copies to the persistent alias without
+# A normal wrapper restart directly copies to the persistent data directory without
 # tearing down the RAM generation; an orderly stop performs full deactivation.
 printf '%s\n' "$orchestrate_body" | grep -Fq -- 'if ! memory_copy_stopped_data_locked; then' || {
 	printf 'normal restart no longer writes stopped RAM data directly\n' >&2

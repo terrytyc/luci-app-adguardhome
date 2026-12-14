@@ -13,8 +13,6 @@ eval "$(function_body "$init_file" record_ready_core_runtime)"
 normalize_persistent_body="$(function_body "$init_file" normalize_managed_config_file_persistent)"
 normalize_body="$(function_body "$init_file" normalize_managed_config_file)"
 load_body="$(function_body "$init_file" load_settings)"
-suspend_body="$(function_body "$init_file" memory_suspend_data_bindings)"
-restore_body="$(function_body "$init_file" memory_restore_data_bindings_after_suspend_failure)"
 deactivate_body="$(function_body "$init_file" memory_deactivate_locked)"
 reconcile_body="$(function_body "$init_file" memory_reconcile_requested_storage_locked)"
 settings_body="$(function_body "$init_file" settings_update_locked)"
@@ -23,7 +21,7 @@ revision_body="$(function_body "$init_file" settings_current_revision)"
 orchestrate_body="$(function_body "$init_file" orchestrate_core_locked)"
 
 for body in "$normalize_persistent_body" "$normalize_body" \
-	"$load_body" "$suspend_body" "$restore_body" \
+	"$load_body" \
 	"$deactivate_body" "$reconcile_body" "$settings_body" \
 	"$values_revision_body" "$revision_body" \
 	"$orchestrate_body"; do
@@ -66,30 +64,11 @@ printf '%s\n' "$reconcile_body" |
 }
 copy_line="$(printf '%s\n' "$deactivate_body" |
 	grep -n 'memory_copy_stopped_data_locked || {' | cut -d: -f1)"
-suspend_line="$(printf '%s\n' "$deactivate_body" |
-	grep -n 'memory_suspend_data_bindings "$old_backing" || return 1' | cut -d: -f1)"
-[ -n "$copy_line" ] && [ -n "$suspend_line" ] &&
-	[ "$copy_line" -lt "$suspend_line" ] || {
-	printf 'old RAM data is not directly written back before bind removal\n' >&2
-	exit 1
-}
-
-# All ordered unmount failures now converge on one compensation path. Never
-# leave disk data visible through the RAM overlay while waiting for a retry.
-restore_line="$(printf '%s\n' "$suspend_body" |
-	grep -n 'memory_restore_data_bindings_after_suspend_failure "$backing" ||' | cut -d: -f1)"
-wait_line="$(printf '%s\n' "$suspend_body" | grep -n 'sleep "$delay"' | cut -d: -f1)"
-[ -n "$restore_line" ] && [ -n "$wait_line" ] && [ "$restore_line" -lt "$wait_line" ] || {
-	printf 'bind-suspend retries must first restore both mounts\n' >&2
-	exit 1
-}
-alias_bind_line="$(printf '%s\n' "$restore_body" |
-	grep -n 'mount -o bind "$target" "$MEMORY_BACKING_DATA_MOUNT"' | cut -d: -f1)"
-overlay_bind_line="$(printf '%s\n' "$restore_body" |
-	grep -n 'mount -o bind "$MEMORY_DATA_DIR" "$target"' | cut -d: -f1)"
-[ -n "$alias_bind_line" ] && [ -n "$overlay_bind_line" ] &&
-	[ "$alias_bind_line" -lt "$overlay_bind_line" ] || {
-	printf 'bind-suspend compensation does not restore alias before overlay\n' >&2
+retire_line="$(printf '%s\n' "$deactivate_body" |
+	grep -n 'mv "$MEMORY_STATE_FILE" "$MEMORY_STATE_FILE.retired"' | cut -d: -f1)"
+[ -n "$copy_line" ] && [ -n "$retire_line" ] &&
+	[ "$copy_line" -lt "$retire_line" ] || {
+	printf 'old RAM data is not directly written back before state retirement\n' >&2
 	exit 1
 }
 

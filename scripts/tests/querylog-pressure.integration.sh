@@ -14,8 +14,8 @@ mount --make-rprivate /
 base=$2
 mount -t tmpfs -o size=16m tmpfs "$base"
 work="$base/work"
-data="$work/data"
-target="$base/backing"
+data="$base/ram/work/data"
+target="$work/data"
 mkdir -p "$data" "$target" "$base/external"
 for d in "$data" "$target" "$base/external"; do
 	mount -t tmpfs -o size=8m,uid=853,gid=853,mode=700 tmpfs "$d"
@@ -49,6 +49,7 @@ write() {
 }
 config() {
 	printf 'querylog:\n  dir_path: "%s"\n  enabled: true\n  file_enabled: true\n' "$1" >"$work/AdGuardHome.yaml"
+	export AGH_QUERYLOG_DATA="$data"
 	AGH_QUERYLOG_BINDING=$(probe bind) || AGH_QUERYLOG_BINDING=unverified
 	export AGH_QUERYLOG_BINDING
 }
@@ -119,6 +120,7 @@ rm "$data/$current" "$target/$current"
 (
 	mount -t tmpfs -o size=8m,nr_inodes=4,uid=853,gid=853,mode=700 tmpfs "$target"
 	trap 'umount "$target"' EXIT
+	config ''
 	for name in "$current" "$old"; do
 		write "$data/$name" 128
 		cp -p "$data/$name" "$target/"
@@ -145,6 +147,7 @@ echo 'ok - exhausted backing inodes release only the rotation, read-only targets
 (
 	mount -t tmpfs -o size=8m,nr_inodes=3,uid=853,gid=853,mode=700 tmpfs "$target"
 	trap 'umount "$target"' EXIT
+	config ''
 	write "$target/$old" 32
 	write "$data/$current" 32
 	for dir in "$data" "$target"; do
@@ -175,12 +178,51 @@ rm "$data/$old"
 [[ $(probe save "$(plan stopped)" stopped) == '. 3' && -s "$target/$current" ]]
 rm "$data/$current" "$target/$current"
 echo 'ok - sparse log omissions require equal contents and never outlive one transfer'
-# After EBUSY the final stopped copy sees disk at work/data. The original
-# RAM binding must still protect ordinary data without refilling a rotation.
+# An empty dir_path follows the actual runtime data tree. The persistent
+# data directory is visible throughout, and only the backing check may
+# reclaim its logs. Exercise the two filesystems under pressure separately.
 (
-	. luci-app-adguardhome/tests/lib/function-body.sh
-	eval "$(function_body luci-app-adguardhome/root/etc/init.d/AdGuardHome memory_finish_busy_copy)"
-	mkdir "$data/query logs" "$target/query logs" "$base/detached"
+	config ''
+	record=$(probe record)
+	[[ ${record%$'\n'*} == *"|$data" ]]
+	export AGH_QUERYLOG_STOPPED_YAML="${record##*$'\n'}"
+	for dir in "$data" "$target"; do
+		write "$dir/fill" 6976
+		write "$dir/$old" 512
+	done
+	guard stopped
+	[[ ! -e "$data/$old" && -s "$target/$old" ]]
+	write "$data/$old" 512
+	guard backing
+	[[ -s "$data/$old" && ! -e "$target/$old" ]]
+	# A changed backing inode no longer matches the authorized pair.
+	(
+		mount -t tmpfs -o size=8m,uid=853,gid=853,mode=700 tmpfs "$target"
+		trap 'umount "$target"' EXIT
+		write "$target/fill" 6976
+		write "$target/$old" 512
+		guard backing
+		[[ -s "$target/$old" && -s "$data/$old" ]]
+	)
+	# Neither an unrelated persistent target nor the RAM tree itself is
+	# a write-back destination, even if both are writable by the core.
+	if target="$base/external" plan stopped 2>/dev/null; then exit 1; fi
+	if target="$data" plan stopped 2>/dev/null; then exit 1; fi
+	if AGH_QUERYLOG_DATA='' plan stopped 2>/dev/null; then exit 1; fi
+	# A disk-only instance uses the same YAML but must never inherit a
+	# stopped RAM cleanup request or reclaim the unrelated RAM rotation.
+	(
+		data="$target"
+		config ''
+		write "$target/$old" 512
+		if guard stopped 2>/dev/null; then exit 1; fi
+		[[ -s "$target/$old" ]]
+		guard disk
+		[[ ! -e "$target/$old" ]]
+	)
+	[[ -s "$data/$old" ]]
+	rm "$data/fill" "$data/$old" "$target/fill"
+	mkdir "$data/query logs" "$target/query logs"
 	chown 853:853 "$data/query logs" "$target/query logs"
 	config "$data/query logs"
 	record=$(probe record)
@@ -192,37 +234,31 @@ echo 'ok - sparse log omissions require equal contents and never outlive one tra
 	budget=$(plan stopped)
 	[[ $budget == '64 query logs' && $(probe save "$budget" stopped) == 'query logs 1' ]]
 	[[ ! -e "$target/query logs/$old" ]]
-	mount --bind "$data" "$base/detached"
-	mount --bind "$target" "$data"
-	MEMORY_DATA_DIR="$base/detached"
-	data=$MEMORY_DATA_DIR
-	memory_bindings_valid() { [[ $work/data -ef $target && ! $data -ef $target ]]; }
-	memory_copy_stopped_data_locked() {
-		[[ $(plan stopped) == "$budget" ]] || return 1
-		[[ $(probe save "$budget" stopped) == 'query logs 1' ]] || return 1
-		[[ $(AGH_QUERYLOG_STOPPED_YAML= plan stopped) == '2112 /' ]] || return 1
-		[[ $(plan online) == '2112 /' ]] || return 1
-		mv "$data/query logs" "$data/previous"
-		mkdir "$data/query logs"
-		if probe save "$budget" stopped 2>/dev/null; then return 1; fi
-		rmdir "$data/query logs"
-		mv "$data/previous" "$data/query logs"
-		# A replaced YAML with identical bytes invalidates even the new pass.
-		write "$target/query logs/$old" 64
-		cp "$work/AdGuardHome.yaml" "$work/new"
-		mv "$work/new" "$work/AdGuardHome.yaml"
-		[[ $(plan stopped) == '2048 /' ]] || return 1
-		if probe save "$budget" stopped 2>/dev/null; then return 1; fi
+	mv "$data/query logs" "$data/previous"
+	mkdir "$data/query logs"
+	if probe save "$budget" stopped 2>/dev/null; then exit 1; fi
+	rmdir "$data/query logs"
+	mv "$data/previous" "$data/query logs"
+	# A replaced YAML with identical bytes invalidates the original binding.
+	write "$target/query logs/$old" 64
+	cp "$work/AdGuardHome.yaml" "$work/new"
+	mv "$work/new" "$work/AdGuardHome.yaml"
+	[[ $(plan stopped) == '2048 /' ]]
+	if probe save "$budget" stopped 2>/dev/null; then exit 1; fi
+	# A writer switching to the disk data tree must block the entire save,
+	# including a change between the planner and the final pressure check.
+	for path in "$target" "$target/query logs"; do
+		config "$path"
+		[[ $AGH_QUERYLOG_BINDING == unverified ]]
+		if plan online 2>/dev/null || plan stopped 2>/dev/null ||
+		   probe save "$budget" stopped 2>/dev/null; then exit 1; fi
 		[[ -s "$target/query logs/$old" && -s "$data/query logs/$old" ]]
-	}
-	memory_finish_busy_copy "$work"
-	umount "$work/data"
-	umount "$base/detached"
-	rm "$work/data/ordinary" "$target/fill" "$work/data/query logs/$old" "$target/query logs/$old"
-	rmdir "$work/data/query logs" "$target/query logs" "$base/detached"
+	done
+	rm "$data/ordinary" "$target/fill" "$data/query logs/$old" "$target/query logs/$old"
+	rmdir "$data/query logs" "$target/query logs"
 )
 config ''
-echo 'ok - detached final copy rechecks RAM identity and YAML before omitting reclaimed logs'
+echo 'ok - independent RAM and disk pressure, config and directory identity, conflicting log paths'
 # The sparse verification list is independent of the 32-entry timer cache.
 # Exercise its byte limit, retaining the largest candidate even when last.
 (
@@ -431,6 +467,9 @@ awk -v helper_dir="$pkg/scripts" -f "$pkg/scripts/expand-helpers.awk" "$pkg/root
 mkdir -m 0700 "$base/runtime"
 cat >>"$base/live" <<'SH'
 NORMALIZER_RUNTIME_DIR="$base/runtime"
+MEMORY_ACTIVE=1
+MEMORY_DATA_DIR="$AGH_QUERYLOG_DATA"
+QUERYLOG_RUNTIME_DATA="$AGH_QUERYLOG_DATA"
 if [ "$1" = bind ]; then
 	querylog_process_identity "$3" || exit 1
 	signature="$(querylog_guard bind "$2")" || exit 1

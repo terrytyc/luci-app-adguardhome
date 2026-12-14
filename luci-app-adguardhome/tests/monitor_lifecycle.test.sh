@@ -2,7 +2,6 @@
 
 set -eu
 memory_verify_running_mount() { :; }
-MEMORY_BACKING_DATA_MOUNT=/tmp/backing-data
 querylog_guard() { :; }
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"

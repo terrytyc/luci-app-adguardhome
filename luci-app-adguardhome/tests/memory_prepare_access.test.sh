@@ -28,8 +28,7 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 awk -v helper_dir="$script_dir/../scripts" \
 	-f "$script_dir/../scripts/expand-helpers.awk" \
-	"$script_dir/../root/etc/init.d/AdGuardHome" |
-	sed 's@/bin/mount -o bind@test_mount -o bind@g' >"$test_tmp/init"
+	"$script_dir/../root/etc/init.d/AdGuardHome" >"$test_tmp/init"
 # shellcheck disable=SC1090
 . "$test_tmp/init"
 chmod 0755 "$test_tmp"
@@ -48,14 +47,6 @@ if [ -n "${UCODE:-}" ]; then
 else
 	. "$script_dir/lib/memory-plan.sh"
 fi
-
-# Only the bind syscall boundary is intercepted for failure injection; normal
-# calls still create real mounts inside this test's private namespace.
-test_mount() {
-	printf '%s\n' "$4" >>"$test_tmp/mounts"
-	[ "${TEST_FAIL_MOUNT:-}" != "$4" ] || return 1
-	/bin/mount "$@"
-}
 
 # The host may not have an adguardhome passwd entry or ash as /bin/sh. Preserve
 # the production command and numeric credentials while adapting just that
@@ -78,10 +69,14 @@ run_bounded() {
 		done
 		executable="$2"
 		shift 3
+		if [ "$operation" = AGHDataAccess ]; then
+			printf '%s\n' "$4" >>"$test_tmp/access"
+			[ "${TEST_FAIL_SCAN:-0}" != 1 ] || [ "$4" != "$persistent_work_dir/data" ] || return 1
+			[ "${TEST_FAIL_ACCESS:-0}" != 1 ] || [ "$4" != "$MEMORY_WORK_DIR" ] || return 1
+		fi
 		if [ "$operation" = AGHDataScan ]; then
 			printf '%s\n' "$4" >>"$test_tmp/scans"
 			[ "${TEST_FAIL_RETIRE:-0}" != 1 ] || [ "$4" != "$MEMORY_WORK_DIR" ] || return 125
-			[ "${TEST_FAIL_SCAN:-0}" != 1 ] || [ "$4" != "$MEMORY_DATA_DIR" ] || return 1
 		fi
 		if [ "$operation" = AGHDataPlan ]; then
 			if [ "$executable" = /usr/bin/ucode ]; then
@@ -120,7 +115,6 @@ memory_capacity_available() { [ "${1:-}" != copied ] || [ "${TEST_CAPACITY_DROP:
 querylog_before_writeback() { [ "${TEST_FAIL_CAPACITY:-0}" = 0 ]; }
 memory_durability_barrier() { return 0; }
 clear_recorded_integration_locked() { return 0; }
-memory_restore_official_persistent_paths() { return 0; }
 sync_official_uci() { load_active_tls_access; }
 log_error() { :; }
 
@@ -135,19 +129,17 @@ set_fixture() {
 	MEMORY_RUNTIME_DIR="$test_tmp/$scenario/ram"
 	MEMORY_WORK_DIR="$MEMORY_RUNTIME_DIR/work"
 	MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
-	MEMORY_BACKING_DATA_MOUNT="$MEMORY_RUNTIME_DIR/backing-data"
 	MEMORY_STATE_FILE="$MEMORY_RUNTIME_DIR/state"
 	MEMORY_ACTIVE=0
 	MEMORY_BACKING_WORK_DIR=""
 	MEMORY_STATE_VALIDATED=0
-	MEMORY_MOUNTS_SUSPENDED=0
 	memory_requested=1
 	TEST_FAIL_COPY=0
 	TEST_FAIL_PRUNE=0
 	TEST_FAIL_SCAN=0
-	TEST_FAIL_MOUNT=""
+	TEST_FAIL_ACCESS=0
 	: >"$test_tmp/scans"
-	: >"$test_tmp/mounts"
+	: >"$test_tmp/access"
 }
 assert_private_owner() {
 	local metadata mode links owner group remainder
@@ -169,6 +161,10 @@ assert_prepared() {
 	[ ! -e "$MEMORY_WORK_DIR/AdGuardHome.yaml" ]
 	[ "$(cat "$persistent_config_file")" = 'dns: { port: 53335 }' ]
 	memory_bindings_valid "$persistent_work_dir"
+	[ ! "$persistent_work_dir/data" -ef "$MEMORY_DATA_DIR" ]
+	tree_is_mount_free "$persistent_work_dir/data"
+	tree_is_mount_free "$MEMORY_RUNTIME_DIR"
+	grep -qx version=5 "$MEMORY_STATE_FILE"
 	assert_private_owner "$persistent_work_dir" "$1" "$2"
 }
 remove_prepared() {
@@ -191,28 +187,92 @@ for scenario in empty existing service-owned; do
 	fi
 	memory_prepare_runtime_locked
 	assert_prepared "$owner" "$group"
-	expected_scans=2
-	[ "$scenario" != empty ] || expected_scans=1
-	[ "$(wc -l <"$test_tmp/scans")" -eq "$expected_scans" ]
-	[ "$(grep -Fxc "$MEMORY_DATA_DIR" "$test_tmp/scans")" = 1 ]
+	expected_scans=1
+	[ "$scenario" != empty ] || expected_scans=0
+	[ ! -s "$test_tmp/scans" ]
+	[ "$(wc -l <"$test_tmp/access")" -eq "$((1 + expected_scans))" ]
 	[ "$scenario" = empty ] || [ "$(cat "$MEMORY_DATA_DIR/saved")" = 'saved data' ]
 	remove_prepared
 done
 
-# The alias must be safe for a future in-place update before RAM is exposed.
+# A failed --check-config or early launcher failure leaves the new workdir
+# owned by root. No official chown has happened. The real uid 853 walkers
+# must still checkpoint and stop, without opening up the parent permanently.
+(
+	set_fixture no-launch
+	seed_data
+	memory_prepare_runtime_locked
+	assert_prepared 0 0
+	printf 'RAM update\n' >"$MEMORY_DATA_DIR/saved"
+	TEST_FAIL_COPY=1
+	if memory_copy_stopped_data_locked; then exit 1; fi
+	assert_prepared 0 0
+	[ "$(cat "$persistent_work_dir/data/saved")" = 'saved data' ]
+	TEST_FAIL_COPY=0
+	memory_durability_barrier() {
+		[ ! -L /proc/self/fd/182 ] &&
+			[ "$(stat -c '%a:%u:%g' "$persistent_work_dir")" = 710:0:853 ] &&
+			[ "$(stat -c '%a:%u:%g' "$persistent_config_file")" = 600:0:0 ]
+	}
+	memory_copy_stopped_data_locked
+	assert_prepared 0 0
+	[ "$(cat "$persistent_work_dir/data/saved")" = 'RAM update' ]
+	# A failed group reset must fail the stop, but traversal is still
+	# revoked and the active RAM copy is retained for a later retry.
+	(
+		chown() { [ "$1" != 0:0 ] && command chown "$@"; }
+		if memory_deactivate_locked; then exit 1; fi
+		assert_private_owner "$persistent_work_dir" 0 853
+		[ -f "$MEMORY_STATE_FILE" ] && [ -f "$MEMORY_DATA_DIR/saved" ]
+	)
+	chown 0:0 "$persistent_work_dir"
+	# Changing the workdir name during the copy must restore the held
+	# directory and leave the replacement untouched.
+	memory_durability_barrier() {
+		mv "$persistent_work_dir" "$persistent_work_dir.old" &&
+			mkdir -m 0755 "$persistent_work_dir"
+	}
+	if memory_deactivate_locked; then exit 1; fi
+	assert_private_owner "$persistent_work_dir.old" 0 0
+	[ "$(stat -c '%a:%u:%g' "$persistent_work_dir")" = 755:0:0 ]
+	[ -f "$MEMORY_STATE_FILE" ] && [ -f "$MEMORY_DATA_DIR/saved" ] || exit 1
+	rmdir "$persistent_work_dir"
+	mv "$persistent_work_dir.old" "$persistent_work_dir"
+	memory_durability_barrier() { return 0; }
+	# No temporary permission change for an unrelated directory, a
+	# non-dedicated tree or another process under the core account.
+	(
+		chown() { echo attempted >>"$test_tmp/unexpected-owner"; return 1; }
+		mkdir -m 0700 "$persistent_work_dir.other"
+		if MEMORY_BACKING_WORK_DIR="$persistent_work_dir.other" memory_copy_stopped_data_locked; then exit 1; fi
+		: >"$persistent_work_dir/unrelated"
+		if memory_copy_stopped_data_locked; then exit 1; fi
+		rm "$persistent_work_dir/unrelated"
+		adguard_uid_process_exists() { return 0; }
+		if memory_copy_stopped_data_locked; then exit 1; fi
+		[ ! -e "$test_tmp/unexpected-owner" ]
+	)
+	memory_deactivate_locked
+	assert_private_owner "$persistent_work_dir" 0 0
+	[ ! -e "$MEMORY_RUNTIME_DIR" ]
+	[ "$(cat "$persistent_work_dir/data/saved")" = 'RAM update' ]
+)
+
+# The disk data must be safe for a future in-place update before RAM is exposed.
 # Exercise actual service credentials, including a linked backup outside data.
 # A bad source must never contaminate the backing tree. Correcting only the
 # source must be enough for a clean subsequent stop.
 set_fixture source_permissions
 seed_data
 memory_prepare_runtime_locked
+chown 853:853 "$persistent_work_dir"
 mkdir -m 0700 "$MEMORY_DATA_DIR/userfilters"
 rule="$MEMORY_DATA_DIR/userfilters/manual.txt"
 printf 'rule\n' >"$rule"
 chown -R 853:853 "$MEMORY_DATA_DIR/userfilters"
 chmod 0444 "$rule"
 if memory_copy_live_data_locked 0; then exit 1; fi
-[ ! -e "$MEMORY_BACKING_DATA_MOUNT/userfilters/manual.txt" ]
+[ ! -e "$persistent_work_dir/data/userfilters/manual.txt" ]
 chmod 0644 "$rule"
 remove_prepared
 [ "$(cat "$persistent_work_dir/data/userfilters/manual.txt")" = rule ]
@@ -246,19 +306,19 @@ seed_data
 chmod 0755 "$persistent_work_dir/data"
 memory_prepare_runtime_locked
 assert_prepared 0 0
-[ "$(stat -c %a "$MEMORY_BACKING_DATA_MOUNT")" = 755 ]
+[ "$(stat -c %a "$persistent_work_dir/data")" = 755 ]
 chown 853:853 "$persistent_work_dir"
 printf 'new data\n' >"$MEMORY_DATA_DIR/saved"
-ln "$MEMORY_BACKING_DATA_MOUNT/saved" "$MEMORY_BACKING_DATA_MOUNT/linked-backup"
+ln "$persistent_work_dir/data/saved" "$persistent_work_dir/data/linked-backup"
 if memory_copy_stopped_data_locked; then exit 1; fi
-[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/linked-backup")" = 'saved data' ]
-rm "$MEMORY_BACKING_DATA_MOUNT/linked-backup"
+[ "$(cat "$persistent_work_dir/data/linked-backup")" = 'saved data' ]
+rm "$persistent_work_dir/data/linked-backup"
 # The lowered conflict walker must be able to populate the quarantine,
 # resolve both type changes, and leave no quarantined files after success.
-mkdir "$MEMORY_BACKING_DATA_MOUNT/to-file" "$MEMORY_DATA_DIR/to-dir"
+mkdir "$persistent_work_dir/data/to-file" "$MEMORY_DATA_DIR/to-dir"
 printf 'replacement\n' >"$MEMORY_DATA_DIR/to-file"
-printf 'old\n' >"$MEMORY_BACKING_DATA_MOUNT/to-dir"
-chown 853:853 "$MEMORY_BACKING_DATA_MOUNT"/to-* "$MEMORY_DATA_DIR"/to-*
+printf 'old\n' >"$persistent_work_dir/data/to-dir"
+chown 853:853 "$persistent_work_dir/data"/to-* "$MEMORY_DATA_DIR"/to-*
 remove_prepared
 [ "$(cat "$persistent_work_dir/data/saved")" = 'new data' ]
 [ "$(cat "$persistent_work_dir/data/to-file")" = replacement ]
@@ -289,15 +349,15 @@ remove_prepared
 	memory_prepare_runtime_locked
 	chown "$ADGUARD_UID:$ADGUARD_GID" "$persistent_work_dir"
 	printf 'RAM update\n' >"$MEMORY_DATA_DIR/saved"
-	printf 'stale data\n' >"$MEMORY_BACKING_DATA_MOUNT/stale"
-	chown "$ADGUARD_UID:$ADGUARD_GID" "$MEMORY_BACKING_DATA_MOUNT/stale"
+	printf 'stale data\n' >"$persistent_work_dir/data/stale"
+	chown "$ADGUARD_UID:$ADGUARD_GID" "$persistent_work_dir/data/stale"
 	: >"$test_tmp/scans"
 	: >"$test_tmp/state-calls"
 	: >"$test_tmp/binding-calls"
 	: >"$test_tmp/identity-calls"
 	memory_copy_stopped_data_locked
-	[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/saved")" = 'RAM update' ]
-	[ ! -e "$MEMORY_BACKING_DATA_MOUNT/stale" ]
+	[ "$(cat "$persistent_work_dir/data/saved")" = 'RAM update' ]
+	[ ! -e "$persistent_work_dir/data/stale" ]
 	[ "$(wc -l <"$test_tmp/scans")" = 1 ]
 	[ "$(cat "$test_tmp/state-calls")" = "$(printf 'light\nlight\nlight')" ]
 	[ "$(wc -l <"$test_tmp/binding-calls")" = 5 ]
@@ -310,8 +370,8 @@ remove_prepared
 		memory_prepare_runtime_locked
 		chown "$ADGUARD_UID:$ADGUARD_GID" "$persistent_work_dir"
 		printf 'RAM update\n' >"$MEMORY_DATA_DIR/saved"
-		printf 'keep on failure\n' >"$MEMORY_BACKING_DATA_MOUNT/stale"
-		chown "$ADGUARD_UID:$ADGUARD_GID" "$MEMORY_BACKING_DATA_MOUNT/stale"
+		printf 'keep on failure\n' >"$persistent_work_dir/data/stale"
+		chown "$ADGUARD_UID:$ADGUARD_GID" "$persistent_work_dir/data/stale"
 		case "$failure" in
 			capacity) TEST_FAIL_CAPACITY=1 ;;
 			copy) TEST_FAIL_COPY=1 ;;
@@ -323,15 +383,15 @@ remove_prepared
 			exit 1
 		fi
 		[ "$MEMORY_ACTIVE" = 1 ] && [ -f "$MEMORY_STATE_FILE" ]
-		[ "$persistent_work_dir/data" -ef "$MEMORY_DATA_DIR" ]
+		[ ! "$persistent_work_dir/data" -ef "$MEMORY_DATA_DIR" ]
 		[ "$(cat "$MEMORY_DATA_DIR/saved")" = 'RAM update' ]
 		if [ "$failure" = sync ]; then
 			# Pruning already succeeded but the durability barrier failed.
-			[ ! -e "$MEMORY_BACKING_DATA_MOUNT/stale" ]
+			[ ! -e "$persistent_work_dir/data/stale" ]
 			memory_bindings_valid "$persistent_work_dir"
 			memory_durability_barrier() { return 0; }
 		else
-			[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/stale")" = 'keep on failure' ]
+			[ "$(cat "$persistent_work_dir/data/stale")" = 'keep on failure' ]
 		fi
 		TEST_FAIL_CAPACITY=0 TEST_FAIL_COPY=0 TEST_FAIL_PRUNE=0
 		remove_prepared
@@ -339,145 +399,56 @@ remove_prepared
 	done
 )
 
-# Exercise real EBUSY from a held directory descriptor. Only the waiting
-# period is simulated. Both mounts must exist throughout each pause, and
-# the final copy runs after the visible RAM mount has been detached.
-for side in overlay backing; do
-	for policy in transient persistent writer late failed-final; do (
-		set_fixture "busy-$side-$policy"
-		seed_data
-		memory_prepare_runtime_locked
-		chown 853:853 "$persistent_work_dir" "$persistent_config_file"
-		printf 'new RAM data\n' >"$MEMORY_DATA_DIR/saved"
-		held="$persistent_work_dir/data"
-		[ "$side" = overlay ] || held="$MEMORY_BACKING_DATA_MOUNT"
-		exec 173<"$held"
-		: >"$test_tmp/waits"
-		: >"$test_tmp/syncs"
-		memory_durability_barrier() { printf 'sync\n' >>"$test_tmp/syncs"; }
-		sleep() {
-			memory_bindings_valid "$persistent_work_dir" || exit 1
-			printf '%s\n' "$1" >>"$test_tmp/waits"
-			[ "$policy" = persistent ] || exec 173<&-
-			if [ "$policy" = late ] || [ "$policy" = failed-final ]; then
-				printf 'end RAM data\n' >"$persistent_work_dir/data/saved"
-				[ "$policy" != failed-final ] || TEST_FAIL_COPY=1
-			fi
-			# A writer may appear while an unrelated reader lets go.
-			if [ "$policy" = writer ]; then adguard_uid_process_exists() { return 0; }; fi
-		}
-		rc=0
-		memory_deactivate_locked 2>"$test_tmp/diagnostic" || rc=$?
-		if [ "$policy" = failed-final ]; then
-			[ "$rc" = 1 ] && [ "$MEMORY_ACTIVE" = 1 ] || exit 1
-			memory_state_load light
-			[ "$(cat "$persistent_work_dir/data/saved")" = 'end RAM data' ]
-			[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/saved")" = 'new RAM data' ]
-			TEST_FAIL_COPY=0
-			remove_prepared
-		elif [ "$policy" != transient ] && [ "$policy" != late ]; then
-			[ "$rc" = 1 ] && [ "$MEMORY_ACTIVE" = 1 ] || exit 1
-			if [ "$policy" = writer ]; then
-				[ "$(cat "$test_tmp/waits")" = 1 ]
-				grep -Fq 'unsafe to retry' "$test_tmp/diagnostic"
-				adguard_uid_process_exists() { return 1; }
-			else
-				[ "$(cat "$test_tmp/waits")" = "$(printf '1\n2\n4')" ]
-				grep -Fq "$side mount busy after retries" "$test_tmp/diagnostic"
-				if [ -n "${UCODE:-}" ]; then
-					grep -Eq 'pid=[0-9]+ fd=173' "$test_tmp/diagnostic" || {
-						cat "$test_tmp/diagnostic" >&2
-						exit 1
-					}
-					if grep -Fq "$held" "$test_tmp/diagnostic"; then exit 1; fi
-				fi
-				exec 173<&-
-			fi
-			[ -f "$MEMORY_STATE_FILE" ] && [ ! -e "$MEMORY_STATE_FILE.retired" ] || exit 1
-			memory_state_load light
-			cmp "$MEMORY_DATA_DIR/saved" "$MEMORY_BACKING_DATA_MOUNT/saved"
-			remove_prepared
-		else
-			[ "$rc" = 0 ] && [ "$(cat "$test_tmp/waits")" = 1 ] || exit 1
-			[ "$(cat "$test_tmp/syncs")" = "$(printf 'sync\nsync')" ]
-			[ ! -e "$MEMORY_RUNTIME_DIR" ]
-		fi
-		expected='new RAM data'
-		if [ "$policy" = late ] || [ "$policy" = failed-final ]; then expected='end RAM data'; fi
-		[ "$(cat "$persistent_work_dir/data/saved")" = "$expected" ]
-	); done
-done
-
-# A private alias left before publication can only be removed if it still
-# refers to this workdir's disk data. A mount at the expected name is not
-# proof of ownership, even if both directories have the same permissions.
+# A CWD on disk and an FD in RAM do not pin mounts. A normal final copy
+# preserves both updated data and the original persistent directory inode.
 (
-	set_fixture unpublished-foreign-alias
-	seed_data
-	memory_create_runtime_parent
-	mkdir -m 0700 "$MEMORY_BACKING_DATA_MOUNT" "$persistent_work_dir/other"
-	printf 'unrelated\n' >"$persistent_work_dir/other/value"
-	chown -R 853:853 "$persistent_work_dir/other"
-	/bin/mount -o bind "$persistent_work_dir/other" "$MEMORY_BACKING_DATA_MOUNT"
-	if memory_discard_incomplete_runtime_locked "$persistent_work_dir"; then
-		printf 'unpublished cleanup accepted a foreign backing mount\n' >&2
-		exit 1
-	fi
-	path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT"
-	[ "$MEMORY_BACKING_DATA_MOUNT" -ef "$persistent_work_dir/other" ]
-	[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/value")" = unrelated ]
-	/bin/umount "$MEMORY_BACKING_DATA_MOUNT"
-	/bin/mount -o bind "$persistent_work_dir/data" "$MEMORY_BACKING_DATA_MOUNT"
-	memory_discard_incomplete_runtime_locked "$persistent_work_dir"
-	[ ! -e "$MEMORY_RUNTIME_DIR" ]
-	[ "$(cat "$persistent_work_dir/data/saved")" = 'saved data' ]
-)
-
-# During rollback the alias may still be authentic, while the exposed disk
-# directory has been replaced. Never cover that replacement with the RAM bind.
-(
-	set_fixture restore-replaced-target
+	set_fixture held
 	seed_data
 	memory_prepare_runtime_locked
-	/bin/umount "$persistent_work_dir/data"
-	mv "$persistent_work_dir/data" "$persistent_work_dir/original"
-	mkdir -m 0700 "$persistent_work_dir/data"
-	printf 'replacement\n' >"$persistent_work_dir/data/saved"
-	chown -R 853:853 "$persistent_work_dir/data"
-	if memory_restore_data_bindings_after_suspend_failure "$persistent_work_dir"; then
-		printf 'rollback covered a replacement disk directory\n' >&2
-		exit 1
-	fi
-	tree_is_mount_free "$persistent_work_dir/data"
-	path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT"
-	[ "$MEMORY_BACKING_DATA_MOUNT" -ef "$persistent_work_dir/original" ]
-	[ "$(cat "$persistent_work_dir/data/saved")" = replacement ]
-	[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/saved")" = 'saved data' ]
-	mv "$persistent_work_dir/data" "$persistent_work_dir/replacement"
-	mv "$persistent_work_dir/original" "$persistent_work_dir/data"
-	memory_restore_data_bindings_after_suspend_failure "$persistent_work_dir"
-	memory_state_load light
+	cd "$persistent_work_dir/data"
+	exec 173<"$MEMORY_DATA_DIR"
+	printf 'kept\n' >"$MEMORY_DATA_DIR/saved"
+	[ "$(cat saved)" = 'saved data' ]
 	remove_prepared
-	[ "$(cat "$persistent_work_dir/replacement/saved")" = replacement ]
+	[ . -ef "$persistent_work_dir/data" ] && [ "$(cat saved)" = kept ]
+	exec 173<&-
 )
-
-# If official path restoration cannot allocate scratch space, restore the
-# original pair without depending on a fresh scan or rewriting the record.
+# Reject replacement of either directory, nested mounts (even on the same
+# filesystem), foreign aliases, and state records from a previous layout.
 (
-	set_fixture restore-failed
+	set_fixture replaced
 	seed_data
 	memory_prepare_runtime_locked
 	chown 853:853 "$persistent_work_dir"
-	state_inode="$(stat -c %i "$MEMORY_STATE_FILE")"
-	memory_restore_official_persistent_paths() {
-		run_bounded() { return 125; }
-		return 1
-	}
-	if memory_deactivate_locked; then exit 1; fi
-	[ "$(stat -c %i "$MEMORY_STATE_FILE")" = "$state_inode" ]
-	[ "$MEMORY_MOUNTS_SUSPENDED" = 0 ]
+	for dir in "$MEMORY_DATA_DIR" "$persistent_work_dir/data"; do
+		mv "$dir" "$dir.old"
+		mkdir -m 0700 "$dir"
+		printf 'untouched\n' >"$dir/value"
+		chown -R 853:853 "$dir"
+		if memory_copy_stopped_data_locked; then exit 1; fi
+		[ "$(cat "$dir/value")" = untouched ]
+		rm "$dir/value"; rmdir "$dir"; mv "$dir.old" "$dir"
+		/bin/mount -o bind "$dir" "$dir"
+		if memory_state_load light; then exit 1; fi
+		/bin/umount "$dir"
+		memory_state_load light
+	done
+	sed -i 's/version=5/version=4/' "$MEMORY_STATE_FILE"
+	if memory_state_load light; then exit 1; fi
+	sed -i 's/version=4/version=5/' "$MEMORY_STATE_FILE"
 	memory_state_load light
-	memory_bindings_valid "$persistent_work_dir"
+	mkdir -m 0700 "$MEMORY_RUNTIME_DIR/backing-data" "$test_tmp/other"
+	/bin/mount -o bind "$test_tmp/other" "$MEMORY_RUNTIME_DIR/backing-data"
+	if memory_deactivate_locked; then exit 1; fi
+	path_is_exact_mountpoint "$MEMORY_RUNTIME_DIR/backing-data"
+	/bin/umount "$MEMORY_RUNTIME_DIR/backing-data"
+	/bin/mount -o bind "$persistent_work_dir/data" "$MEMORY_RUNTIME_DIR/backing-data"
+	exec 173<"$MEMORY_RUNTIME_DIR/backing-data"
+	printf "late RAM update\n" >"$MEMORY_DATA_DIR/saved"
+	if memory_deactivate_locked 2>/dev/null; then exit 1; fi
+	[ -f "$MEMORY_STATE_FILE" ] && [ "$(cat "$persistent_work_dir/data/saved")" = "late RAM update" ]
+	exec 173<&-
+	remove_prepared
 )
 
 # A final scan can fail after the copied data and official paths are durable.
@@ -494,12 +465,7 @@ done
 	[ -f "$MEMORY_STATE_FILE.retired" ] && [ ! -e "$MEMORY_STATE_FILE" ]
 	[ "$(cat "$persistent_work_dir/data/saved")" = 'RAM update' ]
 	[ "$(cat "$MEMORY_DATA_DIR/saved")" = 'RAM update' ]
-	MEMORY_MOUNTS_SUSPENDED=0 MEMORY_STATE_VALIDATED=0 MEMORY_ACTIVE=0 TEST_FAIL_RETIRE=0
-	mv "$MEMORY_STATE_FILE.retired" "$MEMORY_STATE_FILE"
-	memory_discard_incomplete_runtime_locked "$persistent_work_dir"
-	rc=0; memory_state_load light || rc=$?
-	[ "$rc" = 2 ]
-	mv "$MEMORY_STATE_FILE" "$MEMORY_STATE_FILE.retired"
+	MEMORY_STATE_VALIDATED=0 MEMORY_ACTIVE=0 TEST_FAIL_RETIRE=0
 	# A foreign mount, even a bind of the same inode, and a replaced data
 	# directory are both unsafe. Neither can authorize retirement.
 	/bin/mount -o bind "$persistent_work_dir/data" "$persistent_work_dir/data"
@@ -531,15 +497,14 @@ assert_private_owner "$persistent_work_dir" 0 0
 [ "$MEMORY_ACTIVE" = 0 ] && [ ! -e "$MEMORY_RUNTIME_DIR" ]
 [ "$(cat "$persistent_work_dir/data/saved")" = 'saved data' ]
 
-# The final activation scan remains mandatory. Copy/scan/mount failures must
+# The final activation scan remains mandatory. Copy/scan/access failures must
 # leave the source intact, restore its parent permissions and remove partial RAM.
-for failure in scan backing-mount overlay-mount; do
+for failure in scan access; do
 	set_fixture "$failure-failure"
 	seed_data
 	case "$failure" in
 		scan) TEST_FAIL_SCAN=1 ;;
-		backing-mount) TEST_FAIL_MOUNT="$MEMORY_BACKING_DATA_MOUNT" ;;
-		overlay-mount) TEST_FAIL_MOUNT="$persistent_work_dir/data" ;;
+		access) TEST_FAIL_ACCESS=1 ;;
 	esac
 	if memory_prepare_runtime_locked; then
 		printf 'RAM preparation accepted a failed %s\n' "$failure" >&2
@@ -549,7 +514,6 @@ for failure in scan backing-mount overlay-mount; do
 	[ "$MEMORY_ACTIVE" = 0 ] && [ ! -e "$MEMORY_RUNTIME_DIR" ]
 	[ "$(cat "$persistent_work_dir/data/saved")" = 'saved data' ]
 	! path_is_exact_mountpoint "$persistent_work_dir/data" || exit 1
-	[ "$failure" != scan ] || [ ! -s "$test_tmp/mounts" ]
 done
 
 # A foreign runtime parent must not become cleanup-eligible just because the

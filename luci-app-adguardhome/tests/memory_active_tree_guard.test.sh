@@ -15,7 +15,6 @@ init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
 tree_body="$(function_body "$init_file" memory_active_tree_valid)"
 layout_body="$(function_body "$init_file" memory_active_layout_valid)"
 state_body="$(function_body "$init_file" memory_state_load)"
-binds_body="$(function_body "$init_file" memory_state_binds_persistent)"
 load_body="$(function_body "$init_file" load_settings)"
 copy_body="$(function_body "$init_file" memory_copy_live_data_locked)"
 
@@ -30,7 +29,6 @@ copy_body="$(function_body "$init_file" memory_copy_live_data_locked)"
 
 printf '%s\n' "$tree_body" | grep -Fq 'memory_active_layout_valid' || exit 1
 printf '%s\n' "$layout_body" | grep -Fq '[ "$found" = 1 ] || return 1' || exit 1
-printf '%s\n' "$layout_body" | grep -Fq 'tree_is_mount_free "$MEMORY_WORK_DIR"' || exit 1
 printf '%s\n' "$layout_body" | grep -Fq 'memory_bindings_valid "$backing"' || exit 1
 if printf '%s\n' "$layout_body" | grep -Eq 'uid853_tree|find '; then
 	printf 'light RAM layout validation still traverses the data tree\n' >&2
@@ -47,7 +45,6 @@ function_body "$init_file" memory_status | grep -Fq 'read_settings' || exit 1
 printf '%s\n' "$load_body" | grep -Fq 'local MEMORY_STATE_CHECK="${1:-full}"' || exit 1
 [ "$(printf '%s\n' "$load_body" |
 	grep -Fc 'validate_managed_work_dir_namespace "$configured_work_dir"')" = 1 ] || exit 1
-printf '%s\n' "$binds_body" | grep -Fq 'memory_state_load "${MEMORY_STATE_CHECK:-full}"' || exit 1
 [ "$(printf '%s\n' "$copy_body" | grep -Fc 'memory_state_load light || exit 1')" = 1 ] || exit 1
 for guard in 'memory_writeback_plan "$source" "$target" "$phase"' 'tree_is_mount_free "$MEMORY_WORK_DIR"'; do
 	printf '%s\n' "$copy_body" | grep -Fq "$guard" || exit 1
@@ -57,7 +54,7 @@ grep -Fq 'walk(source, backing, (name, src, dst)' "$planner" || exit 1
 grep -Fq "src.type != 'file' && src.type != 'directory'" "$planner" || exit 1
 grep -Fq 'access(path,' "$planner" || exit 1
 if printf '%s\n' "$copy_body" | grep -Fq 'memory_walk_data'; then exit 1; fi
-[ "$(printf '%s\n' "$copy_body" | grep -Fc 'uid853_mounted_tree_is_writable "$target"')" = 1 ] || exit 1
+[ "$(printf '%s\n' "$copy_body" | grep -Fc 'uid853_data_tree_is_writable "$target"')" = 1 ] || exit 1
 if printf '%s\n' "$copy_body" | grep -Eq 'uid853_tree_is_plain|memory_active_tree_valid'; then
 	printf 'live RAM source is redundantly scanned outside its full state load\n' >&2
 	exit 1
@@ -79,13 +76,14 @@ trap 'rm -rf "$test_tmp"' EXIT
 	ADGUARD_GID="$(id -g)"
 	mkdir -m 700 "$MEMORY_WORK_DIR" "$MEMORY_DATA_DIR"
 	memory_runtime_dir_valid() { return 0; }
-	memory_bindings_valid() { [ "$1" = /etc/AdGuardHome ]; }
+	memory_bindings_valid() { [ "$1" = /etc/AdGuardHome ] && tree_is_mount_free "$MEMORY_WORK_DIR"; }
 	tree_is_mount_free() { [ "$1" = "$MEMORY_WORK_DIR" ] && [ "$nested" = 0 ]; }
 	ls() {
 		printf 'ls\n' >>"$test_tmp/metadata-calls"
 		if [ "${partial:-0}" = 1 ]; then command ls -ldn "$MEMORY_WORK_DIR"
 		else command ls "$@"; fi
 	}
+	nested=0
 	memory_active_layout_valid /etc/AdGuardHome
 	[ "$(cat "$test_tmp/metadata-calls")" = ls ]
 	for path in "$MEMORY_WORK_DIR" "$MEMORY_DATA_DIR"; do
@@ -96,7 +94,6 @@ trap 'rm -rf "$test_tmp"' EXIT
 	partial=1
 	if memory_active_layout_valid /etc/AdGuardHome; then exit 1; fi
 	partial=0
-	MEMORY_MOUNTS_SUSPENDED=1
 	nested=1
 	if memory_active_layout_valid /etc/AdGuardHome; then exit 1; fi
 	nested=0
@@ -168,7 +165,6 @@ trap 'rm -rf "$test_tmp"' EXIT
 	SCAN_COUNT=0
 	LAYOUT_COUNT=0
 	IDENTITY_OK=1
-	MEMORY_MOUNTS_SUSPENDED=0
 	memory_runtime_dir_valid() { return 0; }
 	memory_private_state_file() { [ -f "$1" ]; }
 	validate_managed_work_dir_namespace() { [ "$1" = /etc/AdGuardHome ]; }
@@ -181,9 +177,8 @@ trap 'rm -rf "$test_tmp"' EXIT
 	memory_binding_identities_match() {
 		[ "$*" = '/etc/AdGuardHome 11 21 12 22' ] && [ "$IDENTITY_OK" = 1 ]
 	}
-	memory_suspended_identities_match() { memory_binding_identities_match "$@"; }
 	valid_record() {
-		printf '%s\n' version=4 persistent_work_dir=/etc/AdGuardHome \
+		printf '%s\n' version=5 persistent_work_dir=/etc/AdGuardHome \
 			backing_device=10 backing_inode=20 persistent_data_device=11 \
 			persistent_data_inode=21 memory_data_device=12 memory_data_inode=22
 	}
@@ -202,13 +197,11 @@ trap 'rm -rf "$test_tmp"' EXIT
 		/etc/AdGuardHome:10:20 ]
 	memory_state_load
 	[ "$SCAN_COUNT:$LAYOUT_COUNT" = 1:1 ]
-	MEMORY_MOUNTS_SUSPENDED=1
 	memory_state_load light
 	IDENTITY_OK=0
 	expect_invalid
 	IDENTITY_OK=1
-	MEMORY_MOUNTS_SUSPENDED=0
-	for extra in version=4 memory_data_inode=22 unknown=1; do
+	for extra in version=5 memory_data_inode=22 unknown=1; do
 		valid_record >"$MEMORY_STATE_FILE"
 		printf '%s\n' "$extra" >>"$MEMORY_STATE_FILE"
 		expect_invalid
@@ -217,7 +210,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 	valid_record >"$MEMORY_STATE_FILE"
 	printf unknown=1 >>"$MEMORY_STATE_FILE"
 	expect_invalid
-	for pattern in 's/version=4/version=3/' 's/backing_device=10/backing_device=bad/' \
+	for pattern in 's/version=5/version=3/' 's/backing_device=10/backing_device=bad/' \
 		's/backing_inode=20/backing_inode=99/' '/persistent_work_dir=/d' \
 		'/memory_data_inode=/d' 's/persistent_work_dir=.*/persistent_work_dir=\/tmp\/foreign/'; do
 		valid_record | sed "$pattern" >"$MEMORY_STATE_FILE"

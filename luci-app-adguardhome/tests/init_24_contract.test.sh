@@ -26,7 +26,7 @@ require "$init_file" 'PLUGIN_CONFIG="adguardhome"'
 require "$init_file" 'OFFICIAL_CONFIG="adguardhome"'
 require "$init_file" 'PLUGIN_SECTION="luci"'
 require "$init_file" 'OFFICIAL_SECTION="config"'
-require "$init_file" 'version=4\npersistent_work_dir=%s\nbacking_device=%s\nbacking_inode=%s\npersistent_data_device=%s\npersistent_data_inode=%s\nmemory_data_device=%s\nmemory_data_inode=%s\n'
+require "$init_file" 'version=5\npersistent_work_dir=%s\nbacking_device=%s\nbacking_inode=%s\npersistent_data_device=%s\npersistent_data_inode=%s\nmemory_data_device=%s\nmemory_data_inode=%s\n'
 require "$init_file" 'settings_update <enabled> <workdir> <verbose> <mode> <ram> <minutes> <revision> <token> <candidate>'
 require "$init_file" 'settings_values_revision() {'
 require "$init_file" 'settings_current_revision() {'
@@ -260,28 +260,16 @@ settings_values_body="$(function_body "$init_file" settings_values_revision)"
 rm -rf "$protocol_tmp"
 trap - EXIT
 
-activate_body="$(function_body "$init_file" memory_activate_data_bindings)"
-first_bind="$(printf '%s\n' "$activate_body" | grep -n 'mount -o bind "$target" "$MEMORY_BACKING_DATA_MOUNT"' | cut -d: -f1)"
-second_bind="$(printf '%s\n' "$activate_body" | grep -n 'mount -o bind "$MEMORY_DATA_DIR" "$target"' | cut -d: -f1)"
-[ -n "$first_bind" ] && [ -n "$second_bind" ] &&
-	[ "$first_bind" -lt "$second_bind" ] || {
-	printf 'RAM bind activation order is not backing alias then RAM overlay\n' >&2
+if grep -Fq 'mount -o bind' "$init_file"; then
+	printf 'v5 must not mount data over the persistent tree\n' >&2
 	exit 1
-}
-
-suspend_body="$(function_body "$init_file" memory_suspend_data_bindings)"
-overlay_unmount="$(printf '%s\n' "$suspend_body" | grep -n '/bin/umount "$target"' | head -n 1 | cut -d: -f1)"
-alias_unmount="$(printf '%s\n' "$suspend_body" | grep -n '/bin/umount "$MEMORY_BACKING_DATA_MOUNT"' | head -n 1 | cut -d: -f1)"
-[ -n "$overlay_unmount" ] && [ -n "$alias_unmount" ] &&
-	[ "$overlay_unmount" -lt "$alias_unmount" ] || {
-	printf 'RAM bind suspend order is not overlay then backing alias\n' >&2
-	exit 1
-}
-
+fi
+require "$init_file" 'ram-service.sh'
+require "$init_file" 'tree_is_mount_free "$MEMORY_RUNTIME_DIR"'
 copy_body="$(function_body "$init_file" memory_copy_live_data_locked)"
-require_text='target="$MEMORY_BACKING_DATA_MOUNT"'
+require_text='target="${MEMORY_BACKING_WORK_DIR}/data"'
 printf '%s\n' "$copy_body" | grep -Fq -- "$require_text" || {
-	printf 'direct copy does not use persistent backing alias\n' >&2
+	printf 'direct copy does not use persistent data directory\n' >&2
 	exit 1
 }
 for forbidden in AGHDataClear AGHDataMake '/bin/rm' '/bin/mkdir'; do
@@ -297,9 +285,9 @@ if printf '%s\n' "$deactivate_body" | grep -Eq 'checkpoint|\$\{?1'; then
 	exit 1
 fi
 copy_line="$(printf '%s\n' "$deactivate_body" | grep -n 'memory_copy_stopped_data_locked || {' | cut -d: -f1)"
-suspend_line="$(printf '%s\n' "$deactivate_body" | grep -n 'memory_suspend_data_bindings "$old_backing" || return 1' | cut -d: -f1)"
-[ -n "$copy_line" ] && [ -n "$suspend_line" ] && [ "$copy_line" -lt "$suspend_line" ] || {
-	printf 'deactivation does not direct-copy before suspending binds\n' >&2
+retire_line="$(printf '%s\n' "$deactivate_body" | grep -n 'mv "$MEMORY_STATE_FILE" "$MEMORY_STATE_FILE.retired"' | cut -d: -f1)"
+[ -n "$copy_line" ] && [ -n "$retire_line" ] && [ "$copy_line" -lt "$retire_line" ] || {
+	printf 'deactivation does not direct-copy before retiring state\n' >&2
 	exit 1
 }
 if printf '%s\n' "$deactivate_body" | grep -Fq 'memory_checkpoint_full_locked'; then

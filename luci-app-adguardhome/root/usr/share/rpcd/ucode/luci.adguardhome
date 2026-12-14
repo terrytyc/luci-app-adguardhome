@@ -36,7 +36,6 @@ const TEMPLATE_DIRECTORY = '/usr/share/luci-app-adguardhome';
 const TEMPLATE_PATH = `${TEMPLATE_DIRECTORY}/default.yaml`;
 const MEMORY_RUNTIME_DIRECTORY = '/tmp/luci-app-adguardhome-memory';
 const MEMORY_WORK_DIRECTORY = `${MEMORY_RUNTIME_DIRECTORY}/work`;
-const MEMORY_BACKING_DATA_MOUNT = `${MEMORY_RUNTIME_DIRECTORY}/backing-data`;
 const MEMORY_STATE_PATH = `${MEMORY_RUNTIME_DIRECTORY}/state`;
 const ADGUARD_UID = 853;
 const ADGUARD_GID = 853;
@@ -264,41 +263,29 @@ function same_inode(left, right) {
 		left.dev?.minor == right.dev?.minor;
 }
 
-function same_directory_inode(left, right) {
-	return left?.type == 'directory' && right?.type == 'directory' &&
-		left.inode == right.inode &&
-		left.dev?.major == right.dev?.major &&
-		left.dev?.minor == right.dev?.minor;
-}
-
 function memory_state_active(persistent_work_dir) {
-	// Match the shell's v4 record bound: literal bytes, path and six uint64s.
+	// Match the shell's v5 record bound: literal bytes, path and six uint64s.
 	let max_state_length = MAX_WORK_DIR_LENGTH + 148 + 6 * 20;
 	if (length(persistent_work_dir) > MAX_WORK_DIR_LENGTH)
 		return false;
 	let runtime = lstat(MEMORY_RUNTIME_DIRECTORY);
-	if (runtime == null)
+	if (runtime?.type != 'directory' || runtime.uid != 0 ||
+	    runtime.gid != ADGUARD_GID || runtime.mode != 0o710)
 		return false;
 
 	let active = lstat(MEMORY_WORK_DIRECTORY);
+	if (active?.type != 'directory' || active.uid != ADGUARD_UID ||
+	    active.gid != ADGUARD_GID || active.mode != 0o700)
+		return false;
 	let data = lstat(`${MEMORY_WORK_DIRECTORY}/data`);
 	let backing = lstat(persistent_work_dir);
-	let visible_data = lstat(`${persistent_work_dir}/data`);
-	let backing_data = lstat(MEMORY_BACKING_DATA_MOUNT);
+	let backing_data = lstat(`${persistent_work_dir}/data`);
 	let entries = lsdir(MEMORY_WORK_DIRECTORY);
-	if (runtime?.type != 'directory' || runtime.uid != 0 ||
-	    runtime.gid != ADGUARD_GID || runtime.mode != 0o710 ||
-	    active?.type != 'directory' || active.uid != ADGUARD_UID ||
-	    active.gid != ADGUARD_GID || active.mode != 0o700 ||
-	    data?.type != 'directory' || data.uid != ADGUARD_UID ||
+	if (data?.type != 'directory' || data.uid != ADGUARD_UID ||
 	    data.gid != ADGUARD_GID || data.mode != 0o700 ||
 	    backing?.type != 'directory' ||
-	    visible_data?.type != 'directory' || visible_data.uid != ADGUARD_UID ||
-	    visible_data.gid != ADGUARD_GID || visible_data.mode != 0o700 ||
 	    backing_data?.type != 'directory' || backing_data.uid != ADGUARD_UID ||
 	    backing_data.gid != ADGUARD_GID || (backing_data.mode & 0o700) != 0o700 ||
-	    !same_directory_inode(visible_data, data) ||
-	    same_directory_inode(backing_data, data) ||
 	    type(entries) != 'array' || length(entries) != 1 || entries[0] != 'data')
 		return false;
 
@@ -329,7 +316,7 @@ function memory_state_active(persistent_work_dir) {
 			after.mode == 0o600 && after.nlink == 1 &&
 			before.size == opened.size && before.size == after.size &&
 			length(content) == opened.size && length(lines) == 9 &&
-			lines[0] == 'version=4' &&
+			lines[0] == 'version=5' &&
 			lines[1] == `persistent_work_dir=${persistent_work_dir}` &&
 			type(backing_device) == 'int' &&
 			lines[2] == `backing_device=${backing_device}` &&
@@ -338,6 +325,9 @@ function memory_state_active(persistent_work_dir) {
 			lines[4] == `persistent_data_device=${persistent_data_device}` &&
 			lines[5] == `persistent_data_inode=${backing_data.inode}` &&
 			type(memory_data_device) == 'int' &&
+			memory_data_device != persistent_data_device &&
+			memory_data_device == encoded_device(runtime) &&
+			memory_data_device == encoded_device(active) &&
 			lines[6] == `memory_data_device=${memory_data_device}` &&
 			lines[7] == `memory_data_inode=${data.inode}` &&
 			lines[8] == '';
@@ -397,7 +387,27 @@ function config_path() {
 	return configuration_state().path;
 }
 
-function service_running() {
+function service_snapshot(rc, state) {
+	if (rc || type(state) != 'object')
+		return { running: null };
+	let instance = state?.[SERVICE_NAME]?.instances?.[INSTANCE_NAME];
+	let command = instance?.command;
+	let work_dir = null;
+	if (type(command) == 'array' && command[0] == CORE_BINARY) {
+		for (let i = 1; i < length(command); i++) {
+			if (command[i] != '--work-dir')
+				continue;
+			if (work_dir != null || type(command[i + 1]) != 'string') {
+				work_dir = null;
+				break;
+			}
+			work_dir = command[i + 1];
+		}
+	}
+	return { running: instance?.running === true, pid: instance?.pid, work_dir };
+}
+
+function service_lookup() {
 	let connection = null;
 	let service = null;
 
@@ -419,22 +429,29 @@ function service_running() {
 		}
 	}
 
-	return type(service) == 'object'
-		? service?.[SERVICE_NAME]?.instances?.[INSTANCE_NAME]?.running === true
-		: null;
+	return service_snapshot(0, service);
 }
 
 function service_status(configuration, snapshot) {
 	configuration = configuration || configuration_state();
+	snapshot = snapshot || service_lookup();
+	// A stopped generation may be waiting for recovery. Only the running
+	// command, checked against the committed directory or v5 state, proves
+	// which tree is live. Never expose an arbitrary procd argument.
+	let running = snapshot.running === true && !!configuration.work_dir;
+	let local = running && snapshot.work_dir == configuration.work_dir;
 	let active = false;
 	try {
-		active = !!configuration.work_dir && memory_state_active(configuration.work_dir);
+		active = running && snapshot.work_dir == MEMORY_WORK_DIRECTORY &&
+			memory_state_active(configuration.work_dir);
 	}
 	catch (error) { }
 	return {
-		running: snapshot ? snapshot.running : service_running(),
+		running: snapshot.running,
 		memory_requested: configuration.memory_requested,
 		memory_active: active,
+		persistent_work_dir: configuration.work_dir,
+		active_work_dir: active ? MEMORY_WORK_DIRECTORY : local ? configuration.work_dir : null,
 	};
 }
 
@@ -2063,7 +2080,7 @@ function overview_generation(recover) {
 }
 
 // Only a visible page's periodic poll can reuse a healthy probe. Recheck
-// procd, UCI, YAML, RAM mounts, monitor records and task generation on
+// procd, UCI, YAML, RAM identity, monitor records and task generation on
 // every poll. Keep the fingerprint private and bounded in the rpcd parent.
 function overview_key(snapshot, generation, config, status, content) {
 	if (!snapshot?.pid || !status.running || !generation || !config.path || !content)
@@ -2078,7 +2095,7 @@ function overview_key(snapshot, generation, config, status, content) {
 	if (!hash)
 		return null;
 	let inputs = [ snapshot.pid, generation, config.path, config.redirect,
-		status.memory_requested, status.memory_active, hash ];
+		status.memory_requested, status.memory_active, !!status.active_work_dir, hash ];
 	for (let path in [ '/etc/config/adguardhome', '/etc/config/firewall', '/etc/config/dhcp',
 		'/tmp/.uci/adguardhome', '/tmp/.uci/firewall', '/tmp/.uci/dhcp',
 		'/var/run/luci-app-adguardhome/querylog-runtime',
@@ -2341,12 +2358,38 @@ function deferred_read(request, read, key, project, limits) {
 		function start_overview(rc, state) {
 			if (replied)
 				return;
-			let instance = state?.[SERVICE_NAME]?.instances?.[INSTANCE_NAME];
-			let running = rc || type(state) != 'object' ? null : instance?.running === true;
-			let snapshot = { running, pid: instance?.pid, poll: batch.poll, started };
-			child = uloop.task(() => worker_read(read, snapshot), function(result) {
+			let snapshot = service_snapshot(rc, state);
+			snapshot.poll = batch.poll;
+			snapshot.started = started;
+			// A valid path can be 4040 bytes. Keep the status frame below
+			// PIPE_BUF even with JSON escaping and a long HTTPS hostname.
+			let directory = '';
+			child = uloop.task(function(pipe) {
+				let result = worker_read(read, snapshot);
+				let path = result?.status?.persistent_work_dir;
+				if (type(path) == 'string' && length(path) > 768) {
+					for (let i = 0; i < length(path); i += 1024)
+						if (!pipe.send({ part: substr(path, i, 1024) }))
+							return null;
+					result.status.persistent_work_dir = length(path);
+					if (result.status.active_work_dir == path)
+						result.status.active_work_dir = true;
+				}
+				return result;
+			}, function(result) {
 				if (replied)
 					return;
+				if (result?.part) {
+					directory += result.part;
+					return;
+				}
+				if (type(result?.status?.persistent_work_dir) == 'int') {
+					if (length(directory) != result.status.persistent_work_dir)
+						return finish(null);
+					result.status.persistent_work_dir = directory;
+					if (result.status.active_work_dir === true)
+						result.status.active_work_dir = directory;
+				}
 				// A forced refresh may have arrived after the fork. Recheck
 				// procd once, under the original deadline, without overlapping
 				// workers or returning a cached result to the fresh caller.

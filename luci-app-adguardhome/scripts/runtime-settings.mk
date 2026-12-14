@@ -75,7 +75,7 @@ load_settings() {
 		previous_work_dir="$$MEMORY_BACKING_WORK_DIR"
 		# A new authoritative workdir request is reconciled only after the current
 		# generation has stopped and been written back.  Until then its YAML remains
-		# the persistent file bound by the v4 state record, never the newly
+		# the persistent file bound by the v5 state record, never the newly
 		# requested directory and never a RAM copy.
 		config_file="$${MEMORY_BACKING_WORK_DIR}/AdGuardHome.yaml"
 		# State loading authenticated this generation; the paths above come from

@@ -15,7 +15,7 @@ mkdir -p "$src/filters/.1.txt2" "$src/nested/filters"
 ADGUARD_UID="$(id -u)" ADGUARD_GID="$(id -g)"
 root_held_tree_is_plain() { return 0; }
 tree_is_mount_free() { return 0; }
-uid853_tree_is_plain() { return 0; }
+uid853_data_tree_is_writable() { return 0; }
 run_bounded() {
 	shift 2
 	case "$1" in

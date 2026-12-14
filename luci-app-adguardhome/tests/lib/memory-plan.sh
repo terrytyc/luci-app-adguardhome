@@ -1,8 +1,9 @@
 # Source after loading the init functions. The host tests simulate mounts and
 # the core launcher. Use the real planner whenever the SDK runtime is available.
 memory_writeback_plan() {
-	local result AGH_QUERYLOG_BINDING
+	local result AGH_QUERYLOG_BINDING AGH_QUERYLOG_DATA="$1"
 	if [ -n "${UCODE_LOADER:-}" ] && [ -n "${UCODE_LIBRARY_PATH:-}" ] && [ -n "${UCODE:-}" ]; then
+		export AGH_QUERYLOG_DATA
 		AGH_QUERYLOG_BINDING="$("$UCODE_LOADER" --library-path "$UCODE_LIBRARY_PATH" "$UCODE" \
 			-L "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode" \
 			"$script_dir/../root/usr/share/luci-app-adguardhome/querylog.uc" \

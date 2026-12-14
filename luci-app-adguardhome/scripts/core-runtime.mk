@@ -59,6 +59,12 @@ core_runtime_fingerprint() (
 		memory_backing_identity "$${work_dir}/data" || exit 1
 		data_identity="$${MEMORY_IDENTITY_DEVICE}:$${MEMORY_IDENTITY_INODE}"
 	fi
+	# The persistent data inode no longer changes when switching storage.
+	# Include the actual writer directory in the fast-apply fingerprint.
+	if [ "$${MEMORY_ACTIVE:-0}" = 1 ]; then
+		memory_backing_identity "$$MEMORY_DATA_DIR" || exit 1
+		data_identity="$$data_identity/ram:$$MEMORY_IDENTITY_DEVICE:$$MEMORY_IDENTITY_INODE"
+	fi
 	load_tls_access "$$snapshot" || exit 1
 	if [ -n "$$TLS_CERT_REAL" ]; then
 		certificate_hash="$$(tls_file_hash "$$TLS_CERT_REAL")" || exit 1

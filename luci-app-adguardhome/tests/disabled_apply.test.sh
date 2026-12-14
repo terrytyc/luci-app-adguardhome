@@ -103,9 +103,8 @@ done
 	mkdir "$old_work" "$new_work"
 	official_running() { [ "$CORE_RUNNING" = 1 ]; }
 	memory_copy_stopped_data_locked() { record writeback; [ "$FAILURE" != writeback ]; }
-	memory_suspend_data_bindings() { record unmount; [ "$FAILURE" != unmount ]; }
-	memory_restore_official_persistent_paths() { record restore-paths; [ "$FAILURE" != restore-paths ]; }
-	memory_reactivate_after_deactivation_failure() { record reactivate; }
+	memory_release_legacy_aliases() { record legacy; [ "$FAILURE" != legacy ]; }
+	memory_bindings_valid() { record paths; [ "$FAILURE" != paths ]; }
 	memory_remove_active_tree() {
 		record remove-tree
 		[ "$FAILURE" != remove-tree ] && [ -f "$MEMORY_STATE_FILE.retired" ] &&
@@ -192,7 +191,7 @@ done
 	prepare_wrapper_locked || result=$?
 	[ "$result" = 2 ] && [ ! -e "$new_work/AdGuardHome.yaml" ]
 	! grep -q '^unexpected-' "$events" || exit 1
-	for boundary in writeback unmount restore-paths remove-tree state-identity directory-identity jail-sync; do
+	for boundary in writeback legacy paths remove-tree state-identity directory-identity jail-sync; do
 		prepare_ram_case
 		STORED_ENABLED=0 STORED_WORK_DIR="$new_work" FAILURE="$boundary"
 		if orchestrate_core_locked; then exit 1; fi

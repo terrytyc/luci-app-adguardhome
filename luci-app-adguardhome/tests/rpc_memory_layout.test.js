@@ -29,7 +29,7 @@ const constants = [
 	'CONFIG_FILENAME',
 	'MEMORY_RUNTIME_DIRECTORY',
 	'MEMORY_WORK_DIRECTORY',
-	'MEMORY_BACKING_DATA_MOUNT',
+	'CORE_BINARY',
 	'MEMORY_STATE_PATH',
 	'ADGUARD_UID',
 	'ADGUARD_GID',
@@ -42,12 +42,12 @@ const functionNames = [
 	'configured_boolean',
 	'encoded_device',
 	'same_inode',
-	'same_directory_inode',
 	'memory_state_active',
 	'committed_config',
 	'configuration_state',
 	'config_path',
-	'service_running',
+	'service_snapshot',
+	'service_lookup',
 	'service_status',
 ];
 const functions = functionNames.map(extractFunction).join('\n')
@@ -62,7 +62,7 @@ const CUSTOM_WORK_DIR = '/mnt/storage/AdGuardHome';
 const CUSTOM_CONFIG = `${CUSTOM_WORK_DIR}/AdGuardHome.yaml`;
 const MEMORY_RUNTIME_DIR = '/tmp/luci-app-adguardhome-memory';
 const MEMORY_WORK_DIR = `${MEMORY_RUNTIME_DIR}/work`;
-const MEMORY_BACKING_DATA = `${MEMORY_RUNTIME_DIR}/backing-data`;
+const CORE_BINARY = '/usr/bin/AdGuardHome';
 const STATE_PATH = `${MEMORY_RUNTIME_DIR}/state`;
 const BACKING_DEVICE = 2049;
 const BACKING_INODE = 42;
@@ -73,16 +73,17 @@ const fixture = {
 	cursorReads: 0,
 	requested: '0',
 	serviceRunning: true,
+	command: [ CORE_BINARY, '--work-dir', MEMORY_WORK_DIR ],
 	workDir: PERSISTENT_WORK_DIR,
 	configFile: PERSISTENT_CONFIG,
 	runtimePresent: true,
 	runtimeType: 'directory',
 	dataPresent: true,
 	entries: [ 'data' ],
-	version: 4,
+	version: 5,
 	persistentDataInode: 43,
 	memoryDataInode: 52,
-	visibleDataInode: 52,
+	legacyOverlay: false,
 	statePersistentDataInode: 43,
 	stateMemoryDataInode: 52,
 	backingUid: 853,
@@ -151,11 +152,9 @@ function metadata(pathname) {
 			? directory(853, 853, 0o700, fixture.memoryDataInode, 0, 23)
 			: null;
 	if (pathname === `${fixture.workDir}/data`)
-		return fixture.dataPresent
-			? directory(853, 853, 0o700, fixture.visibleDataInode, 0, 23)
-			: null;
-	if (pathname === MEMORY_BACKING_DATA)
-		return directory(853, 853, fixture.backingDataMode, fixture.persistentDataInode);
+		return fixture.legacyOverlay
+			? directory(853, 853, 0o700, fixture.memoryDataInode, 0, 23)
+			: directory(853, 853, fixture.backingDataMode, fixture.persistentDataInode);
 	if (pathname === STATE_PATH || pathname === '/proc/self/fd/77')
 		return stateMetadata(stateContent());
 	return null;
@@ -225,7 +224,7 @@ const sandbox = {
 			call: () => ({
 				adguardhome: {
 					instances: {
-						adguardhome: { running: fixture.serviceRunning },
+						adguardhome: { running: fixture.serviceRunning, command: fixture.command },
 					},
 				},
 			}),
@@ -242,10 +241,11 @@ vm.runInContext(`${constants}\n${functions}\nthis.memoryApi = {
 
 const api = sandbox.memoryApi;
 
-assert.match(source, /lines\[0\] == 'version=4'/,
-	'only the bind-authenticated version=4 RAM state layout may be active');
+assert.match(source, /lines\[0\] == 'version=5'/,
+	'only the independent version=5 RAM state layout may be active');
+assert.doesNotMatch(source, /backing-data|MEMORY_BACKING_DATA_MOUNT/);
 assert.match(source, /persistent_data_device=/,
-	'the RPC must authenticate the persistent data alias identity');
+	'the RPC must authenticate the persistent data identity');
 assert.match(source, /memory_data_device=/,
 	'the RPC must authenticate the RAM data identity');
 assert.doesNotMatch(source, /^const MEMORY_CONFIG_PATH\b/m,
@@ -268,10 +268,10 @@ assert.doesNotMatch(configPathSource, /memory_namespace/,
 	'a stale data-only RAM namespace must not independently hide persistent YAML');
 
 assert.equal(api.service_status().memory_active, true,
-	'a valid version=4 data-only RAM generation and both bind aliases should be active');
+	'a valid v5 generation with its own running work directory should be active');
 assert.deepEqual(fixture.readfilePaths, [ '/proc/mounts' ],
 	'one status request must validate persistent storage only once');
-assert.equal(fixture.lstatPaths.length, 11,
+assert.equal(fixture.lstatPaths.length, 10,
 	'RAM status must reuse the validated workdir instead of repeating its three metadata reads');
 assert.equal(api.config_path(), PERSISTENT_CONFIG,
 	'valid RAM mode must keep YAML in the persistent work directory');
@@ -299,7 +299,7 @@ const longPath = ('/' + 'a'.repeat(255)).repeat(15) + '/' + 'a'.repeat(199);
 for (const length of [ 860, 861, 4040 ]) {
 	fixture.workDir = longPath.slice(0, length);
 	assert.equal(api.memory_state_active(fixture.workDir), true,
-		`a valid ${length}-byte path must fit in a version=4 record`);
+		`a valid ${length}-byte path must fit in a version=5 record`);
 	assert.equal(fixture.stateReadLimit, 4309);
 }
 fixture.workDir += 'a';
@@ -338,28 +338,28 @@ for (const invalid of [ 'symlinkPath', 'writablePath' ]) {
 		`${invalid}: an existing abnormal runtime object must retain validation`);
 	assert.deepEqual(fixture.readfilePaths, [ '/proc/mounts' ],
 		'an existing abnormal runtime must still validate persistent storage');
-	assert.ok(fixture.lstatPaths.includes(MEMORY_WORK_DIR),
-		'an abnormal but existing runtime must not be mistaken for the absent-directory fast path');
-	assert.deepEqual(fixture.lsdirPaths, [ MEMORY_WORK_DIR ]);
+	assert.ok(!fixture.lstatPaths.includes(MEMORY_WORK_DIR),
+		'an unsafe runtime ancestor must not be traversed');
+	assert.deepEqual(fixture.lsdirPaths, []);
 	fixture[invalid] = null;
 }
 fixture.runtimeType = 'file';
 fixture.lstatPaths.length = 0;
 assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), false,
 	'a regular file at the runtime path must not be treated as an absent namespace');
-assert.ok(fixture.lstatPaths.includes(MEMORY_WORK_DIR));
+assert.ok(!fixture.lstatPaths.includes(MEMORY_WORK_DIR));
 fixture.runtimeType = 'directory';
 assert.equal(api.service_status().memory_active, true,
 	'an existing authenticated RAM generation remains active even when memory was unchecked');
 
-fixture.visibleDataInode = 53;
+fixture.legacyOverlay = true;
 assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), false,
-	'a work_dir/data mount which does not resolve to the RAM data inode must fail closed');
-fixture.visibleDataInode = fixture.memoryDataInode;
+	'a legacy RAM overlay must not be treated as a persistent write-back target');
+fixture.legacyOverlay = false;
 
 fixture.persistentDataInode = 44;
 assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), false,
-	'a backing-data alias which no longer matches the recorded persistent inode must fail closed');
+	'a replaced persistent data inode must fail closed');
 fixture.persistentDataInode = fixture.statePersistentDataInode;
 
 fixture.stateMemoryDataInode = 53;
@@ -375,6 +375,27 @@ assert.equal(fixture.cursorReads, 1,
 assert.equal(status.memory_requested, false);
 assert.equal(status.memory_active, true,
 	'memory_active must not be derived from the requested checkbox');
+assert.equal(status.active_work_dir, MEMORY_WORK_DIR);
+assert.equal(status.persistent_work_dir, PERSISTENT_WORK_DIR);
+fixture.serviceRunning = false;
+assert.equal(api.service_status().active_work_dir, null, 'a retained generation is not a running core');
+assert.equal(api.service_status().memory_active, false);
+fixture.serviceRunning = true;
+fixture.command = [ CORE_BINARY, '--work-dir', PERSISTENT_WORK_DIR ];
+fixture.lstatPaths.length = 0;
+status = api.service_status();
+assert.equal(status.active_work_dir, PERSISTENT_WORK_DIR);
+assert.equal(status.memory_active, false, 'a stale RAM state cannot override a local running command');
+assert.ok(!fixture.lstatPaths.includes(MEMORY_RUNTIME_DIR), 'local mode must not inspect the RAM namespace');
+for (const command of [ undefined, [], [ CORE_BINARY, '--work-dir' ],
+	[ '/other', '--work-dir', MEMORY_WORK_DIR ], [ CORE_BINARY, '--work-dir', '/unknown' ],
+	[ CORE_BINARY, '--work-dir', MEMORY_WORK_DIR, '--work-dir', PERSISTENT_WORK_DIR ] ]) {
+	fixture.command = command;
+	status = api.service_status();
+	assert.equal(status.memory_active, false);
+	assert.equal(status.active_work_dir, null, 'an unknown supervisor command must not invent a fallback');
+}
+fixture.command = [ CORE_BINARY, '--work-dir', MEMORY_WORK_DIR ];
 
 fixture.requested = '1';
 fixture.entries = [ 'data', 'AdGuardHome.yaml' ];
@@ -386,6 +407,7 @@ status = api.service_status();
 assert.equal(status.memory_requested, true);
 assert.equal(status.memory_active, false,
 	'a requested checkbox must not manufacture an active RAM state');
+assert.equal(status.active_work_dir, null, 'an unverified RAM directory must not appear as local storage');
 
 fixture.entries = [];
 fixture.dataPresent = false;
@@ -407,11 +429,12 @@ assert.equal(api.config_path(), null,
 fixture.entries = [ 'data' ];
 fixture.dataPresent = true;
 fixture.configFile = PERSISTENT_CONFIG;
-fixture.version = 3;
-assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), false,
-	'an obsolete state record must not activate the data-only layout');
-
-fixture.version = 4;
+for (const old of [ 3, 4 ]) {
+	fixture.version = old;
+	assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), false,
+		'an obsolete state record must not activate the independent layout');
+}
+fixture.version = 5;
 fixture.workDir = CUSTOM_WORK_DIR;
 fixture.configFile = CUSTOM_CONFIG;
 assert.equal(api.config_path(), CUSTOM_CONFIG,
@@ -458,4 +481,4 @@ for (const value of [ '0', 'off', 'false', 'no', 'disabled', 'ON', 'Yes',
 		`status must reject a disabled or invalid memory request: ${value}`);
 }
 
-console.log('2.4 single-UCI data-only RPC memory layout contract tests passed');
+console.log('v5 independent RAM directory and supervised storage mode tests passed');

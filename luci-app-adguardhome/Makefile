@@ -5,9 +5,10 @@ ADGUARDHOME_SOURCE_DIR:=$(dir $(abspath $(lastword $(MAKEFILE_LIST))))
 include $(TOPDIR)/rules.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/run-bounded.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
+include $(ADGUARDHOME_SOURCE_DIR)scripts/ram-paths.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.6.3
+PKG_VERSION:=3.7.0
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -261,31 +262,185 @@ agh_receipt="$$initscript.ram"
 initscript=/etc/init.d/AdGuardHome
 . "$$initscript" || exit 125
 $(AdGuardHome/RunBounded)
+$(AdGuardHome/RamPaths)
 
-# Only hand off the exact v4 pair the old code has authenticated. Unsupported
-# coordinators and storage changes take their original full stop path.
+# An installed v4 coordinator still owns two bind mounts. Only use its
+# authenticated, stopped generation, and never change its on-disk script.
 agh_same_ram() {
-	local header
 	[ "$${MEMORY_STATE_FILE:-}" = /tmp/luci-app-adguardhome-memory/state ] &&
 	[ "$${MEMORY_STATE_VALIDATED:-}" = 1 ] && [ "$${MEMORY_ACTIVE:-}" = 1 ] &&
 	[ "$${MEMORY_STOP_COMMITTED:-0}" = 0 ] &&
 	[ "$${service_enabled:-}" = 1 ] && [ "$${memory_requested:-}" = 1 ] &&
 	[ -n "$$persistent_work_dir" ] && [ "$$persistent_work_dir" = "$$MEMORY_BACKING_WORK_DIR" ] &&
 	[ "$$persistent_work_dir" = "$$MEMORY_STATE_PERSISTENT_WORK_DIR" ] &&
+	[ ! -e "$$MEMORY_STATE_FILE.retired" ] && [ ! -L "$$MEMORY_STATE_FILE.retired" ] &&
 	[ ! -e "$$MEMORY_RUNTIME_DIR/mount-mismatch" ] && [ ! -L "$$MEMORY_RUNTIME_DIR/mount-mismatch" ] &&
-	IFS= read -r header <"$$MEMORY_STATE_FILE" && [ "$$header" = version=4 ]
+	IFS= read -r agh_header <"$$MEMORY_STATE_FILE" &&
+	case "$$agh_header" in version=4|version=5) return 0 ;; *) return 1 ;; esac
 }
+
+agh_mount_matches() {
+	[ -d "$$1" ] && [ ! -L "$$1" ] && [ "$$1" -ef "$$2" ] &&
+		path_is_exact_mountpoint "$$1" && tree_has_no_nested_mounts "$$1"
+}
+
+agh_unmount() {
+	local message
+	message="$$(LC_ALL=C /bin/umount "$$1" 2>&1)" && return 0
+	case "$$message" in
+		*"Resource busy"*|*"resource busy"*|*"target is busy"*) return 2 ;;
+		*) return 1 ;;
+	esac
+}
+
+agh_disk_exposed() {
+	memory_runtime_dir_valid && tree_is_mount_free "$$target" &&
+		tree_is_mount_free "$$MEMORY_WORK_DIR" &&
+		memory_backing_identity "$$persistent_work_dir" &&
+		[ "$$MEMORY_IDENTITY_DEVICE:$$MEMORY_IDENTITY_INODE" = "$$MEMORY_STATE_BACKING_DEVICE:$$MEMORY_STATE_BACKING_INODE" ] &&
+		memory_suspended_identities_match "$$persistent_work_dir" \
+			"$$MEMORY_STATE_PERSISTENT_DATA_DEVICE" "$$MEMORY_STATE_PERSISTENT_DATA_INODE" \
+			"$$MEMORY_STATE_MEMORY_DATA_DEVICE" "$$MEMORY_STATE_MEMORY_DATA_INODE"
+}
+
+# If v5 publication failed, return the original mounts to v4. Never cover a
+# changed target, even on old releases whose rollback did not check it.
+agh_restore_v4() {
+	local current
+	IFS= read -r current <"$$MEMORY_STATE_FILE" || return 1
+	[ "$$current" = version=4 ] || return 0
+	! official_running && ! adguard_uid_process_exists || return 1
+	if ! path_is_exact_mountpoint "$$parked"; then
+		if [ "$$created" = 1 ]; then rmdir "$$parked" || return 1; fi
+		memory_bindings_valid "$$persistent_work_dir" && return 0
+		agh_disk_exposed &&
+			memory_restore_data_bindings_after_suspend_failure "$$persistent_work_dir"
+		return
+	fi
+	agh_disk_exposed && agh_mount_matches "$$parked" "$$MEMORY_DATA_DIR" || return 1
+	if ! path_is_exact_mountpoint "$$alias"; then
+		# The alias was released before the atomic state rename failed.
+		if [ -e "$$alias" ] || [ -L "$$alias" ]; then
+			root_private_directory "$$alias" && rmdir "$$alias" || return 1
+		fi
+		mkdir -m 0700 "$$alias" && root_private_directory "$$alias" &&
+			/bin/mount -o bind "$$target" "$$alias" || return 1
+	fi
+	agh_mount_matches "$$alias" "$$target" &&
+		/bin/mount -o move "$$parked" "$$target" && rmdir "$$parked" &&
+		memory_bindings_valid "$$persistent_work_dir"
+}
+
+agh_migrate_v4() (
+	local target="$$persistent_work_dir/data" alias="$$MEMORY_BACKING_DATA_MOUNT"
+	local parked="$$MEMORY_RUNTIME_DIR/legacy-overlay" stage created=0
+	[ "$$MEMORY_RUNTIME_DIR" = /tmp/luci-app-adguardhome-memory ] &&
+		[ "$$alias" = "$$MEMORY_RUNTIME_DIR/backing-data" ] &&
+		[ "$$MEMORY_DATA_DIR" = "$$MEMORY_RUNTIME_DIR/work/data" ] &&
+		[ ! -e "$$parked" ] && [ ! -L "$$parked" ] || exit 1
+	# Allocate both private files before disturbing either mount. The first
+	# line is the only difference between v4 and v5 state records.
+	stage="$$(mktemp "$$MEMORY_RUNTIME_DIR/.state.XXXXXX")" || exit 1
+	trap 'rm -f "$$stage"' 0
+	trap 'exit 1' HUP INT TERM
+	sed '1s/^version=4$$/version=5/' "$$MEMORY_STATE_FILE" >"$$stage" &&
+		memory_private_state_file "$$stage" && grep -qx 'version=5' "$$stage" &&
+		{ [ "$${agh_retry:-0}" = 1 ] || (umask 077; set -C; cat "$$stage" >"$$agh_receipt"); } &&
+		memory_bindings_valid "$$persistent_work_dir" || exit 1
+	trap 'agh_restore_v4 || log_error "Could not restore v4 RAM mounts; recovery data retained"; rm -f "$$stage"' 0
+	if agh_unmount "$$target"; then
+		:
+	else
+		[ "$$?" = 2 ] || exit 1
+		# A shell may still be inside data/. Move its mount away from the
+		# persistent path without invalidating any held directory or file.
+		memory_bindings_valid "$$persistent_work_dir" || exit 1
+		mkdir -m 0700 "$$parked" || exit 1
+		created=1
+		root_private_directory "$$parked" &&
+			/bin/mount -o move "$$target" "$$parked" &&
+			agh_mount_matches "$$parked" "$$MEMORY_DATA_DIR" || exit 1
+	fi
+	agh_disk_exposed && agh_mount_matches "$$alias" "$$target" || exit 1
+	if agh_unmount "$$alias"; then
+		tree_is_mount_free "$$alias" && root_private_directory "$$alias" &&
+			rmdir "$$alias" || exit 1
+	else
+		[ "$$?" = 2 ] && agh_mount_matches "$$alias" "$$target" || exit 1
+	fi
+	agh_disk_exposed && ! official_running && ! adguard_uid_process_exists &&
+		memory_private_state_file "$$MEMORY_STATE_FILE" &&
+		sed '1s/^version=5$$/version=4/' "$$stage" | cmp -s - "$$MEMORY_STATE_FILE" &&
+		mv -f "$$stage" "$$MEMORY_STATE_FILE" || exit 1
+	trap - 0 HUP INT TERM
+)
+
+# APK may install v5 even if the v4 coordinator failed to checkpoint.
+# Retry only an intact pair under the same writer lock. Releasing the old
+# mounts is NOT a checkpoint. The ordinary v5 stop below must still copy,
+# prune, sync and prove the result before the installation gate can open.
+agh_retry_v4_locked() {
+	local agh_retry=1 persistent_work_dir MEMORY_BACKING_DATA_MOUNT="$$MEMORY_RUNTIME_DIR/backing-data"
+	! official_running && ! adguard_uid_process_exists &&
+		[ ! -e "$$MEMORY_STATE_FILE.retired" ] && [ ! -L "$$MEMORY_STATE_FILE.retired" ] &&
+		[ ! -e "$$MEMORY_RUNTIME_DIR/mount-mismatch" ] && [ ! -L "$$MEMORY_RUNTIME_DIR/mount-mismatch" ] || return 1
+	# run_locked isolates these definitions from all normal v5 operations.
+	memory_suspended_identities_match() { memory_binding_identities_match "$$@"; }
+	memory_bindings_valid() {
+		agh_mount_matches "$$1/data" "$$MEMORY_DATA_DIR" &&
+			tree_is_mount_free "$$MEMORY_WORK_DIR" &&
+			path_is_exact_mountpoint "$$MEMORY_BACKING_DATA_MOUNT" &&
+			tree_has_no_nested_mounts "$$MEMORY_BACKING_DATA_MOUNT" &&
+			memory_backing_identity "$$MEMORY_BACKING_DATA_MOUNT" &&
+			[ "$$MEMORY_IDENTITY_DEVICE:$$MEMORY_IDENTITY_INODE" = "$$MEMORY_STATE_PERSISTENT_DATA_DEVICE:$$MEMORY_STATE_PERSISTENT_DATA_INODE" ] &&
+			memory_backing_identity "$$MEMORY_DATA_DIR" &&
+			[ "$$MEMORY_IDENTITY_DEVICE:$$MEMORY_IDENTITY_INODE" = "$$MEMORY_STATE_MEMORY_DATA_DEVICE:$$MEMORY_STATE_MEMORY_DATA_INODE" ]
+	}
+	agh_validate_v4() {
+		local MEMORY_STATE_PERSISTENT_DATA_DEVICE="$$2" MEMORY_STATE_PERSISTENT_DATA_INODE="$$3"
+		local MEMORY_STATE_MEMORY_DATA_DEVICE="$$4" MEMORY_STATE_MEMORY_DATA_INODE="$$5"
+		validate_work_dir_mount_dependency "$$1" && memory_active_tree_valid "$$1"
+	}
+	memory_restore_data_bindings_after_suspend_failure() {
+		if ! path_is_exact_mountpoint "$$alias"; then
+			if [ -e "$$alias" ] || [ -L "$$alias" ]; then
+				root_private_directory "$$alias" && rmdir "$$alias" || return 1
+			fi
+			mkdir -m 0700 "$$alias" && root_private_directory "$$alias" &&
+				/bin/mount -o bind "$$target" "$$alias" || return 1
+		fi
+		agh_mount_matches "$$alias" "$$target" && agh_disk_exposed &&
+			/bin/mount -o bind "$$MEMORY_DATA_DIR" "$$target" && memory_bindings_valid "$$1"
+	}
+	memory_state_load upgrade_v4 || return 1
+	persistent_work_dir="$$MEMORY_STATE_PERSISTENT_WORK_DIR"
+	agh_migrate_v4
+}
+
+if type memory_release_legacy_aliases >/dev/null 2>&1 &&
+   memory_runtime_dir_valid && memory_private_state_file "$$MEMORY_STATE_FILE" &&
+   IFS= read -r agh_header <"$$MEMORY_STATE_FILE" && [ "$$agh_header" = version=4 ]; then
+	run_locked agh_retry_v4_locked || exit 125
+fi
+
 if [ "$${PKG_UPGRADE:-}" = 1 ] && [ -f /tmp/luci-app-adguardhome-memory/state ] &&
    type memory_copy_stopped_data_locked >/dev/null 2>&1 &&
    type memory_bindings_valid >/dev/null 2>&1 &&
-   (read_settings light && agh_same_ram); then
+   (read_settings light && agh_same_ram &&
+    ram_paths_compatible "$$persistent_work_dir/AdGuardHome.yaml" "$$persistent_work_dir"); then
 	# Called under the integration lock, after DNS withdrawal and writer
 	# shutdown. A zero exit alone is never proof of a completed checkpoint.
 	memory_deactivate_locked() {
+		local agh_header
 		agh_same_ram && ! official_running && ! adguard_uid_process_exists &&
 			memory_copy_stopped_data_locked && agh_same_ram &&
 			memory_bindings_valid "$$MEMORY_BACKING_WORK_DIR" &&
-			(umask 077; set -C; cat "$$MEMORY_STATE_FILE" >"$$agh_receipt") || return 1
+			! official_running && ! adguard_uid_process_exists || return 1
+		if [ "$$agh_header" = version=4 ]; then
+			agh_migrate_v4
+		else
+			(umask 077; set -C; cat "$$MEMORY_STATE_FILE" >"$$agh_receipt")
+		fi
 	}
 fi
 AGH_UPGRADE_STOP

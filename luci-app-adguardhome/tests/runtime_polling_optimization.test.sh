@@ -4,8 +4,16 @@ set -eu
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
-test_tmp="$(mktemp -d)"
-trap 'rm -rf "$test_tmp"' EXIT
+# Give the process used for /proc checks real, distinct --config and
+# --work-dir arguments. Only the outer shell owns the temporary directory.
+if [ "$#" = 0 ]; then
+	test_tmp="$(mktemp -d)"
+	trap 'rm -rf "$test_tmp"' EXIT
+	busybox ash "$0" --config "$test_tmp/A/AdGuardHome.yaml" --work-dir "$test_tmp/runtime/work"
+	exit
+fi
+test_tmp="${2%/A/AdGuardHome.yaml}"
+MEMORY_WORK_DIR="$4"
 
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
@@ -100,17 +108,19 @@ descendant_body="$(function_body "$init_file" pid_is_supervised_descendant)"
 	running="$test_tmp/A"
 	persistent_work_dir="$test_tmp/B"
 	MEMORY_RUNTIME_DIR="$test_tmp/runtime"
-	MEMORY_DATA_DIR="$MEMORY_RUNTIME_DIR/data"
-	MEMORY_BACKING_DATA_MOUNT="$MEMORY_RUNTIME_DIR/backing"
+	MEMORY_WORK_DIR="$MEMORY_RUNTIME_DIR/work"
+	MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
+	command_work="$running"
+	command_config="$running/AdGuardHome.yaml"
 	mkdir -p "$running/data" "$persistent_work_dir/data" "$MEMORY_DATA_DIR"
 	: >"$running/AdGuardHome.yaml"
 	: >"$persistent_work_dir/AdGuardHome.yaml"
 	ubus() {
 		if [ -n "${JSONFILTER_BINARY:-}" ]; then
-			printf '{"adguardhome":{"instances":{"core":{"running":true,"pid":%s,"command":["%s","--work-dir","%s"]}}}}\n' \
-				"$$" "$CORE_BINARY" "$running"
+			printf '{"adguardhome":{"instances":{"core":{"running":true,"pid":%s,"command":["%s","--config","%s","--work-dir","%s"]}}}}\n' \
+				"$$" "$CORE_BINARY" "$command_config" "$command_work"
 		else
-			printf '%s\n' "$$" "$CORE_BINARY" --work-dir "$running"
+			printf '%s\n' "$$" "$CORE_BINARY" --config "$command_config" --work-dir "$command_work"
 		fi
 	}
 	if [ -z "${JSONFILTER_BINARY:-}" ]; then jsonfilter() { cat; }; fi
@@ -118,16 +128,28 @@ descendant_body="$(function_body "$init_file" pid_is_supervised_descendant)"
 	official_pid() { printf '%s\n' "$$"; }
 	validate_managed_work_dir_namespace() { [ "$1" = "$running" ]; }
 	validate_work_dir_mount_dependency() { [ "${missing_mount:-0}" != 1 ]; }
-	querylog_guard() { printf '%s\n' "$*"; }
+	querylog_guard() {
+		[ "$QUERYLOG_RUNTIME_DATA" = "$command_work/data" ] || return 1
+		printf '%s\n' "$*"
+	}
 	[ "$(querylog_check_running)" = "disk $running" ]
 	[ "$(querylog_check_running live)" = "live $running $$" ]
 	missing_mount=1
 	if querylog_check_running live; then exit 1; fi
 	missing_mount=0
-	MEMORY_DATA_DIR="$running/data"
+	command_work="$persistent_work_dir"
+	if querylog_check_running live; then exit 1; fi
+	command_work="$MEMORY_WORK_DIR"
+	command_config="$running/other.yaml"
+	if querylog_check_running live; then exit 1; fi
+	command_config="$running/AdGuardHome.yaml"
 	memory_state_load() { MEMORY_STATE_PERSISTENT_WORK_DIR="$running"; }
-	[ "$(querylog_check_running)" = "ram $running $MEMORY_BACKING_DATA_MOUNT" ]
+	[ "$(querylog_check_running)" = "ram $running $running/data" ]
 	[ "$(querylog_check_running live)" = "live $running $$" ]
+	(
+		official_core_pids() { OFFICIAL_SOCKET_PIDS="$$ $$"; }
+		if querylog_check_running live; then exit 1; fi
+	)
 	# Disappearance after discovery blocks just this pass. A positively
 	# verified different directory must still block even future stopped copies.
 	MEMORY_ACTIVE=1 MEMORY_BACKING_WORK_DIR="$running"
@@ -141,7 +163,7 @@ descendant_body="$(function_body "$init_file" pid_is_supervised_descendant)"
 	[ ! -e "$MEMORY_RUNTIME_DIR/mount-mismatch" ]
 	official_core_pids() { OFFICIAL_SOCKET_PIDS="$$"; }
 	memory_verify_running_mount "$$"
-	MEMORY_DATA_DIR="$MEMORY_RUNTIME_DIR/data"
+	MEMORY_BACKING_WORK_DIR="$persistent_work_dir"
 	if memory_verify_running_mount "$$"; then exit 1; fi
 	[ -f "$MEMORY_RUNTIME_DIR/mount-mismatch" ]
 )
@@ -326,15 +348,19 @@ table udp 0101A8C0 07
 table tcp 0101A8C0 0A
 dns_port_listening
 
-# The same authenticated PID set also verifies the RAM data bind; a different
-# backing cannot accidentally become ready merely because DNS is listening.
-mkdir -p "${test_tmp}/work/data" "${test_tmp}/other/data"
+# Both directories can be visible inside the jail. Require the core's actual
+# command to match, even when DNS and every directory are reachable.
 MEMORY_ACTIVE=1
-MEMORY_BACKING_WORK_DIR="${test_tmp}/work"
-MEMORY_DATA_DIR="${test_tmp}/work/data"
+MEMORY_BACKING_WORK_DIR="${test_tmp}/A"
+MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
 dns_port_listening
-MEMORY_DATA_DIR="${test_tmp}/other/data"
-reject_dns wrong-memory-bind
+MEMORY_BACKING_WORK_DIR="${test_tmp}/B"
+reject_dns wrong-config
+MEMORY_BACKING_WORK_DIR="${test_tmp}/A"
+MEMORY_WORK_DIR="${test_tmp}/A"
+MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
+reject_dns wrong-memory-workdir
+MEMORY_WORK_DIR="$4"
 MEMORY_ACTIVE=0
 
 is_valid_port() { [ "$1" -ge 1 ] && [ "$1" -le 65535 ]; }
@@ -408,7 +434,7 @@ fi
 )
 
 # Installation uses the same snapshot across DNS and integration checks, but
-# its first listener check must still reject an invisible RAM data mount.
+# its first listener check must still reject an unrelated RAM generation.
 (
 	YAML_JOB_RUNTIME_DIR="$test_tmp"
 	for name in installation_complete install_check integration_status_locked; do
@@ -430,8 +456,8 @@ fi
 	log_error() { :; }
 	service_enabled=1 MEMORY_ACTIVE=1
 	PLUGIN_CONFIG=adguardhome PLUGIN_SECTION=luci
-	MEMORY_BACKING_WORK_DIR="${test_tmp}/work"
-	MEMORY_DATA_DIR="${test_tmp}/work/data"
+	MEMORY_BACKING_WORK_DIR="${test_tmp}/A"
+	MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
 	table udp 00000000 07
 	table tcp 00000000 0A
 	table udp6 00000000000000000000000000000000 07
@@ -443,11 +469,11 @@ fi
 		install_check
 		[ "$(grep -cx service "$calls")" = 2 ]
 	done
-	MEMORY_DATA_DIR="${test_tmp}/other/data"
+	MEMORY_BACKING_WORK_DIR="${test_tmp}/B"
 	: >"$calls"
 	rc=0; install_check 2>"$test_tmp/install-error" || rc=$?
 	[ "$rc" = 1 ] && [ "$(grep -cx service "$calls")" = 1 ]
-	grep -q 'cannot see the active RAM data mount' "$test_tmp/install-error"
+	grep -q 'is not using the active RAM work directory' "$test_tmp/install-error"
 )
 
 printf 'ok - builtin PID readers, parent-chain bounds and fresh owned socket checks\n'

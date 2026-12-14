@@ -9,6 +9,16 @@ const { deferred } = require('./lib/helpers');
 const overviewPath = path.join(__dirname,
 	'../htdocs/luci-static/resources/view/adguardhome/overview.js');
 const source = fs.readFileSync(overviewPath, 'utf8');
+const localDir = '/etc/AdGuardHome';
+const ramDir = '/tmp/luci-app-adguardhome-memory/work';
+const localStatus = {
+	running: true, memory_requested: false, memory_active: false,
+	persistent_work_dir: localDir, active_work_dir: localDir,
+};
+const memoryStatus = {
+	running: true, memory_requested: true, memory_active: true,
+	persistent_work_dir: localDir, active_work_dir: ramDir,
+};
 
 function loadOverview() {
 	const calls = [];
@@ -21,7 +31,7 @@ function loadOverview() {
 	let active = true;
 	let writable = true;
 	let overviewResult = {
-		status: { running: true, memory_requested: false, memory_active: false },
+		status: localStatus,
 		config: { dns_port: 53335, web: { scheme: 'http', host: null, port: 3000 } },
 	};
 	const handlers = {
@@ -224,7 +234,7 @@ async function testUnavailableStatus() {
 			state.setOverview({});
 		else
 			state.setOverview({
-				status: { running: initial === 'running', memory_requested: true, memory_active: initial === 'running' },
+				status: { ...memoryStatus, running: initial === 'running', memory_active: initial === 'running' },
 				config: { dns_port: 53335, web: { scheme: 'http', host: null, port: 3000 } },
 			});
 		await state.view.render(await state.view.load());
@@ -248,7 +258,7 @@ async function testUnavailableStatus() {
 		await state.view.statusPollCallback();
 		assert.equal(state.updates.length, 0, 'repeated failures must not redraw an unchanged unknown state');
 		state.handlers.get_overview = () => ({
-			status: { running: true, memory_requested: true, memory_active: true },
+			status: memoryStatus,
 			config: { dns_port: 5354, web: { scheme: 'https', host: 'adg.example', port: 10443 } },
 		});
 		await state.view.statusPollCallback();
@@ -304,17 +314,18 @@ async function testDnsAndWritebackAvailability() {
 	const dns = grid.child.find(row => row.child[0].child === 'DNS integration').child[1].child;
 	for (const [value, text] of [ [ 'ready', 'Ready' ], [ 'pending', 'Not ready' ],
 		[ 'none', 'Not required' ], [ 'unknown', 'Unavailable' ], [ 'invalid', 'Unavailable' ] ]) {
-		state.setOverview({ status: { running: true, memory_active: true, dns_integration: value } });
+		state.setOverview({ status: { ...memoryStatus, dns_integration: value } });
 		await state.view.statusPollCallback();
 		assert.equal(dns.child.child, text);
 		assert.equal(button.disabled, false);
 	}
-	for (const status of [ { running: false, memory_active: true }, { running: true, memory_active: false }, {} ]) {
+	for (const status of [ { ...memoryStatus, running: false }, localStatus, { ...memoryStatus, memory_requested: false },
+		{ ...memoryStatus, active_work_dir: null }, { ...memoryStatus, active_work_dir: localDir }, {} ]) {
 		state.setOverview({ status });
 		await state.view.statusPollCallback();
-		assert.equal(button.disabled, true, 'write-back needs both a running core and active RAM data');
+		assert.equal(button.disabled, true, 'write-back needs a running core and a verified, configured RAM generation');
 	}
-	state.setOverview({ status: { running: true, memory_active: true } });
+	state.setOverview({ status: memoryStatus });
 	await state.view.statusPollCallback();
 	state.setWritable(false);
 	state.view.updateMemoryWritebackButton();
@@ -332,7 +343,7 @@ async function testDnsAndWritebackAvailability() {
 
 async function testWritebackClickUncertainty() {
 	const state = loadOverview();
-	state.setOverview({ status: { running: true, memory_active: true } });
+	state.setOverview({ status: memoryStatus });
 	await state.view.render(await state.view.load());
 	Object.assign(state.operation, { start() {}, failure() {} });
 	state.handlers.memory_writeback = () => { throw new Error('response lost'); };
@@ -424,7 +435,7 @@ async function testApplyRefresh() {
 				refreshReply.reject(new Error('status RPC failed after Apply'));
 			else
 				refreshReply.resolve({
-					status: { running: true, memory_requested: true, memory_active: true },
+					status: memoryStatus,
 					config: { dns_port: 5354, web: { scheme: 'https', host: 'adg.example', port: 10443 } },
 				});
 		}
@@ -472,7 +483,7 @@ async function testApplyRefresh() {
 			return refreshCompletion;
 		};
 		state.handlers.get_overview = () => ({
-			status: { running: true, memory_requested: true, memory_active: true },
+			status: memoryStatus,
 			config: { dns_port: 5354 },
 		});
 		submission.resolve();
@@ -633,9 +644,13 @@ async function main() {
 	assert.equal(root.child[0].attrs.href, '/luci-static/resources/adguardhome/style.css?v=mock');
 	const statusGrid = state.elements.find(node => node.tag === 'dl' &&
 		node.attrs.class === 'adguardhome-status-grid');
-	assert.equal(statusGrid.child.length, 5, 'the overview must include DNS integration beside the existing values');
+	assert.equal(statusGrid.child.length, 7, 'the overview must include both directories');
 	assert.deepEqual(Array.from(statusGrid.child, row => row.child[0].child),
-		[ 'Service status', 'Active storage', 'Listening port', 'DNS integration', '' ]);
+		[ 'Service status', 'Storage mode', 'Persistent directory', 'Active working directory', 'Listening port', 'DNS integration', '' ]);
+	const persistent = statusGrid.child[2].child[1].child;
+	const active = statusGrid.child[3].child[1].child;
+	assert.equal(persistent.child[0], localDir);
+	assert.equal(active.child[0], localDir);
 	assert.equal(root.child[2].attrs.class, 'adguardhome-version adguardhome-help',
 		'the core version must follow the rendered form instead of occupying the overview card');
 	assert.deepEqual(Array.from(root.child[2].child), [ 'Plugin version: 3.0.0-r5 · Core version: v0.107.76' ],
@@ -671,7 +686,7 @@ async function main() {
 	assert.equal(state.polls.size, 1, 'visibility changes must retain the next scheduled poll');
 	state.document.hidden = false;
 	state.setOverview({
-		status: { running: true, memory_requested: true, memory_active: true },
+		status: memoryStatus,
 		config: { dns_port: '5353', web: { scheme: 'https', host: 'adg.example', port: 10443 } },
 	});
 	await callback();
@@ -679,6 +694,8 @@ async function main() {
 		'each overview poll must issue only one combined status/config RPC');
 	assert.equal(state.updates.length, 3, 'the unchanged running status must retain its node');
 	assert.equal(state.updates[0].value.child, 'Memory');
+	assert.equal(active.textContent, ramDir);
+	assert.equal(persistent.child[0], localDir);
 	assert.equal(state.updates[1].value, '5353', 'DNS display must use the current YAML value');
 	assert.equal(state.updates[2].value.attrs.href, 'https://adg.example:10443/');
 	assert.equal(state.updates[2].value.child, 'Open Web Interface');
@@ -692,7 +709,7 @@ async function main() {
 	state.updates.length = 0;
 	state.calls.length = 0;
 	state.setOverview({
-		status: { running: true, memory_requested: false, memory_active: true },
+		status: { ...memoryStatus, memory_requested: false },
 		config: { dns_port: 5353, web: { scheme: 'https', host: 'adg.example', port: 10443 } },
 	});
 	await callback();
@@ -701,7 +718,7 @@ async function main() {
 	assert.equal(management.child, activeLink);
 	assert.equal(state.document.activeElement, activeLink);
 	state.setOverview({
-		status: { running: true, memory_requested: false, memory_active: true },
+		status: { ...memoryStatus, memory_requested: false },
 		config: { dns_port: 5354, web: { scheme: 'https', host: 'adg.example', port: 10443 } },
 	});
 	await callback();
@@ -716,7 +733,7 @@ async function main() {
 	]) {
 		state.updates.length = 0;
 		state.setOverview({
-			status: { running: true, memory_requested: false, memory_active: true },
+			status: { ...memoryStatus, memory_requested: false },
 			config: { dns_port: 5354, web },
 		});
 		await callback();
@@ -728,9 +745,9 @@ async function main() {
 			'the target URL must remain available only through the management action');
 	}
 	for (const [status, text, updateCount] of [
-		[{ running: true, memory_requested: true, memory_active: false }, 'Persistent storage (memory fallback)', 1],
-		[{ running: false, memory_requested: true, memory_active: false }, 'Persistent storage (memory on next start)', 3],
-		[{ running: false, memory_requested: false, memory_active: false }, 'Persistent storage', 1],
+		[{ ...localStatus, memory_requested: true }, 'Local storage (memory fallback)', 1],
+		[{ ...localStatus, running: false, memory_requested: true }, 'Memory (next start)', 3],
+		[{ ...localStatus, running: false }, 'Local storage', 1],
 	]) {
 		state.updates.length = 0;
 		state.setOverview({
@@ -739,6 +756,7 @@ async function main() {
 		});
 		await callback();
 		assert.equal(state.updates.length, updateCount, 'only changed display fields may update');
+		assert.equal(active.textContent, status.running ? localDir : 'Not running');
 		assert.ok(state.updates.some(update => update.value.child === text),
 			'every memory fallback/pending/persistent transition must remain visible');
 	}

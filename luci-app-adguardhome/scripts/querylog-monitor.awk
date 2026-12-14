@@ -2,7 +2,7 @@
 # Build a small, self-contained procd entry point from the same expanded
 # functions as the coordinator. Reject missing or duplicate definitions.
 BEGIN {
-	n = split(coordinator ? "MONITOR_INTERVAL NORMALIZER_RUNTIME_DIR" : "CORE_BINARY ADGUARD_UID ADGUARD_GID NORMALIZER_RUNTIME_DIR MAX_WORK_DIR_LENGTH MAX_WORK_DIR_COMPONENT_LENGTH", names)
+	n = split(coordinator ? "MONITOR_INTERVAL NORMALIZER_RUNTIME_DIR" : "CORE_BINARY ADGUARD_UID ADGUARD_GID NORMALIZER_RUNTIME_DIR MEMORY_RUNTIME_DIR MEMORY_WORK_DIR MEMORY_DATA_DIR MAX_WORK_DIR_LENGTH MAX_WORK_DIR_COMPONENT_LENGTH", names)
 	for (i = 1; i <= n; i++) variables[names[i]] = 1
 	common = "log_error entry_metadata root_private_directory monitor_timer_open monitor_wait monitor_terminate "
 	n = split(common (coordinator ? "monotonic_seconds monitor" : "root_private_file validate_work_dir validate_managed_work_dir_namespace check_work_dir_fstab_mount validate_work_dir_mount_dependency path_contains_symlink pid_is_supervised_descendant official_core_pids querylog_process_identity querylog_writer_current querylog_load_binding querylog_live_record querylog_kill_group querylog_guard querylog_check_running querylog_monitor"), names)

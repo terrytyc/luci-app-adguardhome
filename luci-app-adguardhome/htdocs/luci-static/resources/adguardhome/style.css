@@ -28,6 +28,7 @@
 .adguardhome-view .adguardhome-status-grid dd {
 	min-width: 0;
 	margin: 0;
+	overflow-wrap: anywhere;
 }
 
 .adguardhome-view .adguardhome-primary-value {

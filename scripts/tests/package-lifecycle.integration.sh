@@ -89,9 +89,9 @@ cat > "$temporary/post-upgrade" <<'POST'
 export PKG_UPGRADE=1
 # Observe the stopped-core checkpoint before default_postinst starts the new
 # coordinator. Its startup copy must not hide a missing pre-upgrade write.
-if [ -f /tmp/luci-app-adguardhome-memory/backing-data/upgrade-cwd/sentinel ]; then
+if [ -f /tmp/luci-app-adguardhome-memory/work/data/upgrade-cwd/sentinel ]; then
 	cmp /etc/AdGuardHome/data/upgrade-cwd/sentinel \
-		/tmp/luci-app-adguardhome-memory/backing-data/upgrade-cwd/sentinel &&
+		/tmp/luci-app-adguardhome-memory/work/data/upgrade-cwd/sentinel &&
 		touch /tmp/upgrade-checkpoint-ok
 fi
 POST
@@ -168,6 +168,7 @@ if (ARGV[0] == 'template') {
 }
 let settings = methods.get_settings.call();
 if (ARGV[2]) settings.work_dir = ARGV[2];
+if (ARGV[3] != null) settings.run_from_memory = ARGV[3] == '1';
 settings.force_restart = ARGV[0] == '1';
 let job = methods.set_settings.call({ args: settings });
 if (!job.accepted) die(sprintf('Settings submission failed: %J', job));
@@ -218,12 +219,63 @@ monitor_pid() {
 	run /bin/ubus call service list '{"name":"AdGuardHome"}' |
 		run /usr/bin/jsonfilter -e "@.AdGuardHome.instances.${1:-monitor}.pid"
 }
-upgrade_mounts() {
-	awk '
-		$5 == "/etc/AdGuardHome/data" { visible++; print $1, $3, $4, $5 }
-		$5 == "/tmp/luci-app-adguardhome-memory/backing-data" { backing++; print $1, $3, $4, $5 }
-		END { exit !(visible == 1 && backing == 1) }
-	' /proc/self/mountinfo
+memory=/tmp/luci-app-adguardhome-memory
+ram=$memory/work/data
+backing=/etc/AdGuardHome/data
+yaml=/etc/AdGuardHome/AdGuardHome.yaml
+cat /proc/self/mountinfo > "$temporary/initial.mounts"
+check_mounts() {
+	# The core's private ujail mounts must not affect the router namespace.
+	cat /proc/self/mountinfo > "$temporary/current.mounts"
+	cmp "$temporary/initial.mounts" "$temporary/current.mounts" || fail 'unexpected host mount change'
+}
+ram_identity() {
+	grep -qx 'version=5' "$memory/state" || fail 'missing v5 RAM state'
+	[[ -d $ram && -d $backing && ! $ram -ef $backing && ! -e $memory/backing-data &&
+	   ! -e $memory/work/AdGuardHome.yaml ]] || fail 'RAM and disk are not independent data directories'
+	stat -c '%d:%i' "$memory/work" "$ram" "$backing"
+	sha256sum "$memory/state"
+}
+check_command() {
+	awk -v config="$yaml" -v work="$1" '
+		NR == 1 && $0 != "/usr/bin/AdGuardHome" { exit 1 }
+		$0 == "--config" { configs++; if (getline != 1 || $0 != config) exit 1 }
+		$0 == "--work-dir" { dirs++; if (getline != 1 || $0 != work) exit 1 }
+		END { if (configs != 1 || dirs != 1) exit 1 }
+	'
+}
+check_storage() {
+	local mode=$1 requested=${2:-$1} work=/etc/AdGuardHome pid attempt
+	if [[ $mode == 1 ]]; then
+		work=$memory/work
+		ram_identity >/dev/null
+	else
+		[[ ! -e $memory && ! -L $memory ]] || fail 'disk mode retained the RAM runtime'
+	fi
+	check_mounts
+	[[ $(run /sbin/uci get adguardhome.config.work_dir) == /etc/AdGuardHome &&
+	   $(run /sbin/uci get adguardhome.config.config_file) == "$yaml" &&
+	   $(run /sbin/uci get adguardhome.luci.run_from_memory) == "$requested" ]] ||
+		fail 'storage mode or persistent UCI paths changed unexpectedly'
+	pid=$(core_pid)
+	[[ $pid =~ ^[0-9]+$ && /proc/$pid/root$work/data -ef $work/data &&
+	   /proc/$pid/root$yaml -ef $yaml ]] || fail 'core jail has the wrong data or YAML'
+	run /bin/ubus call service list '{"name":"adguardhome"}' |
+		run /usr/bin/jsonfilter -e '@.adguardhome.instances.adguardhome.command[*]' |
+		check_command "$work" || fail 'incorrect procd core command'
+	tr '\0' '\n' < "/proc/$pid/cmdline" | check_command "$work" || fail 'incorrect running core command'
+	for attempt in {1..40}; do
+		run /etc/init.d/AdGuardHome memory_status > "$temporary/storage.status" && break
+		sleep .05
+	done
+	grep -qx "active=$mode" "$temporary/storage.status" &&
+		grep -qx "requested=$requested" "$temporary/storage.status" &&
+		grep -qx 'persistent_work_dir=/etc/AdGuardHome' "$temporary/storage.status" &&
+		grep -qx "active_work_dir=$work" "$temporary/storage.status" &&
+		grep -qx "active_config_file=$yaml" "$temporary/storage.status" ||
+		fail 'storage status does not match the active core'
+	run /bin/nslookup -type=a upgrade.test. 127.0.0.1:53335 > "$temporary/storage-dns.log" 2>&1 &&
+		grep -qF '192.0.2.43' "$temporary/storage-dns.log" || fail 'active core failed the local DNS query'
 }
 run /bin/busybox-static syslogd -n -O /tmp/system.log > "$temporary/syslogd.log" 2>&1 &
 run /sbin/ubusd > "$temporary/ubusd.log" 2>&1 &
@@ -303,8 +355,8 @@ run /etc/init.d/AdGuardHome install_check || fail 'Recovered frontend did not pa
 dns_core=$(core_pid)
 dns_monitor=$(monitor_pid)
 dns_query_monitor=$(monitor_pid querylog_monitor)
-upgrade_mounts > "$temporary/dns.mounts" || fail 'DNS withdrawal fixture lacks RAM mounts'
-sha256sum /tmp/luci-app-adguardhome-memory/state > "$temporary/dns-state.sha256"
+ram_identity > "$temporary/dns.identity"
+check_mounts
 touch "$root/tmp/dns-restart-failure"
 if "$apk" --root "$root" --arch x86_64 --allow-untrusted --network=no \
 	--repositories-file /dev/null --sync=no add "$temporary/package-2.apk" > "$temporary/failed-upgrade.log" 2>&1; then
@@ -314,9 +366,9 @@ grep -q 'Unable to withdraw DNS takeover' "$temporary/failed-upgrade.log" || fai
 [[ -n $dns_core && $(core_pid) == "$dns_core" && -n $dns_monitor && $(monitor_pid) == "$dns_monitor" &&
    -n $dns_query_monitor && $(monitor_pid querylog_monitor) == "$dns_query_monitor" ]] ||
 	fail 'failed DNS withdrawal lost the supervised listener or a monitor'
-upgrade_mounts > "$temporary/dns-failed.mounts" || fail 'failed DNS withdrawal lost the RAM mounts'
-cmp "$temporary/dns.mounts" "$temporary/dns-failed.mounts" || fail 'failed DNS withdrawal replaced a mount'
-sha256sum -c "$temporary/dns-state.sha256" >/dev/null || fail 'failed DNS withdrawal changed RAM state'
+check_mounts
+ram_identity > "$temporary/dns-failed.identity"
+cmp "$temporary/dns.identity" "$temporary/dns-failed.identity" || fail 'failed DNS withdrawal changed RAM generation'
 [[ $(run /sbin/uci get adguardhome.luci.managed_dnsmasq_upstream) == 53335 &&
    -f $root/var/run/luci-app-adguardhome-yaml/install-incomplete ]] || fail 'failed upgrade dropped DNS recovery state'
 if run /etc/init.d/AdGuardHome install_check 2>"$temporary/incomplete.log"; then
@@ -345,7 +397,7 @@ if run /sbin/uci -q get adguardhome.luci.managed_dnsmasq_upstream; then fail 'DN
 run_apk add "$temporary/package-3.apk"
 run /etc/init.d/AdGuardHome install_check || fail 'repaired DNS upgrade did not start'
 run /etc/init.d/AdGuardHome stop || fail 'recovered DNS service did not stop'
-printf 'ok - failed DNS withdrawal preserves RAM mounts, core and both monitors, then recovers on upgrade\n'
+printf 'ok - failed DNS withdrawal preserves RAM data, core and both monitors, then recovers on upgrade\n'
 
 # Enable the existing installation, then upgrade with actual pre/post scripts.
 # The old core is stopped, replaced by the real coordinator and verified once.
@@ -357,17 +409,13 @@ run /sbin/uci set adguardhome.luci.memory_writeback_interval=60
 run /sbin/uci commit adguardhome
 run /etc/init.d/AdGuardHome start > "$temporary/start.log" 2>&1 || fail 'enabled fixture did not start'
 run /etc/init.d/AdGuardHome install_check || fail 'enabled fixture failed verification'
-[[ -f $root/tmp/luci-app-adguardhome-memory/state ]] || fail 'enabled fixture fell back from RAM'
-ram=/etc/AdGuardHome/data
-memory=/tmp/luci-app-adguardhome-memory
-backing=$memory/backing-data
+check_storage 1
 mkdir "$ram/upgrade-cwd"
 printf 'write-back-on-upgrade\n' > "$ram/upgrade-cwd/sentinel"
 chown -R 853:853 "$ram/upgrade-cwd"
 [[ -f $ram/upgrade-cwd/sentinel && ! -e $backing/upgrade-cwd/sentinel ]] ||
 	fail 'upgrade sentinel was not confined to RAM'
-upgrade_mounts > "$temporary/upgrade.mounts" || fail 'upgrade fixture lacks the bind mount pair'
-sha256sum "$memory/state" > "$temporary/upgrade-state.sha256"
+ram_identity > "$temporary/upgrade.identity"
 sha256sum "$root/etc/AdGuardHome/AdGuardHome.yaml" > "$temporary/upgrade-yaml.sha256"
 run /sbin/uci show adguardhome | sort > "$temporary/upgrade.uci"
 upgrade_core=$(core_pid)
@@ -395,9 +443,8 @@ LEGACY
 	( cd /; run_apk add "$temporary/package-4.apk" ) 9<&-
 	[[ . -ef "$ram/upgrade-cwd" && /proc/$BASHPID/fd/9 -ef "$backing" ]] ||
 		fail 'upgrade detached the open directory or backing FD'
-	upgrade_mounts > "$temporary/upgraded.mounts" || fail 'upgrade lost the bind mount pair'
-	cmp "$temporary/upgrade.mounts" "$temporary/upgraded.mounts" || fail 'upgrade replaced a busy mount'
-	sha256sum -c "$temporary/upgrade-state.sha256" >/dev/null || fail 'upgrade changed RAM generation'
+	ram_identity > "$temporary/upgraded.identity"
+	cmp "$temporary/upgrade.identity" "$temporary/upgraded.identity" || fail 'upgrade changed RAM generation'
 	[[ -f /tmp/upgrade-checkpoint-ok && $(cat "$backing/upgrade-cwd/sentinel") == write-back-on-upgrade ]] ||
 		fail 'upgrade did not persist RAM writes before coordinator startup'
 )
@@ -411,16 +458,14 @@ run /etc/init.d/adguardhome running || fail 'enabled upgrade lost the core'
 [[ ! -e /proc/$upgrade_core && ! -e /proc/$upgrade_monitor && ! -e /proc/$upgrade_query &&
    $(core_pid) =~ ^[0-9]+$ && $(monitor_pid) =~ ^[0-9]+$ && $(monitor_pid querylog_monitor) =~ ^[0-9]+$ ]] ||
 	fail 'upgrade did not replace the old core and both monitors'
-run /bin/nslookup -type=a upgrade.test. 127.0.0.1:53335 > "$temporary/upgrade-dns.log" 2>&1 &&
-	grep -qF '192.0.2.43' "$temporary/upgrade-dns.log" || fail 'upgraded core failed the local DNS query'
+check_storage 1
 run /sbin/uci show adguardhome | sort > "$temporary/upgraded.uci"
 cmp "$temporary/upgrade.uci" "$temporary/upgraded.uci" || fail 'upgrade changed the enabled RAM settings'
 [[ -L $root/etc/rc.d/S18AdGuardHome && ! -L $root/etc/rc.d/S19adguardhome ]] || fail 'enabled upgrade boot links are wrong'
 [[ ! -e $root/etc/uci-defaults/40_luci-AdGuardHome ]] || fail 'enabled upgrade retained defaults'
-[[ -f $root/tmp/luci-app-adguardhome-memory/state ]] || fail 'enabled upgrade fell back from RAM'
 [[ $(run /bin/ubus call service list '{"name":"AdGuardHome"}' | run /usr/bin/jsonfilter -e '@.AdGuardHome.instances.monitor.running') == true ]] || fail 'enabled upgrade lost the real monitor'
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'enabled upgrade changed user YAML'
-printf 'ok - native upgrade keeps busy RAM mounts, checkpoints data and restores DNS and both monitors\n'
+printf 'ok - native upgrade retains the open RAM directory, checkpoints data and restores DNS and both monitors\n'
 
 # Exercise the installed RPC, its authenticated worker and both real processes.
 core_before=$(core_pid)
@@ -450,52 +495,93 @@ sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'unchanged appl
 printf 'ok - native unchanged RPC apply preserves core and monitor PIDs\n'
 
 # Use whole-second timestamps: rsync -t may normalize nanoseconds as metadata.
-printf 'unchanged\n' > "$root/etc/AdGuardHome/data/incremental-sentinel"
-touch -t 202601010000 "$root/etc/AdGuardHome/data/incremental-sentinel"
-cp -p "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
-chown 853:853 "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel"
-disk_time=$(stat -c '%i:%y' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel")
-mkdir -p "$root/etc/AdGuardHome/data/filters"
-printf 'download\n' > "$root/etc/AdGuardHome/data/filters/.9876543210987.txt123456"
-printf 'old rule\n' > "$root/etc/AdGuardHome/data/filters/9876543210987.txt.old"
-chown -R 853:853 "$root/etc/AdGuardHome/data/filters"
+printf 'unchanged\n' > "$ram/incremental-sentinel"
+touch -t 202601010000 "$ram/incremental-sentinel"
+cp -p "$ram/incremental-sentinel" "$backing/incremental-sentinel"
+chown 853:853 "$ram/incremental-sentinel" "$backing/incremental-sentinel"
+disk_time=$(stat -c '%i:%y' "$backing/incremental-sentinel")
+mkdir -p "$ram/filters"
+printf 'download\n' > "$ram/filters/.9876543210987.txt123456"
+printf 'old rule\n' > "$ram/filters/9876543210987.txt.old"
+chown -R 853:853 "$ram/filters"
 run /etc/init.d/AdGuardHome memory_writeback > "$temporary/incremental.log" 2>&1 || fail 'incremental write-back failed'
-[[ $(stat -c '%i:%y' "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel") == "$disk_time" ]] || fail 'incremental write-back replaced unchanged file or its timestamp'
-cmp "$root/etc/AdGuardHome/data/incremental-sentinel" "$root/tmp/luci-app-adguardhome-memory/backing-data/incremental-sentinel" || fail 'incremental write-back changed content'
-[[ ! -e $root/tmp/luci-app-adguardhome-memory/backing-data/filters/.9876543210987.txt123456 ]] || fail 'live write-back persisted a rule download'
-[[ -f $root/etc/AdGuardHome/data/filters/9876543210987.txt.old && -f $root/tmp/luci-app-adguardhome-memory/backing-data/filters/9876543210987.txt.old ]] || fail 'live write-back removed an old rule'
+[[ $(stat -c '%i:%y' "$backing/incremental-sentinel") == "$disk_time" ]] || fail 'incremental write-back replaced unchanged file or its timestamp'
+cmp "$ram/incremental-sentinel" "$backing/incremental-sentinel" || fail 'incremental write-back changed content'
+[[ ! -e $backing/filters/.9876543210987.txt123456 ]] || fail 'live write-back persisted a rule download'
+[[ -f $ram/filters/9876543210987.txt.old && -f $backing/filters/9876543210987.txt.old ]] || fail 'live write-back removed an old rule'
 [[ $(core_pid) == "$core_before" && $(monitor_pid) == "$monitor_before" ]] || fail 'incremental write-back restarted a service'
 printf 'ok - native live incremental write-back skips unchanged files without restarting services\n'
 
-printf 'write-back-on-force\n' > "$root/etc/AdGuardHome/data/force-sentinel"
-chown 853:853 "$root/etc/AdGuardHome/data/force-sentinel"
-chmod 0600 "$root/etc/AdGuardHome/data/force-sentinel"
-[[ ! -e $root/tmp/luci-app-adguardhome-memory/backing-data/force-sentinel ]] || fail 'force sentinel was not written to RAM'
+printf 'write-back-on-force\n' > "$ram/force-sentinel"
+chown 853:853 "$ram/force-sentinel"
+chmod 0600 "$ram/force-sentinel"
+[[ ! -e $backing/force-sentinel ]] || fail 'force sentinel was not written to RAM'
 (
 	cd "$ram/upgrade-cwd"
 	( cd /; apply_settings 1 1 )
-	upgrade_mounts > "$temporary/force.mounts" || fail 'force apply lost the bind mount pair'
-	cmp "$temporary/upgrade.mounts" "$temporary/force.mounts" || fail 'force apply replaced a busy mount'
+	[[ . -ef "$ram/upgrade-cwd" ]] || fail 'force apply replaced the open directory'
+	ram_identity > "$temporary/force.identity"
+	cmp "$temporary/upgrade.identity" "$temporary/force.identity" || fail 'force apply replaced the RAM generation'
 )
 core_after=$(core_pid)
 monitor_after=$(monitor_pid)
 [[ $core_after =~ ^[0-9]+$ && $monitor_after =~ ^[0-9]+$ &&
    $core_after != "$core_before" && $monitor_after != "$monitor_before" ]] || fail 'force apply did not replace core and monitor PIDs'
 [[ ! -e /proc/$core_before && ! -e /proc/$monitor_before ]] || fail 'force apply left an old core or monitor process'
-[[ -f $root/tmp/luci-app-adguardhome-memory/state ]] || fail 'force apply fell back from RAM'
-[[ $(cat "$root/tmp/luci-app-adguardhome-memory/backing-data/force-sentinel") == write-back-on-force ]] || fail 'force apply lost RAM write-back'
-[[ ! -e $root/etc/AdGuardHome/data/filters/9876543210987.txt.old && ! -e $root/tmp/luci-app-adguardhome-memory/backing-data/filters/9876543210987.txt.old ]] || fail 'stopped write-back retained an unreferenced old rule'
+check_storage 1
+[[ $(cat "$backing/force-sentinel") == write-back-on-force ]] || fail 'force apply lost RAM write-back'
+[[ ! -e $ram/filters/9876543210987.txt.old && ! -e $backing/filters/9876543210987.txt.old ]] || fail 'stopped write-back retained an unreferenced old rule'
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'force apply changed user YAML'
 run /etc/init.d/AdGuardHome install_check || fail 'force apply failed service verification'
+printf 'ok - native forced RPC apply replaces core and monitor, writes RAM data back and preserves YAML\n'
+
+# Keep a separate shell inside persistent data, as on a router with an open
+# SSH session. Neither storage transition nor a normal stop should disturb it.
+(
+	cd "$backing"
+	printf 'from-ram\n' > "$ram/switch"
+	chown 853:853 "$ram/switch"
+	[[ ! -e switch ]] || fail 'RAM write bypassed the checkpoint'
+	( cd /; apply_settings 0 1 /etc/AdGuardHome 0 )
+	run /etc/init.d/AdGuardHome install_check || fail 'RAM to disk service verification failed'
+	check_storage 0
+	[[ . -ef $backing && $(cat switch) == from-ram && $(core_pid) != "$core_after" ]] ||
+		fail 'disk mode lost the stopped RAM write or kept its writer'
+	disk_pid=$(core_pid)
+	printf 'from-disk\n' > switch
+	( cd /; apply_settings 0 1 /etc/AdGuardHome 1 )
+	run /etc/init.d/AdGuardHome install_check || fail 'disk to RAM service verification failed'
+	check_storage 1
+	[[ . -ef $backing && $(cat "$ram/switch") == from-disk && $(core_pid) != "$disk_pid" ]] ||
+		fail 'RAM mode did not seed from the new disk data or retained the disk writer'
+	printf 'last-write\n' > "$ram/switch"
+	[[ $(cat switch) == from-disk ]] || fail 'RAM data aliases persistent storage'
+	( cd /; run /etc/init.d/AdGuardHome stop ) > "$temporary/stop.log" 2>&1 || fail 'fixture did not stop'
+	[[ . -ef $backing && $(cat switch) == last-write && ! -e $memory && -z $(core_pid) ]] ||
+		fail 'stop lost the final RAM write or retained the runtime'
+	check_mounts
+	sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'storage switch changed user YAML'
+)
+printf 'ok - RPC switches RAM to disk and back with persistent YAML, working DNS and no host mounts\n'
+
+# A database configured with an absolute path under the disk data tree
+# would be overwritten by the next RAM checkpoint. Stay entirely local.
+cp -p "$yaml" "$temporary/path-test.yaml"
+sed -i '/^statistics:/,/^[^ ]/s|^  dir_path:.*|  dir_path: /etc/AdGuardHome/data|' "$yaml"
+grep -qx '  dir_path: /etc/AdGuardHome/data' "$yaml" || fail 'missing statistics path fixture'
+run /etc/init.d/AdGuardHome start || fail 'local fallback failed'
+check_storage 0 1
+run /etc/init.d/AdGuardHome install_check || fail 'fallback failed service verification'
+run /etc/init.d/AdGuardHome stop || fail 'fallback did not stop'
+cp -p "$temporary/path-test.yaml" "$yaml"
+printf 'ok - explicit persistent statistics directory keeps both databases local\n'
+
 # A successful rebind clears querylog-paused. Check the intervening syslog
 # too, so a spurious first tick cannot disappear behind final readiness.
 tail -n +"$first_start_line" "$root/tmp/system.log" > "$temporary/monitor-start.log"
 if grep -E 'AdGuardHome: (Unable to check live query log space|Query log path or process is unverified|Live query log space check timed out)' "$temporary/monitor-start.log"; then
-	fail 'query log guard reported a failure on startup, upgrade or force apply'
+	fail 'query log guard reported a failure on startup, upgrade, force apply or storage switch'
 fi
-printf 'ok - native forced RPC apply replaces core and monitor, writes RAM data back and preserves YAML\n'
-
-run /etc/init.d/AdGuardHome stop > "$temporary/stop.log" 2>&1 || fail 'fixture did not stop'
 run /sbin/uci set adguardhome.config.enabled=0
 run /sbin/uci commit adguardhome
 mkdir "$root/etc/EmptyWork"
@@ -532,19 +618,20 @@ run /sbin/uci set adguardhome.luci.memory_writeback_interval=0
 run /sbin/uci commit adguardhome
 run /etc/init.d/AdGuardHome start > "$temporary/ram-start.log" 2>&1 || fail 'RAM fixture did not start'
 run /etc/init.d/AdGuardHome install_check || fail 'RAM core failed verification'
-[[ -f $root/tmp/luci-app-adguardhome-memory/state ]] || fail 'RAM fixture has no authenticated state'
-printf 'write-back-on-uninstall\n' > "$root/etc/AdGuardHome/data/lifecycle-sentinel"
-chown 853:853 "$root/etc/AdGuardHome/data/lifecycle-sentinel"
-chmod 0600 "$root/etc/AdGuardHome/data/lifecycle-sentinel"
-[[ ! -e $root/tmp/luci-app-adguardhome-memory/backing-data/lifecycle-sentinel ]] || fail 'sentinel was not written to RAM'
+check_storage 1
+printf 'write-back-on-uninstall\n' > "$ram/lifecycle-sentinel"
+chown 853:853 "$ram/lifecycle-sentinel"
+chmod 0600 "$ram/lifecycle-sentinel"
+[[ ! -e $backing/lifecycle-sentinel ]] || fail 'sentinel was not written to RAM'
 printf 'keep-adjacent\n' > "$root/etc/AdGuardHome/adjacent"
 sha256sum "$root/etc/AdGuardHome/AdGuardHome.yaml" "$root/etc/AdGuardHome/adjacent" > "$temporary/user.sha256"
-run /sbin/uci export adguardhome | sed '/option managed_/d; \|list jail_mount_rw.*/etc/AdGuardHome/data|d' > "$temporary/user-uci"
+run /sbin/uci export adguardhome | sed '/option managed_/d' > "$temporary/user-uci"
 run_apk del luci-app-adguardhome
 ! run /etc/init.d/adguardhome running || fail 'successful uninstall left core running'
-[[ $(cat "$root/etc/AdGuardHome/data/lifecycle-sentinel") == write-back-on-uninstall ]] || fail 'successful uninstall lost RAM writes'
+check_mounts
+[[ $(cat "$backing/lifecycle-sentinel") == write-back-on-uninstall ]] || fail 'successful uninstall lost RAM writes'
 sha256sum -c "$temporary/user.sha256" >/dev/null || fail 'successful uninstall changed YAML or adjacent user files'
-run /sbin/uci export adguardhome | sed '/option managed_/d; \|list jail_mount_rw.*/etc/AdGuardHome/data|d' > "$temporary/removed-uci"
+run /sbin/uci export adguardhome | sed '/option managed_/d' > "$temporary/removed-uci"
 cmp "$temporary/user-uci" "$temporary/removed-uci" || fail 'successful uninstall changed user UCI fields'
 for path in etc/init.d/AdGuardHome lib/apk/commit_hooks.d/90-luci-app-adguardhome \
 	tmp/luci-app-adguardhome-memory var/run/luci-app-adguardhome/apk-core-before \

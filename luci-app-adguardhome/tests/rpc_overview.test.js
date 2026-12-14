@@ -14,7 +14,7 @@ const extractFunction = require('./lib/source').extractFunction.bind(null, sourc
 
 const functions = [
 	'committed_config', 'has_pending_edits', 'version_key',
-	'configured_boolean', 'configuration_state', 'service_running', 'service_status',
+	'configured_boolean', 'configuration_state', 'service_snapshot', 'service_lookup', 'service_status',
 	'same_inode', 'read_yaml', 'credentials_info', 'credential_content', 'update_credentials', 'reset_yaml',
 	'requested_log_lines', 'requested_log_source', 'log_result', 'bounded_reader', 'overview_key', 'overview_cached',
 	'yaml_scalar', 'yaml_config_values', 'yaml_section_value',
@@ -54,6 +54,7 @@ const template = 'users:\n  - name: admin\n    password: template-hash\ndns:\n  
 
 const sandbox = {
 	running_log_batch: null, CORE_BINARY: '/usr/bin/AdGuardHome', version_cache: null,
+	MEMORY_WORK_DIRECTORY: '/tmp/luci-app-adguardhome-memory/work',
 	active_reads: {}, MAX_READ_WAITERS: 16, overview_cache: null,
 	index: (value, text) => value.indexOf(text),
 	read_logs: () => {}, slice: (list, ...args) => list.slice(...args), join: (separator, arr) => arr.join(separator),
@@ -110,7 +111,10 @@ const sandbox = {
 					throw new Error('service lookup failed');
 				if (fixture.emptyService)
 					return {};
-				return { adguardhome: { instances: { adguardhome: { running: fixture.running } } } };
+				return { adguardhome: { instances: { adguardhome: {
+					running: fixture.running, command: [ sandbox.CORE_BINARY, '--work-dir',
+						fixture.active ? sandbox.MEMORY_WORK_DIRECTORY : fixture.workDir ],
+				} } } };
 			},
 			disconnect() {},
 		};
@@ -412,6 +416,31 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	deadline();
 	lookups.shift()(0, {});
 	assert.deepEqual(Object.keys(sandbox.active_reads), []);
+	const path = ('/' + 'x'.repeat(255)).repeat(15) + '/' + 'a'.repeat(199);
+	for (const mode of [ 'local', 'ram', 'lost-frame' ]) {
+		const directory = mode === 'ram' ? sandbox.MEMORY_WORK_DIRECTORY : path;
+		sandbox.worker_read = (_read, snapshot) => {
+			assert.equal(snapshot.work_dir, directory, 'the deferred procd lookup must supply the running directory');
+			return { status: { persistent_work_dir: path, active_work_dir: directory } };
+		};
+		assert.equal(overview(37, false), 'pending');
+		lookups.shift()(0, { adguardhome: { instances: { adguardhome: { running: true,
+			command: [ sandbox.CORE_BINARY, '--work-dir', directory ] } } } });
+		const worker = work.at(-1);
+		const frame = worker.fn({ send(part) {
+			assert.ok(JSON.stringify(part).length < 4096);
+			if (mode !== 'lost-frame') worker.finish(part);
+			return true;
+		} });
+		assert.ok(JSON.stringify(frame).length < 4096, 'the longest valid directory must fit the task pipe');
+		worker.finish(frame);
+		const reply = answers.at(-1)[1];
+		if (mode === 'lost-frame') assert.ok(reply.error);
+		else {
+			assert.equal(reply.status.persistent_work_dir, path);
+			assert.equal(reply.status.active_work_dir, directory);
+		}
+	}
 	Object.assign(sandbox, saved);
 	delete sandbox.uloop;
 }
@@ -437,7 +466,8 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	});
 	function overview(expected, poll = true, pid = 23) {
 		const before = fixture.probeCalls.length;
-		const result = sandbox.overview({ running: true, pid, poll });
+		const result = sandbox.overview({ running: true, pid, poll,
+			work_dir: fixture.active ? sandbox.MEMORY_WORK_DIRECTORY : fixture.workDir });
 		assert.equal(fixture.probeCalls.length - before, expected);
 		sandbox.overview_cache = result._poll;
 		return result.status;

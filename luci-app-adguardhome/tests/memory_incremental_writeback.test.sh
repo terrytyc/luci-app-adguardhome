@@ -13,12 +13,10 @@ MEMORY_ACTIVE=1
 MEMORY_RUNTIME_DIR="$temporary"
 MEMORY_WORK_DIR="$temporary/ram"
 MEMORY_BACKING_WORK_DIR="$temporary/backing"
-MEMORY_BACKING_DATA_MOUNT="$temporary/disk"
 ADGUARD_UID=853 ADGUARD_GID=853
-mkdir -p "$MEMORY_WORK_DIR/data/nested dir/empty" "$MEMORY_BACKING_WORK_DIR" \
-	"$MEMORY_BACKING_DATA_MOUNT" "$temporary/bin"
 source="$MEMORY_WORK_DIR/data"
-target="$MEMORY_BACKING_DATA_MOUNT"
+target="$MEMORY_BACKING_WORK_DIR/data"
+mkdir -p "$source/nested dir/empty" "$target" "$temporary/bin"
 printf 'same\n' >"$source/unchanged"
 printf 'new!\n' >"$source/changed"
 printf 'old!\n' >"$target/changed"
@@ -29,7 +27,7 @@ printf 'hidden\n' >"$source/.hidden"
 newline_name="$(printf 'nested dir/new\nfile')"
 printf 'nested\n' >"$source/$newline_name"
 
-# Run the real file traversal and copy, isolating only mount/process checks.
+# Run the real file traversal and copy, isolating directory/process checks.
 memory_state_load() {
 	MEMORY_STATE_PERSISTENT_WORK_DIR="$MEMORY_BACKING_WORK_DIR"
 	MEMORY_STATE_BACKING_DEVICE=1 MEMORY_STATE_BACKING_INODE=2
@@ -49,7 +47,7 @@ querylog_before_writeback() {
 	QUERYLOG_SKIP_CURRENT="${TEST_SKIP_CURRENT:-0}"
 	[ "${TEST_LOG_FAILURE:-0}" = 0 ]
 }
-uid853_mounted_tree_is_writable() { :; }
+uid853_data_tree_is_writable() { [ "$1" = "$MEMORY_BACKING_WORK_DIR/data" ]; }
 official_pid() { printf '123\n'; }
 official_running() { return 1; }
 adguard_uid_process_exists() { return 1; }
@@ -352,6 +350,7 @@ cmp "$source/other/querylog.json.1" "$target/other/querylog.json.1"
 # stopped copy collects unreferenced numeric .old files and old download copies.
 eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_prune_stopped_data_locked)"
 eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_copy_stopped_data_locked)"
+eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_save_stopped_data_locked)"
 memory_durability_barrier() { :; }
 memory_quarantine_stopped_conflicts_locked() { return 1; }
 printf 'filters:\n  - id: 200\n    url: https://example.org/rules\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"

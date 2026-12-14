@@ -10,8 +10,9 @@ trap 'rm -rf "$fixture"' EXIT
 export fixture
 INTEGRATION_LOCK="$fixture/integration.lock"
 MEMORY_BACKING_WORK_DIR="$fixture/work"
-MEMORY_BACKING_DATA_MOUNT="$fixture/backing"
-mkdir "$MEMORY_BACKING_WORK_DIR" "$MEMORY_BACKING_DATA_MOUNT"
+MEMORY_WORK_DIR="$fixture/ram/work"
+MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
+mkdir -p "$MEMORY_BACKING_WORK_DIR/data" "$MEMORY_DATA_DIR"
 init_source "$init" >"$fixture/init"
 awk -f "$script_dir/../scripts/querylog-monitor.awk" "$fixture/init" >"$fixture/monitor"
 busybox ash -n "$fixture/monitor"
@@ -42,6 +43,7 @@ for file in integration.lock control.lock; do
 done
 case "$PROBE" in
 	success) [ "$1" != save ] || printf '. 2\n' ;;
+	paths) [ "$AGH_QUERYLOG_DATA" = "$expected_data" ] ;;
 	live)
 		[ "$1" = live ]
 		if [ "$#" = 3 ]; then
@@ -96,6 +98,21 @@ exec 187>"$fixture/control.lock"
 export PROBE=success
 [ "$(run_locked querylog_guard save /work /backing)" = '. 2' ]
 assert_released
+(
+	export PROBE=paths expected_data="$MEMORY_DATA_DIR"
+	MEMORY_ACTIVE=1
+	for mode in inspect record respawn stopped save backing ram; do
+		run_locked querylog_guard "$mode" "$MEMORY_BACKING_WORK_DIR" "$MEMORY_BACKING_WORK_DIR/data"
+	done
+	# The independent monitor follows the running command even before
+	# any UCI state has been loaded or after a requested mode change.
+	MEMORY_ACTIVE=0
+	QUERYLOG_RUNTIME_DATA="$MEMORY_DATA_DIR" run_locked querylog_guard live "$MEMORY_BACKING_WORK_DIR" "$$"
+	expected_data="$MEMORY_BACKING_WORK_DIR/data"
+	for mode in inspect record respawn disk; do
+		run_locked querylog_guard "$mode" "$MEMORY_BACKING_WORK_DIR"
+	done
+)
 # Redirected callers give BusyBox ash additional saved descriptors.
 run_locked querylog_guard save /work /backing >"$fixture/decision" 2>&1
 [ "$(cat "$fixture/decision")" = '. 2' ]
@@ -127,8 +144,8 @@ decision="$(run_locked querylog_guard save /work /backing)" || rc=$?
 [ "$rc" = 124 ] && [ -z "$decision" ] || exit 1
 assert_stopped
 assert_released
-if run_locked querylog_before_writeback "$MEMORY_BACKING_WORK_DIR/data" \
-	"$MEMORY_BACKING_DATA_MOUNT" "$fixture/plan"; then
+if run_locked querylog_before_writeback "$MEMORY_DATA_DIR" \
+	"$MEMORY_BACKING_WORK_DIR/data" "$fixture/plan"; then
 	exit 1
 fi
 assert_stopped
@@ -269,7 +286,6 @@ exec 187>&-
 		[ ! -e "$fixture/recover" ]
 	done
 	scenario=absent
-	MEMORY_MOUNTS_SUSPENDED=1 querylog_recover_stopped
 	: >"$fixture/mount-mismatch"
 	querylog_recover_stopped
 	[ ! -e "$fixture/recover" ]
@@ -357,7 +373,7 @@ exec 187>&-
 	(
 		CORE_BINARY=/usr/bin/AdGuardHome
 		ubus() { echo snapshot; }
-		jsonfilter() { printf '101\n%s\n--work-dir\n%s\n' "$CORE_BINARY" "$fixture/work"; }
+		jsonfilter() { printf '101\n%s\n--config\n%s/AdGuardHome.yaml\n--work-dir\n%s\n' "$CORE_BINARY" "$fixture/work" "$MEMORY_WORK_DIR"; }
 		validate_managed_work_dir_namespace() { :; }
 		validate_work_dir_mount_dependency() { :; }
 		querylog_live_record() {

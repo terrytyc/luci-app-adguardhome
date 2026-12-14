@@ -323,17 +323,49 @@ wrong_method get_yaml_update "$token"
 wrong_method get_memory_writeback "$token"
 
 # Exercise the exact target tools and dependency versions with RAM enabled.
-filters=/etc/AdGuardHome/data/filters
-mkdir -p "$filters"
-echo stale >"$filters/.1234.txt5678"
-echo keep >"$filters/.1234.txt5678-alt"
-chown -R 853:853 /etc/AdGuardHome/data
+memory=/tmp/luci-app-adguardhome-memory
+work=$memory/work
+ram=$work/data
+backing=/etc/AdGuardHome/data
+filters=$ram/filters
+mounts() {
+	# Pressure fixtures resize /tmp, so compare mount IDs and paths, not options.
+	awk '{ print $1, $3, $4, $5 }' /proc/self/mountinfo
+}
+mounts >/test/initial.mounts
+check_mounts() {
+	mounts >/test/current.mounts
+	cmp -s /test/initial.mounts /test/current.mounts || fail 'RAM operation changed the host mounts'
+}
+check_ram() {
+	check_mounts
+	[ "$(uci get adguardhome.config.work_dir)" = /etc/AdGuardHome ] &&
+		[ "$(uci get adguardhome.config.config_file)" = "$config" ] &&
+		[ "$(uci get adguardhome.luci.run_from_memory)" = 1 ] ||
+		fail 'RAM mode changed persistent UCI paths'
+	grep -qx 'version=5' "$memory/state" && [ -d "$ram" ] && [ -d "$backing" ] &&
+		[ ! "$ram" -ef "$backing" ] && [ ! -e "$memory/backing-data" ] &&
+		[ ! -e "$work/AdGuardHome.yaml" ] || fail 'Missing independent v5 data directories'
+	ubus -S call service list '{"name":"adguardhome"}' |
+		jsonfilter -e '@.adguardhome.instances.adguardhome.command[*]' |
+		awk -v config="$config" -v work="$work" '
+			NR == 1 && $0 != "/usr/bin/AdGuardHome" { exit 1 }
+			$0 == "--config" { configs++; if (getline != 1 || $0 != config) exit 1 }
+			$0 == "--work-dir" { dirs++; if (getline != 1 || $0 != work) exit 1 }
+			END { if (configs != 1 || dirs != 1) exit 1 }
+		' || fail 'Installed procd command did not separate RAM data from persistent YAML'
+}
+mkdir -p "$backing/filters"
+echo stale >"$backing/filters/.1234.txt5678"
+echo keep >"$backing/filters/.1234.txt5678-alt"
+chown -R 853:853 "$backing"
 uci set adguardhome.config.enabled=1
 uci set adguardhome.luci.run_from_memory=1
 uci set adguardhome.luci.memory_writeback_interval=0
 uci commit adguardhome
 /etc/init.d/AdGuardHome start || fail 'RAM startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'RAM service verification failed'
+check_ram
 [ ! -e "$filters/.1234.txt5678" ] && [ "$(cat "$filters/.1234.txt5678-alt")" = keep ] ||
 	fail 'RAM seed must exclude only exact download names'
 # procd starts the monitor asynchronously. Its first exclusive check may
@@ -404,8 +436,9 @@ snapshot=$(ubus -t 1 call luci.adguardhome get_settings)
 	[ "$(ubus -t 1 call luci.adguardhome get_yaml | jsonfilter -e '@.path')" = "$config" ] &&
 	[ -n "$(ubus -t 1 call luci.adguardhome set_settings "$snapshot" | jsonfilter -e '@.error')" ] ||
 	fail 'Pending UCI affected the runtime revision, YAML path or write protection'
-echo staged-test >/etc/AdGuardHome/data/ui-writeback
-chown 853:853 /etc/AdGuardHome/data/ui-writeback
+echo staged-test >"$ram/ui-writeback"
+chown 853:853 "$ram/ui-writeback"
+[ ! -e "$backing/ui-writeback" ] || fail 'UI write-back fixture reached disk prematurely'
 kill -STOP "$supervisor"
 reply=$(ubus -t 1 call luci.adguardhome memory_writeback "{\"revision\":\"$revision\"}") ||
 	fail 'Manual write-back blocked rpcd waiting for procd'
@@ -454,7 +487,7 @@ while [ "$i" -lt 15 ]; do
 	sleep 1
 done
 [ "$(jsonfilter -s "$reply" -e '@.ok')" = true ] || fail "Write-back did not recover: $reply"
-[ "$(cat /tmp/luci-app-adguardhome-memory/backing-data/ui-writeback)" = staged-test ] &&
+[ "$(cat "$backing/ui-writeback")" = staged-test ] &&
 	[ "$(uci changes adguardhome)" = "$staged" ] ||
 	fail 'LuCI pending settings redirected write-back or changed during the copy'
 status=$(ubus -t 5 call luci.adguardhome get_overview)
@@ -469,15 +502,15 @@ wrong_method get_yaml_update "$token"
 [ "$(ubus -t 5 call luci.adguardhome get_overview | jsonfilter -e '@.config.web.port')" = 3000 ] ||
 	fail 'Management listener was not restored after write-back'
 echo 'ok - live overview, concurrent submission, typed tokens and asynchronous RAM preflight'
-file=/etc/AdGuardHome/data/test-writeback
-disk=/tmp/luci-app-adguardhome-memory/backing-data/test-writeback
+file=$ram/test-writeback
+disk=$backing/test-writeback
 # Verify pending UCI cannot redirect the pressure check away from the live
-# data mount. Keep the integration lock busy, as during a long write-back.
+# data directory. Keep the integration lock busy, as during a long write-back.
 # Only the isolated namespace observes the simulated low RAM.
 exec 9>>/var/lock/AdGuardHome-integration.lock
 /usr/bin/flock -x -w 5 9 || fail 'Could not hold the integration lock'
 printf 'MemTotal: 131072 kB\nMemAvailable: 512 kB\n' >/tmp/low-memory
-log=/etc/AdGuardHome/data/querylog.json
+log=$ram/querylog.json
 echo probe >"$log.1"
 chown 853:853 "$log.1"
 uci set adguardhome.config.work_dir=/tmp/uncommitted
@@ -510,10 +543,11 @@ echo stopped >"$file"
 echo obsolete >"$filters/987654321.txt.old"
 chown 853:853 "$filters/987654321.txt.old"
 /etc/init.d/AdGuardHome stop || fail 'Target stopped write-back failed'
-[ ! -e "$filters/987654321.txt.old" ] && [ ! -e "$filters/.1234.txt5678" ] &&
-	[ "$(cat "$filters/.1234.txt5678-alt")" = keep ] || fail 'Unexpected rule cleanup'
-[ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = stopped ] ||
-	fail 'RAM data was not persisted and unmounted'
+[ ! -e "$backing/filters/987654321.txt.old" ] && [ ! -e "$backing/filters/.1234.txt5678" ] &&
+	[ "$(cat "$backing/filters/.1234.txt5678-alt")" = keep ] || fail 'Unexpected rule cleanup'
+[ ! -e "$memory" ] && [ "$(cat "$disk")" = stopped ] ||
+	fail 'RAM stop did not persist data and retire the runtime'
+check_mounts
 
 # A direct call does not exercise ash's saved descriptors at the timer
 # boundary. Use the installed procd command and two real one-minute rounds.
@@ -521,6 +555,8 @@ uci set adguardhome.luci.memory_writeback_interval=1
 uci commit adguardhome
 /etc/init.d/AdGuardHome start || fail 'Scheduled RAM startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'Scheduled service was not ready'
+check_ram
+[ "$(cat "$file")" = stopped ] || fail 'RAM restart lost the previous checkpoint'
 for marker in first second; do
 	echo "$marker" >"$file"
 	attempt=0
@@ -547,8 +583,8 @@ for marker in first second; do
 	fi
 done
 /etc/init.d/AdGuardHome stop || fail 'Stop after scheduled write-back failed'
-[ "$(cat "$file")" = second ] || fail 'Last timer result was not durable'
-[ ! -e /mnt/uncommitted ] && [ ! -e /tmp/luci-app-adguardhome-memory ] &&
+[ "$(cat "$disk")" = second ] || fail 'Last timer result was not durable'
+[ ! -e /mnt/uncommitted ] && [ ! -e "$memory" ] &&
 	[ "$(sha256sum /etc/config/adguardhome)" = "$saved" ] &&
 	[ "$(uci changes adguardhome)" = "$staged" ] || fail 'Staged workdir or timer edit was applied or lost'
 uci revert adguardhome
@@ -589,6 +625,7 @@ IFS='|' read -r replacement rest <"$binding"
 	[ "/proc/${replacement%%:*}/exe" -ef /usr/bin/AdGuardHome ] ||
 	fail 'Replaced core retained an obsolete log binding'
 /etc/init.d/AdGuardHome install_check || fail 'Recovered writer was not ready'
+check_ram
 grep -qx '  protection_enabled: false' "$config" || fail 'Lost core protection setting during recovery'
 echo 'ok - restored a verified query log binding after procd respawn'
 /etc/init.d/adguardhome stop || fail 'Unable to stop isolated writer'
@@ -601,8 +638,8 @@ chown 853:853 "$log"
 dd if=/dev/zero of="$log" bs=4096 count=8200 2>/dev/null || :
 [ "$(df -Pk /tmp | awk 'NR == 2 { print $4 }')" = 0 ] || fail 'tmpfs did not fill'
 /etc/init.d/AdGuardHome stop || fail 'Could not recover from full tmpfs with no writer'
-[ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = recover ] ||
-	fail 'Full tmpfs stop did not persist ordinary data and unmount'
+[ ! -e "$memory" ] && [ "$(cat "$disk")" = recover ] ||
+	fail 'Full tmpfs stop did not persist ordinary data and retire the runtime'
 # Also hit the interval before the live monitor runs, with the writer still
 # active. shutdown must create room for final database writes and the copy.
 /etc/init.d/AdGuardHome start || fail 'Live shutdown fixture startup failed'
@@ -624,8 +661,8 @@ chown 853:853 "$log.1"
 dd if=/dev/zero of="$log.1" bs=4096 count=8200 2>/dev/null || :
 [ "$(df -Pk /tmp | awk 'NR == 2 { print $4 }')" = 0 ] || fail 'Live tmpfs did not fill'
 /etc/init.d/AdGuardHome shutdown || fail 'Shutdown failed after live tmpfs burst'
-[ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = shutdown ] ||
-	fail 'Live full tmpfs shutdown did not persist ordinary data and unmount'
+[ ! -e "$memory" ] && [ "$(cat "$disk")" = shutdown ] ||
+	fail 'Live full tmpfs shutdown did not persist ordinary data and retire the runtime'
 [ "$(uci changes adguardhome)" = "$staged" ] || fail 'Full tmpfs shutdown changed pending UCI'
 uci revert adguardhome
 echo 'ok - active shutdown after full tmpfs, ordinary files committed'
@@ -651,6 +688,7 @@ wait "$holder" || :
 "$coordinator" stop || fail 'Failed to retire rejected takeover'
 "$coordinator" start || fail 'Could not activate dnsmasq upstream'
 "$coordinator" install_check || fail 'Custom loopback-only DNS listener not recognized'
+check_ram
 nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'No live frontend before uninstall'
 remove_plugin() {
 	apk --allow-untrusted --network=no --repositories-file /dev/null \
@@ -794,6 +832,8 @@ remove_plugin >/tmp/removed.log 2>&1 || fail 'Clean APK removal retry failed'
 if apk info -e luci-app-adguardhome >/dev/null 2>&1 || grep -q 'exited with error' /tmp/removed.log; then
 	fail 'Removal retry left the plugin installed or reported a script failure'
 fi
+check_mounts
+[ ! -e "$memory" ] && [ "$(cat "$disk")" = shutdown ] || fail 'Removal lost disk data or retained RAM'
 echo 'ok - staged edits, dead upstream, deleted instance and successful APK retry'
 echo 'TARGET_APK_OK install=real acl=guest,reader,writer rpcd=deferred ram=live,stopped,timer,full'
 DRIVER

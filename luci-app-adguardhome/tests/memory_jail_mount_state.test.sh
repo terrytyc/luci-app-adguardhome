@@ -13,12 +13,17 @@ fi
 
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
-eval "$(init_source "$init_file")"
+eval "$(sed -n '/^OFFICIAL_CONFIG=/p; /^OFFICIAL_SECTION=/p' "$init_file")"
+for helper in line_list_contains collect_memory_data_jail_mount memory_data_jail_count \
+	sync_memory_data_jail_access_persistent; do
+	eval "$(function_body "$init_file" "$helper")"
+done
 
 TEST_RW=""
 TEST_COMMITS=0
 TEST_LOADS=0
-TEST_DROP_ON_COMMIT=0
+TEST_RESTORE_ON_COMMIT=0
+TEST_FAIL_COMMIT=0
 
 config_load() {
 	TEST_LOADS=$((TEST_LOADS + 1))
@@ -33,12 +38,6 @@ config_list_foreach() {
 	done <<-EOF
 	${TEST_LOADED_RW}
 	EOF
-}
-validate_managed_work_dir_namespace() {
-	case "${1%/}" in
-		/etc/AdGuardHome|/mnt/storage/AdGuardHome|/srv/old/AdGuardHome) return 0 ;;
-		*) return 1 ;;
-	esac
 }
 
 uci() {
@@ -65,21 +64,11 @@ ${value}"
 			# treating this return status as evidence of a change.
 			TEST_RW="$rebuilt"
 			;;
-		delete:${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.jail_mount_rw)
-			TEST_RW=""
-			;;
-		add_list:${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.jail_mount_rw=*)
-			value="${argument#*=}"
-			if [ -n "$TEST_RW" ]; then
-				TEST_RW="${TEST_RW}
-${value}"
-			else
-				TEST_RW="$value"
-			fi
-			;;
 		commit:${OFFICIAL_CONFIG})
 			TEST_COMMITS=$((TEST_COMMITS + 1))
-			[ "$TEST_DROP_ON_COMMIT" = 0 ] || TEST_RW="$other"
+			[ "$TEST_FAIL_COMMIT" = 0 ] || return 1
+			[ "$TEST_RESTORE_ON_COMMIT" = 0 ] || TEST_RW="${other}
+${path_a}"
 			;;
 		*) return 1 ;;
 	esac
@@ -124,7 +113,8 @@ assert_rw "$other"
 	exit 1
 }
 
-# RAM mode adds exactly one derived child mount and is idempotent.
+# RAM mode uses the official work directory jail rule. It must never add
+# an extra child mount, even on the first start or after reapplying settings.
 MEMORY_ACTIVE=1
 MEMORY_BACKING_WORK_DIR=/etc/AdGuardHome
 previous_work_dir=/etc/AdGuardHome
@@ -133,16 +123,14 @@ TEST_RW="$other"
 TEST_COMMITS=0
 TEST_LOADS=0
 sync_memory_data_jail_access_persistent
-assert_rw "${other}
-${path_a}"
-[ "$TEST_COMMITS" = 1 ]
-[ "$TEST_LOADS" = 2 ]
+assert_rw "$other"
+[ "$TEST_COMMITS" = 0 ]
+[ "$TEST_LOADS" = 1 ]
 TEST_LOADS=0
 sync_memory_data_jail_access_persistent
-assert_rw "${other}
-${path_a}"
-[ "$TEST_COMMITS" = 1 ] || {
-	printf 'an unchanged RAM jail mount was committed again\n' >&2
+assert_rw "$other"
+[ "$TEST_COMMITS" = 0 ] || {
+	printf 'RAM mode changed an unrelated mount list\n' >&2
 	exit 1
 }
 [ "$TEST_LOADS" = 1 ] || {
@@ -150,21 +138,20 @@ ${path_a}"
 	exit 1
 }
 
-# An active workdir transition removes A and publishes only B.
+# A transition removes derived child mounts at both A and B in one commit.
 MEMORY_ACTIVE=1
 MEMORY_BACKING_WORK_DIR=/mnt/storage/AdGuardHome
 previous_work_dir=/etc/AdGuardHome
 persistent_work_dir=/mnt/storage/AdGuardHome
 TEST_RW="${other}
-${path_a}"
+${path_a}
+${path_b}"
 TEST_COMMITS=0
 sync_memory_data_jail_access_persistent
-assert_rw "${other}
-${path_b}"
+assert_rw "$other"
 [ "$TEST_COMMITS" = 1 ]
 
-# Disabling RAM removes B.  A previous state-bound workdir path is also removed
-# without disturbing an unrelated official mount.
+# Disabling RAM removes B but preserves an unrelated data mount.
 MEMORY_ACTIVE=0
 MEMORY_BACKING_WORK_DIR=""
 previous_work_dir=/mnt/storage/AdGuardHome
@@ -191,32 +178,91 @@ assert_rw "$other"
 [ "$TEST_COMMITS" = 0 ]
 [ "$TEST_LOADS" = 2 ]
 
-# An existing duplicate desired mount still fails before committing any change.
+# Native libuci del_list removes every exact duplicate, preserving neighbors.
 MEMORY_ACTIVE=1
 MEMORY_BACKING_WORK_DIR=/etc/AdGuardHome
 previous_work_dir=/etc/AdGuardHome
 persistent_work_dir=/etc/AdGuardHome
 TEST_RW="${other}
 ${path_a}
-${path_a}"
+${path_a}
+${path_a}-sibling"
 TEST_COMMITS=0
-if sync_memory_data_jail_access_persistent; then
-	printf 'a duplicated desired RAM jail mount was accepted\n' >&2
-	exit 1
-fi
-[ "$TEST_COMMITS" = 0 ]
+sync_memory_data_jail_access_persistent
+assert_rw "${other}
+${path_a}-sibling"
+[ "$TEST_COMMITS" = 1 ]
 
-# A changed mount list must be reloaded after commit; its pre-commit snapshot
-# cannot hide a missing desired mount in the committed configuration.
-TEST_RW="$other"
-TEST_DROP_ON_COMMIT=1
+# A successful commit is insufficient when a legacy mount remains.
+TEST_RW="${other}
+${path_a}"
+TEST_RESTORE_ON_COMMIT=1
+TEST_COMMITS=0
 TEST_LOADS=0
 if sync_memory_data_jail_access_persistent; then
-	printf 'a missing committed RAM jail mount was accepted\n' >&2
+	printf 'a legacy child jail mount survived a successful migration\n' >&2
 	exit 1
 fi
 [ "$TEST_COMMITS" = 1 ]
 [ "$TEST_LOADS" = 2 ]
-TEST_DROP_ON_COMMIT=0
+TEST_RESTORE_ON_COMMIT=0
+TEST_FAIL_COMMIT=1
+if sync_memory_data_jail_access_persistent; then
+	printf 'failed UCI commit was accepted\n' >&2
+	exit 1
+fi
 
-printf 'ok - RAM ujail uses one derived jail_mount_rw state without a duplicate marker\n'
+# Exercise the installed wrapper with only the two platform imports replaced.
+# Like the official script, the service consumes validated variables locally.
+fixture="$(mktemp -d)"
+trap 'rm -rf "$fixture"' EXIT
+wrapper="$script_dir/../root/usr/share/luci-app-adguardhome/ram-service.sh"
+sed 's@^initscript=/etc/init.d/adguardhome$@initscript="$fixture/official"@;
+	s@\. /lib/functions/procd.sh@. "$fixture/procd.sh"@' "$wrapper" >"$fixture/wrapper"
+cat >"$fixture/procd.sh" <<'EOF'
+uci_validate_section() {
+	[ "$fault" != invalid ] || return 1
+	user=adguardhome
+	group=adguardhome
+	work_dir=/mnt/storage/AdGuardHome
+	config_file="$work_dir/AdGuardHome.yaml"
+	case "$fault" in
+		user) user=root ;;
+		group) group=root ;;
+		config) config=legacy ;;
+		workdir) workdir=legacy ;;
+		directory) work_dir=/unexpected ;;
+		yaml) config_file=/unexpected/AdGuardHome.yaml ;;
+	esac
+	return 0
+}
+EOF
+cat >"$fixture/official" <<'EOF'
+start() {
+	local config="" workdir="" config_file="" work_dir="" user="" group=""
+	if [ "$fault" != skipped ]; then
+		uci_validate_section adguardhome adguardhome "$section" || return 1
+	fi
+	service_triggers || return 1
+	printf '%s\n' "$config_file" "$work_dir" "$user:$group"
+}
+EOF
+run_wrapper() (
+	local fault="$1" action=start_ram section=config
+	[ "$fault" != section ] || section=unexpected
+	[ "$fault" != action ] || action=reload
+	# shellcheck disable=SC1091
+	. "$fixture/wrapper"
+	start_ram /mnt/storage/AdGuardHome/AdGuardHome.yaml
+)
+[ "$(run_wrapper normal)" = '/mnt/storage/AdGuardHome/AdGuardHome.yaml
+/tmp/luci-app-adguardhome-memory/work
+adguardhome:adguardhome' ]
+for fault in action section skipped invalid user group config workdir directory yaml; do
+	if run_wrapper "$fault"; then
+		printf 'RAM wrapper accepted invalid service input: %s\n' "$fault" >&2
+		exit 1
+	fi
+done
+
+printf 'ok - v4 jail migration and isolated official RAM service validation\n'

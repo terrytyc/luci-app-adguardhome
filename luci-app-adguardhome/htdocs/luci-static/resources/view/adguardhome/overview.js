@@ -149,13 +149,23 @@ function waitForSettingsUpdate(token, scope) {
 async function getOverview(scope, poll = false) {
 	try {
 		const result = await operation.requestActive(() => callGetOverview(poll), scope);
+		const persistent = result?.status?.persistent_work_dir;
+		const active = result?.status?.active_work_dir;
+		const memory = result?.status?.memory_active;
+		const persistentDir = typeof persistent === 'string' && validateWorkDir(null, persistent, true) === true
+			? persistent : null;
+		const verified = result?.status?.running === true && persistentDir != null &&
+			typeof active === 'string' && validateWorkDir(null, active, true) === true &&
+			typeof memory === 'boolean' && memory === (active !== persistentDir);
 		return {
 			status: {
 				running: typeof result?.status?.running === 'boolean' ? result.status.running : null,
 				pendingUci: result?.status?.pending_uci === true,
 				querylogPaused: result?.status?.querylog_paused === true,
 				memoryRequested: result?.status?.memory_requested === true,
-				memoryActive: result?.status?.memory_active === true,
+				memoryActive: verified && memory,
+				persistentDir,
+				activeDir: verified ? active : null,
 				dnsIntegration: [ 'ready', 'pending', 'none' ].includes(result?.status?.dns_integration)
 					? result.status.dns_integration : 'unknown',
 			},
@@ -229,10 +239,10 @@ function renderStorageStatus(mode) {
 	if (mode === 'memory')
 		return E('span', { style: 'color: var(--success-color-high, var(--success, #2e7d32)); font-weight: bold' }, _('Memory'));
 	if (mode === 'fallback')
-		return E('span', { style: 'color: var(--warn-color-high, var(--warning, #b26a00)); font-weight: bold' }, _('Persistent storage (memory fallback)'));
+		return E('span', { style: 'color: var(--warn-color-high, var(--warning, #b26a00)); font-weight: bold' }, _('Local storage (memory fallback)'));
 	if (mode === 'pending')
-		return E('span', {}, _('Persistent storage (memory on next start)'));
-	return E('span', {}, _('Persistent storage'));
+		return E('span', {}, _('Memory (next start)'));
+	return E('span', {}, _('Local storage'));
 }
 
 function renderDnsIntegration(status) {
@@ -273,8 +283,11 @@ function overviewDisplayValues({ status, config }) {
 		running: status.running,
 		pendingUci: status.pendingUci === true,
 		querylogPaused: status.querylogPaused === true,
-		storage: status.running == null ? 'unknown' : status.memoryActive ? 'memory'
+		storage: status.running == null || (status.running && !status.activeDir) ? 'unknown' : status.memoryActive ? 'memory'
 			: status.memoryRequested ? (status.running ? 'fallback' : 'pending') : 'persistent',
+		persistentDir: status.persistentDir ?? _('Unavailable'),
+		activeDir: status.running === false ? _('Not running') : status.activeDir ?? _('Unavailable'),
+		canWriteBack: status.running === true && status.memoryActive && status.memoryRequested,
 		dnsPort: String(config.dnsPort ?? _('Unavailable')),
 		dnsIntegration: status.dnsIntegration,
 		management: status.running ? buildManagementURL(config.web) : null,
@@ -477,7 +490,7 @@ return view.extend({
 			return operation.abandonInactiveLoad(operation.pageInactiveError());
 
 		let displayed = overviewDisplayValues(overview);
-		this.memoryWritebackAvailable = displayed.running === true && displayed.storage === 'memory';
+		this.memoryWritebackAvailable = displayed.canWriteBack;
 		const map = new form.JSONMap(
 			settings ? settingsMapData(settings) : { _status: {} },
 			_('AdGuard Home'),
@@ -490,6 +503,8 @@ return view.extend({
 
 		const statusContainer = E('span', {}, renderServiceStatus(displayed.running, displayed.querylogPaused));
 		const storageContainer = E('span', {}, renderStorageStatus(displayed.storage));
+		const persistentContainer = E('span', {}, [ displayed.persistentDir ]);
+		const activeContainer = E('span', {}, [ displayed.activeDir ]);
 		const dnsPortContainer = E('span', { class: 'adguardhome-primary-value' }, displayed.dnsPort);
 		const dnsIntegrationContainer = E('span', {}, renderDnsIntegration(displayed.dnsIntegration));
 		const managementContainer = E('span', { class: 'adguardhome-management' },
@@ -507,7 +522,9 @@ return view.extend({
 			E('h3', {}, _('Overview')),
 			E('dl', { class: 'adguardhome-status-grid' }, [
 				[ _('Service status'), statusContainer ],
-				[ _('Active storage'), storageContainer ],
+				[ _('Storage mode'), storageContainer ],
+				[ _('Persistent directory'), persistentContainer ],
+				[ _('Active working directory'), activeContainer ],
 				[ _('Listening port'), dnsPortContainer ],
 				[ _('DNS integration'), dnsIntegrationContainer ],
 				[ '', managementContainer ],
@@ -586,6 +603,10 @@ return view.extend({
 				dom.content(statusContainer, renderServiceStatus(next.running, next.querylogPaused));
 			if (next.storage !== displayed.storage)
 				dom.content(storageContainer, renderStorageStatus(next.storage));
+			if (next.persistentDir !== displayed.persistentDir)
+				persistentContainer.textContent = next.persistentDir;
+			if (next.activeDir !== displayed.activeDir)
+				activeContainer.textContent = next.activeDir;
 			if (next.dnsPort !== displayed.dnsPort)
 				dom.content(dnsPortContainer, next.dnsPort);
 			if (next.dnsIntegration !== displayed.dnsIntegration)
@@ -593,7 +614,7 @@ return view.extend({
 			if (next.management !== displayed.management)
 				dom.content(managementContainer, renderManagementLink(next.management));
 			displayed = next;
-			this.memoryWritebackAvailable = next.running === true && next.storage === 'memory';
+			this.memoryWritebackAvailable = next.canWriteBack;
 			this.updateMemoryWritebackButton();
 		};
 		this.statusPollCallback = statusPollCallback;
@@ -624,8 +645,8 @@ return view.extend({
 		option = coreSection.option(
 			form.Value,
 			'work_dir',
-			_('Working directory'),
-			_('Persistent data and AdGuardHome.yaml are stored in this directory.'),
+			_('Persistent directory'),
+			_('Both modes keep AdGuardHome.yaml and the persistent data directory here.'),
 		);
 		option.default = DEFAULT_WORK_DIR;
 		option.placeholder = DEFAULT_WORK_DIR;
@@ -653,12 +674,14 @@ return view.extend({
 		option.rmempty = false;
 
 		option = coreSection.option(
-			form.Flag,
+			form.ListValue,
 			'run_from_memory',
-			_('Run from memory'),
-			_('Only data is copied to RAM; the core executable and YAML stay in place. Live write-back does not restart services and cannot guarantee consistency during concurrent changes or power loss.'),
+			_('Storage mode'),
+			_('Local mode uses the persistent directory directly. Memory mode copies data to a separate working directory in RAM. Live write-back keeps the service running. Concurrent changes or power loss can cause data loss.'),
 		);
 		option.ucisection = LUCI_SECTION_NAME;
+		option.value('0', _('Local storage'));
+		option.value('1', _('Memory'));
 		option.default = '0';
 		option.rmempty = false;
 

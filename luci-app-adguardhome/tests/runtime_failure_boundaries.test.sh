@@ -247,6 +247,7 @@ done
 # barrier succeed.  The retry-after-quarantine path uses the same boundary.
 (
 	eval "$stopped_copy_body"
+	eval "$(function_body "$init_file" memory_save_stopped_data_locked)"
 	events="$test_tmp/stopped-copy.events"
 	: >"$events"
 	memory_copy_live_data_locked() { printf 'copy\n' >>"$events"; }
