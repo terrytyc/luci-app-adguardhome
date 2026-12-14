@@ -19,7 +19,14 @@ uid853_tree_is_plain() { return 0; }
 run_bounded() {
 	shift 2
 	case "$1" in
-		/bin/sh) shift; busybox ash "$@" ;;
+		/bin/sh)
+			shift
+			if [ "${USE_HOST_TOOLS:-0}" = 1 ]; then
+				bash "$@"
+			else
+				busybox ash "$@"
+			fi
+			;;
 		/sbin/start-stop-daemon)
 			[ "$6" = AGHMemoryCopy ] && [ "$8" = /usr/bin/rsync ] || return 1
 			shift 9
@@ -38,6 +45,17 @@ dd if=/dev/zero of="$src/filters/.123.txt456" bs=65536 count=64 2>/dev/null
 dd if=/dev/null of="$src/filters/.6.txt000" bs=1M seek=64 2>/dev/null
 after="$(memory_source_size_kib)"
 [ "$after" -ge "$before" ] && [ "$after" -lt $((before + 128)) ]
+# ash can prefer BusyBox xargs/ls, while the CI host uses GNU tools. Force
+# both paths and a non-default environment. Apparent size must stay in bytes.
+dd if=/dev/null of="$src/large.db" bs=1M seek=64 2>/dev/null
+for USE_HOST_TOOLS in 0 1; do
+	size="$(BLOCK_SIZE=1024 LS_BLOCK_SIZE=1024 memory_source_size_kib)"
+	[ "$size" -ge 65536 ] && [ "$size" -lt $((65536 + after + 128)) ] || {
+		printf 'Incorrect sparse-file estimate with host_tools=%s: %s KiB\n' "$USE_HOST_TOOLS" "$size" >&2
+		exit 1
+	}
+done
+rm "$src/large.db"
 memory_copy_data_to_runtime "$src" "$dst"
 [ ! -e "$dst/filters/.123.txt456" ] && [ ! -e "$dst/filters/.6.txt000" ]
 [ -f "$src/filters/.123.txt456" ] && [ -f "$src/filters/.6.txt000" ]

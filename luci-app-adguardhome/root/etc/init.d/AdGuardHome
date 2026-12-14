@@ -1558,7 +1558,10 @@ memory_source_size_kib() (
 		# from du. A sparse temporary must not hide the cost of other files.
 		sizes="$(run_bounded 30 2 /bin/sh -c '
 			set -o pipefail
-			export LC_ALL=C BLOCK_SIZE=1024
+			export LC_ALL=C
+			# GNU ls applies BLOCK_SIZE to both columns. Keep the default
+			# KiB allocation count (-s) and byte length (-l) on both tools.
+			unset LS_BLOCK_SIZE BLOCK_SIZE BLOCKSIZE POSIXLY_CORRECT
 			/usr/bin/find "$1" -xdev -type f -print0 |
 				xargs -0 -r -n 128 ls -ldnsQ |
 				awk -v page="$2" "$3"
