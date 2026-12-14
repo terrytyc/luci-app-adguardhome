@@ -73,7 +73,7 @@ const fixture = {
 	cursorReads: 0,
 	requested: '0',
 	serviceRunning: true,
-	command: [ CORE_BINARY, '--work-dir', MEMORY_WORK_DIR ],
+	command: [ CORE_BINARY, '--config', PERSISTENT_CONFIG, '--work-dir', MEMORY_WORK_DIR ],
 	workDir: PERSISTENT_WORK_DIR,
 	configFile: PERSISTENT_CONFIG,
 	runtimePresent: true,
@@ -381,21 +381,29 @@ fixture.serviceRunning = false;
 assert.equal(api.service_status().active_work_dir, null, 'a retained generation is not a running core');
 assert.equal(api.service_status().memory_active, false);
 fixture.serviceRunning = true;
-fixture.command = [ CORE_BINARY, '--work-dir', PERSISTENT_WORK_DIR ];
+fixture.command = [ CORE_BINARY, '--work-dir', PERSISTENT_WORK_DIR, '--config', PERSISTENT_CONFIG ];
 fixture.lstatPaths.length = 0;
 status = api.service_status();
 assert.equal(status.active_work_dir, PERSISTENT_WORK_DIR);
 assert.equal(status.memory_active, false, 'a stale RAM state cannot override a local running command');
 assert.ok(!fixture.lstatPaths.includes(MEMORY_RUNTIME_DIR), 'local mode must not inspect the RAM namespace');
+const normal = [ CORE_BINARY, '--config', PERSISTENT_CONFIG, '--work-dir', MEMORY_WORK_DIR ];
 for (const command of [ undefined, [], [ CORE_BINARY, '--work-dir' ],
-	[ '/other', '--work-dir', MEMORY_WORK_DIR ], [ CORE_BINARY, '--work-dir', '/unknown' ],
-	[ CORE_BINARY, '--work-dir', MEMORY_WORK_DIR, '--work-dir', PERSISTENT_WORK_DIR ] ]) {
+	[ CORE_BINARY, '--work-dir', MEMORY_WORK_DIR ],
+	[ CORE_BINARY, '--work-dir', MEMORY_WORK_DIR, '--config', CUSTOM_CONFIG ],
+	[ CORE_BINARY, '--work-dir', PERSISTENT_WORK_DIR, '--config', CUSTOM_CONFIG ],
+	[ '/other', '--work-dir', MEMORY_WORK_DIR, '--config', PERSISTENT_CONFIG ],
+	[ CORE_BINARY, '--work-dir', '/unknown', '--config', PERSISTENT_CONFIG ],
+	[ ...normal, '--work-dir', PERSISTENT_WORK_DIR ], [ ...normal, '--config', PERSISTENT_CONFIG ],
+	[ ...normal, '--config=' + CUSTOM_CONFIG ], [ ...normal, '--work-dir=/different' ],
+	[ ...normal, '-w', '/different' ], [ ...normal, '-c', CUSTOM_CONFIG ],
+	[ ...normal, '--config' ], [ ...normal, '--work-dir' ] ]) {
 	fixture.command = command;
 	status = api.service_status();
 	assert.equal(status.memory_active, false);
 	assert.equal(status.active_work_dir, null, 'an unknown supervisor command must not invent a fallback');
 }
-fixture.command = [ CORE_BINARY, '--work-dir', MEMORY_WORK_DIR ];
+fixture.command = normal;
 
 fixture.requested = '1';
 fixture.entries = [ 'data', 'AdGuardHome.yaml' ];

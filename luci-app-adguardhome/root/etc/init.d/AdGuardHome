@@ -50,6 +50,7 @@ KEEP_FILE="/lib/upgrade/keep.d/luci-app-adguardhome"
 # at WORKDIR/AdGuardHome.yaml and the packaged binary and official lowercase
 # service remain unchanged.
 MEMORY_RUNTIME_DIR="/tmp/luci-app-adguardhome-memory"
+RAM_RUNTIME_HELPER="/usr/share/luci-app-adguardhome/ram-runtime.uc"
 MEMORY_WORK_DIR="${MEMORY_RUNTIME_DIR}/work"
 MEMORY_DATA_DIR="${MEMORY_WORK_DIR}/data"
 MEMORY_STATE_FILE="${MEMORY_RUNTIME_DIR}/state"
@@ -775,21 +776,31 @@ memory_state_load() {
 		"$persistent_data_inode" "$memory_data_device" "$memory_data_inode"; do
 		case "$numeric" in ""|*[!0-9]*) return 2 ;; esac
 	done
-	validate_managed_work_dir_namespace "$backing" || return 2
-	memory_backing_identity "$backing" || return 2
-	[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = "$device:$inode" ] || return 2
-	MEMORY_STATE_PERSISTENT_WORK_DIR="${backing%/}"
-	if [ "${1:-}" = upgrade_v4 ]; then
-		agh_validate_v4 "$backing" "$persistent_data_device" "$persistent_data_inode" \
-			"$memory_data_device" "$memory_data_inode" || return 2
-	elif [ "${1:-full}" = light ]; then
-		memory_active_layout_valid "$backing" || return 2
+	if [ "$version" = 5 ] && [ -n "${RAM_RUNTIME_HELPER:-}" ] &&
+	   [ "$MEMORY_RUNTIME_DIR" = /tmp/luci-app-adguardhome-memory ]; then
+		validate_work_dir "$backing" &&
+			/usr/bin/ucode "$RAM_RUNTIME_HELPER" layout "$backing" "$device" "$inode" \
+				"$persistent_data_device" "$persistent_data_inode" \
+				"$memory_data_device" "$memory_data_inode" || return 2
+		[ "${1:-full}" = light ] || uid853_tree_is_plain "$MEMORY_WORK_DIR" || return 2
 	else
-		memory_active_tree_valid "$backing" || return 2
+		# The v4 migration adapter has its own mount-pair contract.
+		validate_managed_work_dir_namespace "$backing" || return 2
+		memory_backing_identity "$backing" || return 2
+		[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = "$device:$inode" ] || return 2
+		MEMORY_STATE_PERSISTENT_WORK_DIR="${backing%/}"
+		if [ "${1:-}" = upgrade_v4 ]; then
+			agh_validate_v4 "$backing" "$persistent_data_device" "$persistent_data_inode" \
+				"$memory_data_device" "$memory_data_inode" || return 2
+		elif [ "${1:-full}" = light ]; then
+			memory_active_layout_valid "$backing" || return 2
+		else
+			memory_active_tree_valid "$backing" || return 2
+		fi
+		[ "${1:-}" = upgrade_v4 ] || memory_binding_identities_match "$backing" \
+			"$persistent_data_device" "$persistent_data_inode" \
+			"$memory_data_device" "$memory_data_inode" || return 2
 	fi
-	[ "${1:-}" = upgrade_v4 ] || memory_binding_identities_match "$backing" \
-		"$persistent_data_device" "$persistent_data_inode" \
-		"$memory_data_device" "$memory_data_inode" || return 2
 	MEMORY_STATE_PERSISTENT_WORK_DIR="${backing%/}"
 	MEMORY_STATE_BACKING_DEVICE="$device"
 	MEMORY_STATE_BACKING_INODE="$inode"
@@ -804,6 +815,18 @@ memory_state_load() {
 # @include runtime-settings
 
 # @include ram-paths
+
+# A workdir and its inode can both match while a custom statistics or
+# query-log path still writes directly into the persistent data tree.
+# Always use the active generation's own backing, including during a UCI
+# transition. A conflict authorizes neither an overwrite nor a deletion.
+memory_paths_verified() {
+	local backing="${MEMORY_BACKING_WORK_DIR:-}"
+	[ -n "$backing" ] &&
+		ram_paths_compatible "${1:-$backing/AdGuardHome.yaml}" "$backing" && return 0
+	log_error "Unable to verify RAM data paths. Check statistics, querylog and local files in YAML before retrying"
+	return 1
+}
 
 # The official YAML is the sole runtime authority for the DNS listener.  The
 # packaged value 53335 is only present in the clean-install template; an
@@ -1260,6 +1283,15 @@ uid853_data_tree_is_writable() {
 # Bind the v5 record to the two real directories. There is no mount alias.
 memory_bindings_valid() {
 	local backing="${1%/}" target
+	if [ "${MEMORY_STATE_VALIDATED:-0}" = 1 ] && [ -n "${RAM_RUNTIME_HELPER:-}" ] &&
+	   [ "$MEMORY_RUNTIME_DIR" = /tmp/luci-app-adguardhome-memory ]; then
+		[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$backing" ] && validate_work_dir "$backing" &&
+			/usr/bin/ucode "$RAM_RUNTIME_HELPER" layout "$backing" \
+				"$MEMORY_STATE_BACKING_DEVICE" "$MEMORY_STATE_BACKING_INODE" \
+				"$MEMORY_STATE_PERSISTENT_DATA_DEVICE" "$MEMORY_STATE_PERSISTENT_DATA_INODE" \
+				"$MEMORY_STATE_MEMORY_DATA_DEVICE" "$MEMORY_STATE_MEMORY_DATA_INODE"
+		return
+	fi
 	[ -n "$backing" ] && validate_managed_work_dir_namespace "$backing" || return 1
 	target="$backing/data"
 	[ -d "$target" ] && [ ! -L "$target" ] &&
@@ -1489,8 +1521,35 @@ memory_copy_data_to_runtime() {
 	chown "${ADGUARD_UID}:${ADGUARD_GID}" "$target" && chmod 0700 "$target" || return 1
 }
 
+# Capture the last supervised RAM writer's high-water mark while its
+# identity and work directory are still known. This is a sizing hint,
+# never a reason to block shutdown. No periodic sampler or flash writes.
+memory_record_core_peak() {
+	local pid key value unit extra peak=0 file="$NORMALIZER_RUNTIME_DIR/core-peak-kib"
+	for pid in $OFFICIAL_SOCKET_PIDS; do
+		case "$pid" in ''|0*|*[!0-9]*) continue ;; esac
+		while read -r key value unit extra; do
+			[ "$key" = VmHWM: ] || continue
+			[ "$unit" = kB ] && [ -z "$extra" ] || break
+			case "$value" in ''|0*|*[!0-9]*|??????????*) break ;; esac
+			[ "$value" -le "$peak" ] || peak="$value"
+			break
+		done 2>/dev/null <"/proc/$pid/status"
+	done
+	[ "$peak" -gt 0 ] && root_private_directory "$NORMALIZER_RUNTIME_DIR" || return 1
+	if [ -e "$file" ] || [ -L "$file" ]; then root_private_file "$file" || return 1; fi
+	# The writer lock serializes updates. Refuse stale aliases and retain
+	# the last valid sample if a full tmpfs prevents an atomic replacement.
+	if [ -e "$file.new" ] || [ -L "$file.new" ]; then
+		root_private_file "$file.new" && rm -f "$file.new" || return 1
+	fi
+	(umask 077; set -C; printf '%s\n' "$peak" >"$file.new") &&
+		mv -f "$file.new" "$file"
+}
+
 memory_capacity_available() {
 	local source_size reserve required tmp_available memory_available
+	local system_reserve="$MEMORY_MIN_SYSTEM_RESERVE_KIB" peak="" file="${NORMALIZER_RUNTIME_DIR:-}/core-peak-kib"
 	querylog_tmp_ready || return 1
 	awk '$2 == "/tmp" && $3 == "tmpfs" { found = 1 } END { exit !found }' \
 		/proc/mounts 2>/dev/null || {
@@ -1514,9 +1573,18 @@ memory_capacity_available() {
 		/proc/meminfo 2>/dev/null)" || return 1
 	case "$tmp_available" in ""|*[!0-9]*) return 1 ;; esac
 	case "$memory_available" in ""|*[!0-9]*) return 1 ;; esac
+	if [ -n "${NORMALIZER_RUNTIME_DIR:-}" ] && [ -f "$file" ] &&
+	   root_private_directory "$NORMALIZER_RUNTIME_DIR" && root_private_file "$file" &&
+	   IFS= read -r -n 10 peak <"$file"; then
+		# Bound and validate the decimal before using shell arithmetic.
+		case "$peak" in
+			''|0*|*[!0-9]*|??????????*) ;;
+			*) [ $((peak + 8192)) -le "$system_reserve" ] || system_reserve=$((peak + 8192)) ;;
+		esac
+	fi
 	if [ "$tmp_available" -lt "$required" ] 2>/dev/null ||
-	   [ "$memory_available" -lt $((source_size + MEMORY_MIN_SYSTEM_RESERVE_KIB)) ] 2>/dev/null; then
-		log_error "Insufficient RAM for AdGuard Home memory mode (need ${required} KiB tmpfs for ${source_size} KiB source)"
+	   [ "$memory_available" -lt $((source_size + system_reserve)) ] 2>/dev/null; then
+		log_error "Insufficient RAM for AdGuard Home memory mode (need ${required} KiB tmpfs and $((source_size + system_reserve)) KiB available memory)"
 		return 1
 	fi
 }
@@ -1771,6 +1839,9 @@ memory_verify_running_mount() (
 	# Only a positively identified live mismatch survives this attempt.
 	case "$visibility" in
 		0)
+			if [ "${2:-}" = stop ]; then
+				memory_record_core_peak 2>/dev/null || true
+			fi
 			# A core-side edit can replace the YAML without moving the writer.
 			# Refresh the stopped-copy proof only for that same verified writer.
 			if [ "${2:-}" = stop ] && [ -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ]; then
@@ -1822,6 +1893,9 @@ memory_copy_live_data_locked() (
 		memory_state_load light || exit 1
 	fi
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
+	# Reject a disk writer before the plan can clear logs or rsync can
+	# replace a database. This also covers a stopped, pre-upgrade writer.
+	memory_paths_verified || exit 1
 	# The planner below combines the full source scan and conflict check.
 	[ -d "$MEMORY_BACKING_WORK_DIR" ] &&
 		[ ! -L "$MEMORY_BACKING_WORK_DIR" ] || exit 1
@@ -2022,6 +2096,24 @@ memory_quarantine_stopped_conflicts_locked() (
 	log_error "Quarantined conflicting AdGuard Home persistent RAM data"
 )
 
+# A successful pre-upgrade checkpoint already crossed the durability barrier.
+# Only the same maintenance transaction may reuse it, once, while stopped.
+memory_resume_checkpoint() {
+	local proof="$YAML_JOB_RUNTIME_DIR/ram-resume" gate="$YAML_JOB_RUNTIME_DIR/removing"
+	root_private_directory "$YAML_JOB_RUNTIME_DIR" &&
+		root_private_file "$gate" && [ ! -s "$gate" ] &&
+		memory_private_state_file "$proof" && cmp -s "$proof" "$MEMORY_STATE_FILE" &&
+		rm -f "$proof" || return 1
+	official_running && return 1
+	adguard_uid_process_exists && return 1
+	memory_verify_running_mount && memory_paths_verified &&
+		validate_work_dir_mount_dependency "$MEMORY_BACKING_WORK_DIR" &&
+		memory_bindings_valid "$MEMORY_BACKING_WORK_DIR" || return 1
+	run_bounded 120 2 /sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
+		-n AGHResume -x /usr/bin/ucode -- "$RAM_RUNTIME_HELPER" same "$MEMORY_BACKING_WORK_DIR" &&
+		! adguard_uid_process_exists && memory_bindings_valid "$MEMORY_BACKING_WORK_DIR"
+}
+
 memory_copy_stopped_data_locked() {
 	# The official service normally owns the workdir. A validation or
 	# launch failure can leave a freshly seeded parent private to root.
@@ -2171,6 +2263,7 @@ memory_prune_stopped_data_locked() (
 	memory_state_load light || state_rc=$?
 	[ "$state_rc" = 0 ] || exit 1
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
+	memory_paths_verified || exit 1
 	uid853_data_tree_is_writable "$target" || exit 1
 	memory_collect_old_rules "$source" "$MEMORY_BACKING_WORK_DIR" prune "${1:-}" || exit 1
 	# shellcheck disable=SC2016
@@ -2302,6 +2395,11 @@ check_core_config_file() {
 	}
 	if ! snapshot_config_file "$candidate" "$validation" \
 		"$expected_hash" "$inherited_fd"; then
+		rm -rf "$validation_dir"
+		return 1
+	fi
+	# Check the held candidate before a LuCI YAML save interrupts DNS.
+	if [ "${MEMORY_ACTIVE:-0}" = 1 ] && ! memory_paths_verified "$validation"; then
 		rm -rf "$validation_dir"
 		return 1
 	fi
@@ -3701,11 +3799,45 @@ ${candidate}"
 	EOF
 }
 
+# Read the merged package once, in an isolated config_load scope. The
+# caller owns the UCI rollback guard. A write still requires a fresh read.
+managed_fields_match() (
+	local current
+	# uci_load resets section/list state but may leave absent scalars
+	# from a previous read in this shell. Never let those mask a deletion.
+	unset CONFIG_config_enabled CONFIG_config_work_dir CONFIG_config_config_file \
+		CONFIG_config_verbose CONFIG_config_config CONFIG_config_workdir \
+		CONFIG_luci_redirect CONFIG_luci_run_from_memory CONFIG_luci_memory_writeback_interval
+	config_load "$OFFICIAL_CONFIG" && validate_loaded_merged_sections || exit 1
+	config_get current "$OFFICIAL_SECTION" enabled
+	[ "$current" = "$1" ] || exit 1
+	config_get current "$OFFICIAL_SECTION" work_dir
+	[ "$current" = "$2" ] || exit 1
+	config_get current "$OFFICIAL_SECTION" config_file
+	[ "$current" = "$2/AdGuardHome.yaml" ] || exit 1
+	config_get current "$OFFICIAL_SECTION" verbose
+	[ "$current" = "$3" ] || exit 1
+	config_get current "$PLUGIN_SECTION" redirect
+	[ "$current" = "$4" ] || exit 1
+	config_get current "$PLUGIN_SECTION" run_from_memory
+	[ "$current" = "$5" ] || exit 1
+	config_get current "$PLUGIN_SECTION" memory_writeback_interval
+	[ "$current" = "$6" ] || exit 1
+	[ "${7:-}" != canonical ] ||
+		[ -z "${CONFIG_config_config+x}${CONFIG_config_workdir+x}" ]
+)
+
 sync_official_uci_persistent() {
 	local official_work="$work_dir" official_config="$config_file"
 	if [ "$MEMORY_ACTIVE" = 1 ]; then
 		official_work="$MEMORY_BACKING_WORK_DIR"
 		official_config="${official_work}/AdGuardHome.yaml"
+	fi
+	if managed_fields_match "$service_enabled" "$official_work" "$verbose" \
+	   "$redirect_mode" "$memory_requested" "$memory_writeback_interval" canonical; then
+		[ "$service_enabled" != 1 ] || sync_tls_access_persistent || return 1
+		sync_memory_data_jail_access_persistent
+		return
 	fi
 	UCI_CHANGED=0
 	[ "$(uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}")" = adguardhome ] || return 1
@@ -3742,18 +3874,8 @@ sync_official_uci() {
 }
 
 settings_persistent_matches() {
-	local requested_enabled="$1" requested_work_dir="${2%/}" requested_verbose="$3"
-	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
 	uci_guard_no_delta "$OFFICIAL_CONFIG" || return 1
-	[ "$(uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.enabled")" = "$requested_enabled" ] &&
-		[ "$(uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.config_file")" = \
-			"${requested_work_dir}/AdGuardHome.yaml" ] &&
-		[ "$(uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.work_dir")" = "$requested_work_dir" ] &&
-		[ "$(uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.verbose")" = "$requested_verbose" ] &&
-		[ "$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.redirect")" = "$requested_redirect" ] &&
-		[ "$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.run_from_memory")" = "$requested_memory" ] &&
-		[ "$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.memory_writeback_interval")" = \
-			"$requested_interval" ] || return 1
+	managed_fields_match "$1" "${2%/}" "$3" "$4" "$5" "$6" || return 1
 	uci_guard_no_delta "$OFFICIAL_CONFIG"
 }
 
@@ -4712,6 +4834,8 @@ install_check() (
 		fi
 	elif ! monitors_running; then
 		failure='the service monitor or query log monitor is not running'
+	elif [ "${MEMORY_ACTIVE:-0}" = 1 ] && ! memory_paths_verified; then
+		failure='the active YAML contains unverified RAM data paths'
 	elif ! load_runtime_dns_port; then
 		failure='unable to read a valid DNS port from the active YAML'
 	elif ! official_socket_snapshot; then
@@ -5071,6 +5195,9 @@ wait_for_core_ready() {
 			work_dir="$expected_work_dir"
 			stable=$((stable + 1))
 			if [ "$stable" -ge "$READY_STABLE_COUNT" ]; then
+				# The core can rewrite its YAML on startup. Check the actual
+				# result before authorizing DNS takeover or monitor handoff.
+				[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_paths_verified || return 1
 				return 0
 			fi
 		else
@@ -6560,7 +6687,8 @@ memory_prepare() {
 }
 
 memory_status() (
-	local load_rc=0
+	local load_rc=0 supervisor OFFICIAL_SOCKET_PIDS=""
+	local mismatch="$MEMORY_RUNTIME_DIR/mount-mismatch"
 	open_integration_read_lock || {
 		printf 'requested=unknown\nactive=busy\n'
 		exit 2
@@ -6569,6 +6697,21 @@ memory_status() (
 	if [ "$load_rc" != 0 ]; then
 		printf 'requested=unknown\nactive=invalid\n'
 		exit 1
+	fi
+	# A v5 record can survive a stopped or replaced writer. Check the live
+	# process here without memory_verify_running_mount, which may mark a
+	# mismatch and block future write-back.
+	if [ "$MEMORY_ACTIVE" = 1 ]; then
+		[ ! -e "$mismatch" ] && [ ! -L "$mismatch" ] &&
+			[ "$MEMORY_BACKING_WORK_DIR" = "$persistent_work_dir" ] &&
+			[ "$config_file" = "$persistent_config_file" ] &&
+			supervisor="$(official_pid)" && official_core_pids "$supervisor" &&
+			official_memory_data_mount_visible "$supervisor" &&
+			[ "$(official_pid)" = "$supervisor" ] || {
+				printf 'requested=%s\nactive=invalid\npersistent_work_dir=%s\n' \
+					"$memory_requested" "$persistent_work_dir"
+				exit 1
+			}
 	fi
 	printf 'requested=%s\nactive=%s\npersistent_work_dir=%s\n' \
 		"$memory_requested" "$MEMORY_ACTIVE" "$persistent_work_dir"
@@ -6659,6 +6802,7 @@ settings_update_locked() {
 		log_error "Refusing a stale AdGuard Home settings update"
 		return 1
 	fi
+	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_paths_verified || return 1
 	old_enabled="$service_enabled"
 	old_work_dir="$persistent_work_dir"
 	old_verbose="$verbose"
@@ -6829,6 +6973,9 @@ orchestrate_core_locked() {
 
 	# Clean up before stopping the listener.  If cleanup fails, leave the working
 	# core alone rather than creating a DNS black hole.
+	# In particular an out-of-band YAML edit must not turn a healthy
+	# RAM service into a stopped generation that cannot be restarted.
+	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_paths_verified || return 1
 	"$OFFICIAL_SERVICE" disable >/dev/null 2>&1 || return 1
 	clear_recorded_integration_locked || return 1
 	# Delete even a stopped official instance and its pending trigger rules.
@@ -6840,7 +6987,10 @@ orchestrate_core_locked() {
 	if [ "$MEMORY_ACTIVE" = 1 ] && [ "$service_enabled" = 1 ] &&
 	   [ "$memory_requested" = 1 ] &&
 	   [ "$MEMORY_BACKING_WORK_DIR" = "$persistent_work_dir" ]; then
-		if ! memory_copy_stopped_data_locked; then
+		if [ -n "${YAML_JOB_RUNTIME_DIR:-}" ] && [ -f "$YAML_JOB_RUNTIME_DIR/ram-resume" ] &&
+		   memory_resume_checkpoint; then
+			log_error "Verified stopped RAM checkpoint from package upgrade"
+		elif ! memory_copy_stopped_data_locked; then
 			resume_yaml_runtime 1 >/dev/null 2>&1 ||
 				log_error "Unable to restore AdGuard Home after RAM write-back failure"
 			return 1
@@ -7083,6 +7233,18 @@ apk_reconcile_locked() {
 		"$OFFICIAL_SERVICE" disable >/dev/null 2>&1 || return 1
 		break
 	done
+	if [ "$changed" = stopped ]; then
+		# The official post-upgrade starts its service unconditionally.
+		# A mixed transaction may also have re-created our monitors.
+		# Restore a manual stop without changing the user's enabled flag.
+		stop_wrapper_locked 0 || return 1
+		if coordinator_present; then
+			ubus -t 5 call service delete '{"name":"AdGuardHome"}' >/dev/null || return 1
+		else
+			[ "$?" = 1 ] || return 1
+		fi
+		return 0
+	fi
 	official_running && running=1
 	if [ "$changed" = 0 ] && [ "$service_enabled" = "$running" ]; then
 		[ "$running" = 1 ] || return 0
@@ -7111,7 +7273,7 @@ apk_reconcile_locked() {
 
 apk_commit() {
 	local phase="${1:-}" current previous changed=0 temporary
-	local transaction="${3:-}" resume=""
+	local operation="${2:-}" transaction="${3:-}" resume="" prestop=0 present=0
 	local snapshot="${NORMALIZER_RUNTIME_DIR}/apk-core-before"
 	case "$phase" in pre-commit|post-commit) ;; *) return 1 ;; esac
 	if [ ! -e "$NORMALIZER_RUNTIME_DIR" ] && [ ! -L "$NORMALIZER_RUNTIME_DIR" ]; then
@@ -7125,9 +7287,22 @@ apk_commit() {
 	if [ "$phase" = pre-commit ]; then
 		# This volatile snapshot is replaced on every transaction, including
 		# after interruption. Never hold a lock across an APK transaction.
-		if [ "${2:-}" = remove ]; then
+		if [ "$operation" = remove ] || [ "$operation" = core ]; then
 			case "$transaction" in ''|0*|*[!0-9]*) return 1 ;; esac
-			if coordinator_present; then
+			coordinator_present || present=$?
+			[ "$present" -le 1 ] || return 1
+			if [ "$operation" = core ]; then
+				# The official post-upgrade will start a *disk* writer before
+				# the post-commit hook can inspect the new package. Finish any
+				# RAM generation now, while APK can still abort replacement.
+				if [ -e "$MEMORY_STATE_FILE" ] || [ -L "$MEMORY_STATE_FILE" ]; then
+					prestop=1
+					[ "$present" != 0 ] || resume="restore:$transaction"
+				fi
+				if [ "$present" = 1 ] && ! official_running; then
+					resume="stopped:$transaction"
+				fi
+			elif [ "$present" = 0 ]; then
 				# A procd crash backoff still belongs to the coordinator.
 				# Give it one respawn interval and recheck before pre-stop.
 				if ! official_running && core_respawn_pending; then
@@ -7137,6 +7312,7 @@ apk_commit() {
 					resume="restore:$transaction"
 				fi
 			fi
+			[ "$operation" != remove ] || prestop=1
 		fi
 		temporary="$(mktemp "${NORMALIZER_RUNTIME_DIR}/.apk-core.XXXXXX")" || return 1
 		if ! { [ -z "$resume" ] || printf '%s\n' "$resume"; } >"$temporary" ||
@@ -7145,27 +7321,38 @@ apk_commit() {
 			rm -f "$temporary"
 			return 1
 		fi
-		if [ "${2:-}" = remove ]; then
+		if [ "$prestop" = 1 ]; then
 			# Only pre-commit can still abort package removal. Release the
 			# rc.common lock before asking the coordinator to stop normally.
 			exec 1000>&-
 			run_bounded 180 5 /etc/init.d/AdGuardHome stop || {
-				log_error "Removal blocked: DNS withdrawal or AdGuard Home stop failed"
-				echo "Removal blocked. Check DNS recovery and RAM write-back before uninstalling AdGuard Home." >&2
+				if [ "$operation" = remove ]; then
+					log_error "Removal blocked: DNS withdrawal or AdGuard Home stop failed"
+					echo "Removal blocked. Check DNS recovery and RAM write-back before uninstalling AdGuard Home." >&2
+				else
+					log_error "Core update blocked: DNS withdrawal or RAM shutdown failed"
+					echo "Core update blocked. Check DNS recovery and RAM write-back before retrying." >&2
+				fi
 				return 1
 			}
+			if [ "$operation" = core ] &&
+			   { [ -e "$MEMORY_STATE_FILE" ] || [ -L "$MEMORY_STATE_FILE" ] ||
+			     [ -e "$MEMORY_STATE_FILE.retired" ] || [ -L "$MEMORY_STATE_FILE.retired" ]; }; then
+				log_error "Core update blocked: RAM state was not retired"
+				return 1
+			fi
 		fi
 		return 0
 	fi
 	if [ -f "$snapshot" ]; then
 		previous="$(cat "$snapshot")" || return 1
 		case "$previous" in
-			restore:*)
+			restore:*|stopped:*)
 				{ IFS= read -r resume && previous="$(cat)"; } <"$snapshot" || return 1
 				;;
 		esac
 		[ "$previous" = "$current" ] || changed=1
-		if [ "$changed" = 0 ] && [ "${2:-}" != remove ]; then
+		if [ "$changed" = 0 ] && [ "$operation" != remove ]; then
 			case "$current" in
 				incomplete*)
 					# Leave the existing gate and services alone. The APK
@@ -7176,10 +7363,15 @@ apk_commit() {
 					;;
 			esac
 		fi
-		# The installed hook survived the removal. Resume only a core that
-		# this transaction actually pre-stopped, subject to enabled below.
-		if [ "${2:-}" = remove ] && [ "$resume" = "restore:$transaction" ]; then
+		# APK can retain a dependency or fail a download after pre-commit.
+		# Restore only the service pre-stopped by this transaction, even
+		# when neither the core binary nor the init script was replaced.
+		if { [ "$operation" = remove ] || [ "$operation" = core ]; } &&
+		   [ "$resume" = "restore:$transaction" ]; then
 			changed=1
+		elif [ "$operation" = core ] && [ "$resume" = "stopped:$transaction" ] &&
+		     [ "$changed" = 1 ]; then
+			changed=stopped
 		fi
 	fi
 	# Also check enabled=0 with no monitor, and first installation where this
@@ -7560,11 +7752,15 @@ stop_wrapper_locked() {
 	[ "$shutdown_mode" = 1 ] && RELOAD_SERVICES=0
 	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_prepare_stop || return 1
 	load_settings || settings_rc=$?
+	if [ "$settings_rc" = 0 ] && [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
+		memory_paths_verified || return 1
+	fi
 	if [ "$settings_rc" = 2 ]; then
 		memory_read_committed_active full || {
 			log_error "Pending settings prevent authentication of the active RAM data"
 			return 1
 		}
+		memory_paths_verified || return 1
 		MEMORY_STOP_COMMITTED=1
 		settings_rc=0
 		clear_managed_dnsmasq_upstream stopping && clear_firewall_redirect || dns_rc=1

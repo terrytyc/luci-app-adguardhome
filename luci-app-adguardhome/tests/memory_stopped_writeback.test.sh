@@ -20,6 +20,8 @@ quarantine_body="$(function_body "$init_file" memory_quarantine_stopped_conflict
 prune_body="$(function_body "$init_file" memory_prune_stopped_data_locked)"
 eval "$(function_body "$init_file" memory_walk_data)"
 eval "$(function_body "$init_file" memory_collect_old_rules)"
+eval "$(function_body "$init_file" ram_paths_compatible)"
+eval "$(function_body "$init_file" memory_paths_verified)"
 
 printf '%s\n' "$load_body" | grep -Fq 'Unsafe or incomplete AdGuard Home memory namespace'
 printf '%s\n' "$load_body" | grep -Fq 'return 1'
@@ -128,6 +130,10 @@ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 		busybox ash "$@"
 	}
 
+	printf 'statistics:\n  <<: {dir_path: %s}\n' "$disk_data" >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
+	if memory_prune_stopped_data_locked; then exit 1; fi
+	[ -f "$disk_data/stale dir/nested/value" ] && [ -f "$disk_data/$stale_newline" ]
+	printf 'statistics:\n  dir_path: ""\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 	memory_prune_stopped_data_locked
 	[ -f "$disk_data/kept dir/value" ]
 	[ ! -e "$disk_data/stale dir" ]
@@ -204,6 +210,7 @@ SH
 	printf 'old child\n' >"$disk_data/to-file/child"
 	printf 'old file\n' >"$disk_data/to-dir"
 	printf 'stale\n' >"$disk_data/stale/value"
+	printf 'statistics:\n  dir_path: ""\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 
 	official_running() { return 1; }
 	adguard_uid_process_exists() { return 1; }

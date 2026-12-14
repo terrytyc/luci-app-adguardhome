@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/ram-paths.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.7.0
+PKG_VERSION:=3.8.0
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -156,7 +156,7 @@ else
 fi
 trap - 0
 checkpoint="$$yaml_job_runtime/ram-checkpoint"
-rm -f "$$checkpoint" || exit 1
+rm -f "$$checkpoint" "$$yaml_job_runtime/ram-resume" || exit 1
 
 $(AdGuardHome/UciPendingGuard)
 
@@ -417,6 +417,17 @@ agh_retry_v4_locked() {
 	agh_migrate_v4
 }
 
+# A v5 coordinator from 3.7.0 could have started with a merged YAML
+# path pointing at the persistent data tree. Never let its fallback stop
+# overwrite or prune that tree, including during a change of workdir.
+if type memory_release_legacy_aliases >/dev/null 2>&1 &&
+   memory_runtime_dir_valid && memory_private_state_file "$$MEMORY_STATE_FILE" &&
+   IFS= read -r agh_header <"$$MEMORY_STATE_FILE" && [ "$$agh_header" = version=5 ]; then
+	(memory_state_load light &&
+	 ram_paths_compatible "$$MEMORY_STATE_PERSISTENT_WORK_DIR/AdGuardHome.yaml" "$$MEMORY_STATE_PERSISTENT_WORK_DIR") ||
+		exit 126
+fi
+
 if type memory_release_legacy_aliases >/dev/null 2>&1 &&
    memory_runtime_dir_valid && memory_private_state_file "$$MEMORY_STATE_FILE" &&
    IFS= read -r agh_header <"$$MEMORY_STATE_FILE" && [ "$$agh_header" = version=4 ]; then
@@ -474,6 +485,7 @@ AGH_UPGRADE_STOP
 	fi
 	[ "$$rc" != 0 ] || return 0
 	case "$$rc:$$details" in
+		126:*) stop_reason=paths ;;
 		124:*) stop_reason=timeout ;;
 		*"mount busy after retries"*) stop_reason=busy ;;
 		*umount:*busy*) stop_reason=legacy-busy ;;
@@ -485,6 +497,9 @@ AGH_UPGRADE_STOP
 cleanup_incomplete() {
 	echo "Unable to finish coordinator cleanup; recovery data was kept." >&2
 	case "$$stop_reason" in
+		paths)
+			echo "Cannot verify RAM data ownership. Preserve both data directories and check YAML paths before repair." >&2
+			exit 1 ;;
 		busy|legacy-busy) echo "RAM mount busy. Leave data directories and close files held there." >&2 ;;
 		timeout) echo "AdGuard Home coordinator cleanup timed out." >&2 ;;
 		*) echo "Check logread for AdGuard Home stop, write-back, sync and mount errors." >&2 ;;
@@ -516,7 +531,7 @@ if [ -e /etc/init.d/AdGuardHome ] || [ -L /etc/init.d/AdGuardHome ]; then
 	if [ -f /etc/init.d/AdGuardHome ] && [ ! -L /etc/init.d/AdGuardHome ] &&
 	   [ -x /etc/init.d/AdGuardHome ]; then
 		stop_coordinator || {
-			[ "$$stop_reason" != timeout ] && [ "$$stop_reason" != adapter ] || cleanup_incomplete
+			case "$$stop_reason" in timeout|adapter|paths) cleanup_incomplete ;; esac
 			if grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome; then
 				# A failed stop can mean a resolver still points at the live
 				# core. The old coordinator must finish DNS withdrawal before
@@ -640,6 +655,7 @@ fi
 # default_postinst enables init scripts only on first install. Recreate the
 # new coordinator's boot links after clearing the previous service on upgrade.
 /etc/init.d/AdGuardHome enable >/dev/null 2>&1 || exit 1
+rm -f "$$yaml_job_runtime/ram-resume" || exit 1
 
 rm -f /tmp/luci-indexcache.* || exit 1
 if [ -L /tmp/luci-modulecache ] || [ -f /tmp/luci-modulecache ]; then

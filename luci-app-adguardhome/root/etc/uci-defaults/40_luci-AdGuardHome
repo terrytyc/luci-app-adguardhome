@@ -524,7 +524,7 @@ if [ -e "$ram_state" ] || [ -L "$ram_state" ] ||
 	root_private_directory "${checkpoint%/*}" && root_private_file "$checkpoint" &&
 		run_bounded 10 1 /etc/init.d/AdGuardHome check_work_dir "" handoff &&
 		cmp -s "$checkpoint" "$ram_state" &&
-		rm -f "$checkpoint" || {
+		mv "$checkpoint" "${checkpoint%/*}/ram-resume" || {
 			echo "Cannot verify the AdGuard Home RAM checkpoint. Keep the router running and repair the package." >&2
 			exit 1
 		}

@@ -239,6 +239,7 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 	}
 	official_running() { grep -qx running "$service_state"; }
 	memory_verify_running_mount() { :; }
+	memory_paths_verified() { :; }
 	wait_for_core_stopped() { ! official_running; }
 	memory_copy_stopped_data_locked() {
 		printf 'unexpected-restart-copy\n' >>"$events"

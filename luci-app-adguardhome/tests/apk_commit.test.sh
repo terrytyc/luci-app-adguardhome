@@ -28,6 +28,7 @@ YAML_JOB_RUNTIME_DIR="$test_tmp/runtime"
 OFFICIAL_RC_DIR="$test_tmp"
 ln -s "$OFFICIAL_SERVICE" "$OFFICIAL_RC_DIR/S99adguardhome"
 NORMALIZER_RUNTIME_DIR="$test_tmp/normalizer"
+MEMORY_STATE_FILE="$test_tmp/state"
 PLUGIN_CONFIG=adguardhome OFFICIAL_CONFIG=adguardhome OFFICIAL_SECTION=config
 initscript=/etc/init.d/AdGuardHome
 snapshot="$NORMALIZER_RUNTIME_DIR/apk-core-before"
@@ -47,8 +48,11 @@ validate_loaded_merged_sections() { [ "$APK_TEST_FAILURE" != sections ]; }
 config_get_bool() { [ "$*" = 'service_enabled config enabled 0' ]; service_enabled="$TEST_ENABLED"; }
 official_running() { [ "$TEST_RUNNING" = 1 ]; }
 monitors_running() { [ "${TEST_MONITORS:-1}" = 1 ]; }
-ubus() { [ "$*" = '-S call service list {"name":"AdGuardHome"}' ]; printf '%s\n' "$TEST_COORDINATOR"; }
-jsonfilter() { [ "$*" = '-e @.AdGuardHome' ]; sed '/^$/d'; }
+ubus() {
+	[ "$*" = '-S call service list {"name":"AdGuardHome"}' ]
+	if [ -n "$TEST_COORDINATOR" ]; then printf '{"AdGuardHome":%s}\n' "$TEST_COORDINATOR"; else echo '{}'; fi
+}
+jsonfilter() { [ "$*" = '-e @.AdGuardHome' ]; sed -n 's/^{"AdGuardHome":\(.*\)}$/\1/p'; }
 TEST_COORDINATOR='{}'
 # An unrelated APK transaction must not load YAML, inspect RAM or touch DNS.
 load_settings() { record unexpected-full-settings-load; return 1; }
@@ -74,25 +78,45 @@ assert_events() {
 	}
 }
 
-# Only an explicit removal may stop the coordinator before APK can still
-# abort. Exercise the real hook's argument parsing on NUL-delimited argv.
+# Exercise the hook's parsing of direct NUL-delimited APK arguments.
 (
 	hook="$package_dir/root/lib/apk/commit_hooks.d/90-luci-app-adguardhome"
-	eval "$(function_body "$hook" explicit_plugin_removal | sed 's|/proc/\$PPID/cmdline|$test_tmp/argv|g')"
-	check_removal() {
-		local expected="$1" actual=0
+	eval "$(function_body "$hook" apk_operation | sed 's|/proc/\$PPID/cmdline|$test_tmp/argv|g')"
+	check_operation() {
+		local expected="$1"
 		shift
 		printf '%s\0' "$@" >"$test_tmp/argv"
-		explicit_plugin_removal || actual=$?
-		[ "$actual" = "$expected" ]
+		apk_operation || :
+		[ "${APK_OPERATION:-none}" = "$expected" ] || {
+			printf 'unexpected transaction %s for %s\n' "$APK_OPERATION" "$*" >&2
+			exit 1
+		}
 	}
-	check_removal 0 /sbin/apk del luci-app-adguardhome
-	check_removal 0 apk --repositories-file /test/list --sync=no del other luci-app-adguardhome@local
-	check_removal 1 apk del luci-i18n-adguardhome-zh-cn
-	check_removal 1 apk del --simulate luci-app-adguardhome
-	check_removal 1 apk fix luci-app-adguardhome
-	check_removal 1 apk add del luci-app-adguardhome
-	check_removal 1 apk --repository del add luci-app-adguardhome
+	check_operation remove /sbin/apk del luci-app-adguardhome
+	check_operation remove apk --repositories-file /test/list --sync=no del other luci-app-adguardhome@local
+	check_operation none apk del luci-i18n-adguardhome-zh-cn
+	check_operation none apk del --simulate luci-app-adguardhome
+	check_operation none apk fix luci-app-adguardhome
+	check_operation none apk add del luci-app-adguardhome
+	check_operation none apk --repository del add luci-app-adguardhome
+	check_operation core apk fix --reinstall adguardhome
+	check_operation core apk fix --reinstall --depends luci-app-adguardhome
+	check_operation core apk fix -rd luci-i18n-adguardhome-zh-cn
+	check_operation none apk fix --reinstall --depends another-package
+	check_operation core apk upgrade
+	check_operation core apk.static --arch x86_64 -X /test/packages.adb upgrade --available
+	check_operation core .apk.bin fix
+	check_operation core apk add --upgrade other 'adguardhome@custom=1.2' luci-app-adguardhome
+	check_operation core apk upgrade 'adguardhome>=0.107.76-r1'
+	check_operation core apk add /tmp/adguardhome-1.0.1-r2.apk
+	check_operation core apk add ./adguardhome.apk
+	check_operation none apk add /tmp/luci-app-adguardhome-3.8.0.apk
+	check_operation none apk upgrade luci-app-adguardhome luci-i18n-adguardhome-zh-cn
+	check_operation none apk upgrade --repository adguardhome other
+	check_operation none apk add --virtual adguardhome unrelated
+	check_operation none apk upgrade adguardhome-helper
+	check_operation none apk fix --reinstall adguardhome -s
+	check_operation none helper apk upgrade adguardhome
 	reset_events
 	run_bounded() {
 		[ "$*" = "180 5 /etc/init.d/AdGuardHome stop" ] || exit 1
@@ -121,6 +145,59 @@ assert_events() {
 			assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 		fi
 	done
+)
+
+# A lowercase package install must not run over an active RAM writer.
+# If a download fails or an all-package transaction retains this core,
+# the post hook still owes the service that this transaction pre-stopped.
+(
+	TEST_ENABLED=1 TEST_RUNNING=1 TEST_COORDINATOR='{}'
+	run_bounded() {
+		[ "$*" = "180 5 /etc/init.d/AdGuardHome stop" ] || exit 1
+		record prestop
+		[ "$APK_TEST_FAILURE" != prestop ] || return 1
+		TEST_RUNNING=0 TEST_COORDINATOR=""
+		[ "$APK_TEST_FAILURE" = stale ] || rm -f "$MEMORY_STATE_FILE"
+	}
+	for failure in prestop stale; do
+		reset_events
+		: >"$MEMORY_STATE_FILE"
+		APK_TEST_FAILURE=$failure
+		if apk_commit pre-commit core 100 2>"$test_tmp/blocked"; then exit 1; fi
+		assert_events prestop
+		[ -f "$MEMORY_STATE_FILE" ]
+	done
+	for result in replaced retained interrupted; do
+		reset_events
+		TEST_RUNNING=1 TEST_COORDINATOR='{}'
+		: >"$MEMORY_STATE_FILE"
+		apk_commit pre-commit core 101
+		grep -qx 'restore:101' "$snapshot"
+		transaction=101
+		case "$result" in
+			replaced) replace_file "$CORE_BINARY"; TEST_RUNNING=1 ;;
+			interrupted) transaction=102 ;;
+		esac
+		apk_commit post-commit core "$transaction"
+		if [ "$result" = interrupted ]; then
+			assert_events "$(printf 'prestop\nlocked:apk_reconcile_locked 0\nofficial:disable')"
+		else
+			assert_events "$(printf 'prestop\nlocked:apk_reconcile_locked 1\nofficial:disable\norchestrate')"
+		fi
+	done
+	reset_events
+	TEST_RUNNING=0 TEST_COORDINATOR=""
+	apk_commit pre-commit core 103
+	grep -qx 'stopped:103' "$snapshot"
+	replace_file "$OFFICIAL_SERVICE"
+	TEST_RUNNING=1
+	apk_commit post-commit core 103
+	assert_events "$(printf 'locked:apk_reconcile_locked stopped\nofficial:disable\nstop-wrapper:0')"
+	reset_events
+	TEST_RUNNING=1 TEST_COORDINATOR='{}'
+	apk_commit pre-commit core 104
+	apk_commit post-commit core 104
+	assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 )
 
 # Upgrade, same-version reinstall and init-script-only replacement all count
@@ -369,6 +446,7 @@ assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 	wait_for_core_stopped() { record wait-stopped; TEST_RUNNING=0; [ "$APK_TEST_FAILURE" != wait ]; }
 	memory_deactivate_locked() { record deactivate; }
 	memory_verify_running_mount() { :; }
+	memory_paths_verified() { :; }
 	for shutdown_mode in 0 1; do
 		for TEST_RAM in 0 1; do
 			for TEST_RUNNING in 0 1; do

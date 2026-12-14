@@ -181,6 +181,13 @@ if [ "$fault" = none ]; then
 	persistent_config_file=$persistent_work_dir/AdGuardHome.yaml
 	ADGUARD_UID=853 ADGUARD_GID=853 MAX_MEMORY_STATE_LENGTH=4096
 	memory_state_load full
+	# Re-run pre-upgrade against an already migrated v5 generation with
+	# a conflicting YAML. No original stop or process sweep is safe.
+	guard_rc=0
+	printf 'statistics:\n  <<: {dir_path: /etc/AdGuardHome/data}\n' >"$persistent_config_file"
+	( . /adapter ) || guard_rc=$?
+	[ "$guard_rc" = 126 ] || exit 1
+	: >"$persistent_config_file"
 	echo after-upgrade >"$MEMORY_DATA_DIR/sentinel"
 	if [ "$holder" != none ]; then
 		if memory_deactivate_locked 2>/tmp/stop-error; then exit 1; fi

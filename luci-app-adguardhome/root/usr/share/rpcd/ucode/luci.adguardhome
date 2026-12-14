@@ -12,6 +12,8 @@ const SERVICE_NAME = 'adguardhome';
 const INSTANCE_NAME = 'adguardhome';
 const CORE_BINARY = '/usr/bin/AdGuardHome';
 const MAX_VERSION_LENGTH = 256;
+const VERSION_CACHE_DIR = '/var/run/luci-app-adguardhome-version';
+const VERSION_CACHE_FILE = `${VERSION_CACHE_DIR}/core`;
 const MAX_CONFIG_LENGTH = 512 * 1024;
 const MAX_LOG_LENGTH = 512 * 1024;
 const active_reads = {};
@@ -392,19 +394,31 @@ function service_snapshot(rc, state) {
 		return { running: null };
 	let instance = state?.[SERVICE_NAME]?.instances?.[INSTANCE_NAME];
 	let command = instance?.command;
-	let work_dir = null;
+	let work_dir = null, config_file = null;
 	if (type(command) == 'array' && command[0] == CORE_BINARY) {
 		for (let i = 1; i < length(command); i++) {
-			if (command[i] != '--work-dir')
-				continue;
-			if (work_dir != null || type(command[i + 1]) != 'string') {
-				work_dir = null;
+			let flag = command[i];
+			// Accept only the two unambiguous forms emitted by the packaged
+			// service. A second or alternate flag could override either path.
+			if (type(flag) != 'string' || match(flag, /^(--(work-dir|config)=|-[wc]|--$)/)) {
+				work_dir = config_file = null;
 				break;
 			}
-			work_dir = command[i + 1];
+			if (flag != '--work-dir' && flag != '--config')
+				continue;
+			let value = command[++i];
+			if (type(value) != 'string' || substr(value, 0, 1) != '/' ||
+			    (flag == '--work-dir' ? work_dir : config_file) != null) {
+				work_dir = config_file = null;
+				break;
+			}
+			if (flag == '--work-dir')
+				work_dir = value;
+			else
+				config_file = value;
 		}
 	}
-	return { running: instance?.running === true, pid: instance?.pid, work_dir };
+	return { running: instance?.running === true, pid: instance?.pid, work_dir, config_file };
 }
 
 function service_lookup() {
@@ -438,7 +452,8 @@ function service_status(configuration, snapshot) {
 	// A stopped generation may be waiting for recovery. Only the running
 	// command, checked against the committed directory or v5 state, proves
 	// which tree is live. Never expose an arbitrary procd argument.
-	let running = snapshot.running === true && !!configuration.work_dir;
+	let running = snapshot.running === true && !!configuration.work_dir &&
+		snapshot.config_file == configuration.path;
 	let local = running && snapshot.work_dir == configuration.work_dir;
 	let active = false;
 	try {
@@ -2079,17 +2094,22 @@ function overview_generation(recover) {
 	return close_yaml_job_lock(lock) && recovered ? overview_generation(false) : null;
 }
 
+// The independent guard can stop without publishing a pause marker. Its
+// heartbeat must also be checked when a busy writer prevents a shell probe.
+function querylog_monitor_fresh() {
+	if (lstat('/var/run/luci-app-adguardhome/querylog-paused'))
+		return false;
+	let tick = trim(readfile('/var/run/luci-app-adguardhome/querylog-tick', 32) || '');
+	let uptime = split(readfile('/proc/uptime', 32) || '', '.')[0];
+	return match(tick, /^[0-9]+$/) && match(uptime, /^[0-9]+$/) &&
+		int(tick) <= int(uptime) && int(uptime) - int(tick) <= 35;
+}
+
 // Only a visible page's periodic poll can reuse a healthy probe. Recheck
 // procd, UCI, YAML, RAM identity, monitor records and task generation on
 // every poll. Keep the fingerprint private and bounded in the rpcd parent.
 function overview_key(snapshot, generation, config, status, content) {
 	if (!snapshot?.pid || !status.running || status.querylog_paused || !generation || !config.path || !content)
-		return null;
-	// Check freshness without invalidating a healthy cache every 15 s.
-	let tick = trim(readfile('/var/run/luci-app-adguardhome/querylog-tick', 32) || '');
-	let uptime = split(readfile('/proc/uptime', 32) || '', '.')[0];
-	if (!match(tick, /^[0-9]+$/) || !match(uptime, /^[0-9]+$/) ||
-	    int(tick) > int(uptime) || int(uptime) - int(tick) > 35)
 		return null;
 	let hash = sha256(content);
 	if (!hash)
@@ -2141,15 +2161,13 @@ function overview_info(snapshot) {
 		let generation = ensure_yaml_job_directory() ? overview_generation(true) : null;
 		let configuration = configuration_state();
 		result.status = service_status(configuration, snapshot);
-		// The independent guard can pause while the integration writer
-		// holds its lock. A busy or timed-out probe cannot clear that warning.
-		if (result.status.running === true && lstat('/var/run/luci-app-adguardhome/querylog-paused'))
+		if (result.status.running === true && !querylog_monitor_fresh())
 			result.status.querylog_paused = true;
 		result.status.pending_uci = has_pending_edits(CONFIG_NAME) ||
 			has_pending_edits('firewall') ||
 			(configuration.redirect == 'dnsmasq-upstream' && has_pending_edits('dhcp'));
-		let can_probe = generation != null &&
-			(result.status.running === true || configuration.redirect == 'none');
+		let can_probe = generation != null && (result.status.running === true
+			? !!result.status.active_work_dir : configuration.redirect == 'none');
 		let content = read_yaml(configuration, false)?.content;
 		let key = null, cached = null;
 		if (can_probe) {
@@ -2187,14 +2205,73 @@ function overview_info(snapshot) {
 }
 
 function version_key() {
-	let binary = lstat(CORE_BINARY), plugin = lstat(`${TEMPLATE_DIRECTORY}/version`);
+	let binary = lstat(CORE_BINARY);
 	// ucode exposes timestamps in seconds. Wait for that second to pass
 	// before trusting the key, even for an in-place same-size rewrite.
-	if (binary?.type != 'file' || plugin?.type != 'file' ||
-	    binary.ctime >= time() || plugin.ctime >= time())
+	if (binary?.type != 'file' || binary.uid != 0 || (binary.mode & 0o022) ||
+	    !binary.size || binary.ctime >= time())
 		return null;
-	return sprintf('%J', [ binary.dev, binary.inode, binary.size, binary.mtime, binary.ctime,
-		plugin.dev, plugin.inode, plugin.size, plugin.mtime, plugin.ctime ]);
+	return sprintf('%J', [ binary.dev.major, binary.dev.minor, binary.inode,
+		binary.size, binary.mtime, binary.ctime ]);
+}
+
+function version_reply(version) {
+	// Updating the plugin alone must not start another Go process.
+	let plugin = readfile(`${TEMPLATE_DIRECTORY}/version`, MAX_VERSION_LENGTH + 1);
+	return { version, plugin_version: trim(plugin || '') || null };
+}
+
+function private_version_file(st) {
+	return st?.type == 'file' && st.uid == 0 && st.gid == 0 && st.mode == 0o600 &&
+		st.nlink == 1;
+}
+
+// Keep a single bounded record on tmpfs across rpcd restarts. Bind its
+// checksum to both the observed binary and its exact one-line reply.
+function load_version_record(stamp) {
+	if (version_cache?.key == stamp)
+		return version_cache.version;
+	if (!root_private_directory(lstat(VERSION_CACHE_DIR)))
+		return null;
+	let before = lstat(VERSION_CACHE_FILE);
+	if (!private_version_file(before) || before.size <= 65 || before.size > 65 + MAX_VERSION_LENGTH)
+		return null;
+	let text = readfile(VERSION_CACHE_FILE, before.size + 1);
+	let after = lstat(VERSION_CACHE_FILE);
+	if (!private_version_file(after) || !same_inode(before, after) ||
+	    before.size != after.size || type(text) != 'string' || length(text) != before.size)
+		return null;
+	let fields = match(text, /^([a-f0-9]{64})\n([ -~]+)$/);
+	if (!fields || fields[1] != sha256(`${stamp}\n${fields[2]}`) || stamp != version_key())
+		return null;
+	version_cache = { key: stamp, version: fields[2] };
+	return fields[2];
+}
+
+function store_version_record(stamp, version) {
+	if (type(version) != 'string' || length(version) > MAX_VERSION_LENGTH ||
+	    !match(version, /^[ -~]+$/))
+		return;
+	version_cache = { key: stamp, version };
+	if (!lstat(VERSION_CACHE_DIR))
+		mkdir(VERSION_CACHE_DIR, 0o700);
+	if (!root_private_directory(lstat(VERSION_CACHE_DIR)))
+		return;
+	let old = lstat(VERSION_CACHE_FILE);
+	if (old && !private_version_file(old))
+		return;
+	let digest = sha256(`${stamp}\n${version}`), token = random_token();
+	if (!digest || !token)
+		return;
+	let stage = `${VERSION_CACHE_DIR}/.core-${token}`;
+	let file = open(stage, 'wx', 0o600);
+	if (!file)
+		return;
+	let text = `${digest}\n${version}`;
+	let written = file.write(text);
+	if (!file.close() || written != length(text) || !private_version_file(lstat(stage)) ||
+	    !rename(stage, VERSION_CACHE_FILE))
+		unlink(stage);
 }
 
 function core_version() {
@@ -2300,8 +2377,11 @@ function log_task(limits, finish, no_input) {
 // timer only after we return a deferred handle. Bound the child as well.
 function deferred_read(request, read, key, project, limits) {
 	let stamp = key == 'version' ? version_key() : null;
-	if (stamp && stamp == version_cache?.key)
-		return version_cache.result;
+	if (stamp) {
+		let version = load_version_record(stamp);
+		if (version)
+			return version_reply(version);
+	}
 	if (!request?.reply)
 		return project ? project(read(limits)) : read();
 	// Coalesce only identical live reads. Each caller needs a separate
@@ -2342,8 +2422,14 @@ function deferred_read(request, read, key, project, limits) {
 			if (overview_cache)
 				delete result._poll;
 		}
-		if (stamp && result?.version && result?.plugin_version && stamp == version_key())
-			version_cache = { key: stamp, result };
+		if (stamp && result?.version) {
+			if (stamp == version_key()) {
+				try { store_version_record(stamp, result.version); }
+				catch (error) { /* A failed cache write must not lose replies. */ }
+			}
+			else
+				result.version = null;
+		}
 		for (let send in batch.replies) {
 			// One caller may have disconnected while the probe ran.
 			try { send(result); }
@@ -2492,10 +2578,7 @@ const methods = {
 	},
 	get_version: {
 		call: function(request) {
-			return deferred_read(request, function() {
-				return { version: core_version(),
-					plugin_version: trim(readfile(`${TEMPLATE_DIRECTORY}/version`) || '') || null };
-			}, 'version');
+			return deferred_read(request, () => version_reply(core_version()), 'version');
 		},
 	},
 	get_settings: {

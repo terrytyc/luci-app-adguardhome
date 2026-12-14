@@ -110,6 +110,12 @@ uci() {
 		*) return 1 ;;
 	esac
 }
+config_load() { [ "$1" = adguardhome ] && count config-load; }
+validate_loaded_merged_sections() { return 0; }
+config_get() {
+	[ "$1" = current ] || return 1
+	current="$(uci -q get "adguardhome.$2.$3")"
+}
 load_settings() {
 	count "load:${1:-full}"
 	uci_guard_no_delta "$OFFICIAL_CONFIG" || return $?
@@ -157,6 +163,7 @@ yaml_job_runtime_is_private() { return 0; }
 yaml_job_pending_matches() { [ "$1:$2:$3" = "$token:$revision:$candidate" ]; }
 write_yaml_job_state() { printf '%s\n' "$2" >>"$states"; }
 log_error() { :; }
+memory_paths_verified() { :; }
 token=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 for change in unchanged forced disk redirect interval dns dns-repair-unchanged core work ram missing-baseline dead-core wrong-bind fallback unmounted \
              normalized-enabled normalized-interval missing-field drift-after-commit drift-after-refresh \

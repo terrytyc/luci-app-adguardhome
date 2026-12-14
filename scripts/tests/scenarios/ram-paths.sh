@@ -1,0 +1,107 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Sourced by target-apk.integration.sh inside the private OpenWrt root.
+coordinator=/etc/init.d/AdGuardHome
+ram=/tmp/luci-app-adguardhome-memory
+live="$ram/work/data"
+disk=/etc/AdGuardHome/data
+yaml=/etc/AdGuardHome/AdGuardHome.yaml
+
+writer() {
+	IFS='|' read -r process rest </var/run/luci-app-adguardhome/querylog-runtime
+	printf '%s\n' "$process"
+}
+
+check_dns() {
+	uci -q get 'dhcp.@dnsmasq[0].server' | grep -Fq '127.0.0.1#53335' &&
+		nslookup localhost. 127.0.0.1:5053 >/dev/null &&
+		nslookup localhost. 127.0.0.1:53335 >/dev/null || fail "DNS failed after $1"
+}
+
+edit_statistics() {
+	sed "/^statistics:$/,+1s|dir_path: \"\"|$1|" /test/known-good >"$yaml.candidate"
+	grep -Fqx "  $1" "$yaml.candidate" || fail 'Missing statistics fixture'
+	chmod 0600 "$yaml.candidate"
+	chown 853:853 "$yaml.candidate"
+	mv "$yaml.candidate" "$yaml"
+}
+
+uci set 'dhcp.@dnsmasq[0].port=5053'
+uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
+uci commit dhcp
+uci set adguardhome.config.enabled=1
+uci set adguardhome.luci.run_from_memory=1
+uci set adguardhome.luci.memory_writeback_interval=120
+uci set adguardhome.luci.redirect=dnsmasq-upstream
+uci commit adguardhome
+"$coordinator" start || fail 'Initial RAM startup'
+"$coordinator" install_check || fail 'Initial RAM verification'
+original=$(writer)
+pid=${original%%:*}
+[ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] && [ -s "$ram/state" ] &&
+	[ -s "$live/stats.db" ] && [ ! "$live" -ef "$disk" ] || fail 'Missing live RAM database'
+check_dns startup
+cp -p "$yaml" /test/known-good
+"$coordinator" memory_writeback || fail 'Initial RAM checkpoint'
+[ -s "$disk/stats.db" ] || fail 'Missing checkpoint database'
+checkpoint=$(sha256sum "$disk/stats.db")
+echo fresh >"$live/ram-only"
+echo retained >"$disk/disk-only"
+chown 853:853 "$live/ram-only" "$disk/disk-only"
+
+# Simulate an external edit while the RAM writer is still serving DNS.
+# Neither a direct path nor a YAML merge may authorize copying or pruning.
+for field in "dir_path: $disk" "<<: {dir_path: $disk}"; do
+	edit_statistics "$field"
+	edited=$(sha256sum "$yaml")
+	for action in reload memory_writeback install_check stop; do
+		if "$coordinator" "$action" >/tmp/ram-paths.log 2>&1; then
+			fail "$action accepted $field"
+		fi
+		if [ "$action" = install_check ]; then
+			grep -Fq 'unverified RAM data paths' /tmp/ram-paths.log ||
+				fail "Unexpected verification failure for $field"
+		fi
+		[ "$(writer)" = "$original" ] && [ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] &&
+			[ -s "$ram/state" ] &&
+			[ "$(sha256sum "$yaml")" = "$edited" ] &&
+			[ "$(sha256sum "$disk/stats.db")" = "$checkpoint" ] &&
+			[ "$(cat "$live/ram-only")" = fresh ] && [ ! -e "$disk/ram-only" ] &&
+			[ "$(cat "$disk/disk-only")" = retained ] ||
+			fail "$action disturbed live or persistent state for $field"
+	done
+	check_dns "$field"
+done
+cp -p /test/known-good "$yaml.candidate"
+mv "$yaml.candidate" "$yaml"
+"$coordinator" memory_writeback && [ "$(cat "$disk/ram-only")" = fresh ] ||
+	fail 'Restoring the YAML did not unlock RAM write-back'
+"$coordinator" stop && [ ! -e "$ram" ] || fail 'Stop after YAML recovery'
+echo 'ok - conflicting hot edits preserved the RAM writer, DNS and both data trees'
+
+# The handoff comparison must see bytes beyond NUL and the 64 KiB boundary.
+compare() { ucode /usr/share/luci-app-adguardhome/ram-runtime.uc same /tmp/check; }
+mkdir -p "$ram/work/data" /tmp/check/data
+dd if=/dev/zero of="$ram/work/data/blob" bs=65536 count=1 2>/dev/null
+printf '\0a' >>"$ram/work/data/blob"
+cp "$ram/work/data/blob" /tmp/check/data/blob
+chown -R 853:853 "$ram" /tmp/check
+compare || fail 'Identical binary files were rejected'
+printf 'b' | dd of=/tmp/check/data/blob bs=1 seek=65537 conv=notrunc 2>/dev/null
+if compare; then fail 'Same-size binary drift escaped the checkpoint comparison'; fi
+cp "$ram/work/data/blob" /tmp/check/data/blob
+touch /tmp/check/data/extra
+if compare; then fail 'Unmatched destination was accepted'; fi
+rm -r "$ram" /tmp/check
+
+# With no prior stats.db, a misclassified merge would put the new file
+# only on disk and stopped RAM pruning would then delete it.
+mv "$disk/stats.db" /test/previous-stats.db
+edit_statistics "<<: {dir_path: $disk}"
+"$coordinator" start && "$coordinator" install_check || fail 'Local fallback on cold start'
+[ ! -e "$ram" ] && [ "$(uci get adguardhome.luci.run_from_memory)" = 1 ] &&
+	grep -Fqx "  dir_path: $disk" "$yaml" && [ -s "$disk/stats.db" ] ||
+	fail 'Expected normalized statistics path and a new local database'
+check_dns 'cold fallback'
+"$coordinator" stop && [ -s "$disk/stats.db" ] || fail 'Lost local database on stop'
+echo 'RAM_PATHS_OK hot=explicit,merge cold=local writeback=protected,recovered'

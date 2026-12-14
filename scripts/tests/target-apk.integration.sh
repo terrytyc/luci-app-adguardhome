@@ -20,6 +20,13 @@ root=$(mktemp -d /tmp/adguardhome-target.XXXXXX)
 trap 'rm -rf -- "$root"' EXIT
 tar -xpzf "$runtime/rootfs.tar.gz" -C "$root"
 mkdir "$root"/{.oldroot,test}
+case "${AGH_SCENARIO:-}" in
+	'') ;;
+	core-package|ram-paths|profile)
+		cp "$(dirname -- "$0")/scenarios/$AGH_SCENARIO.sh" "$root/test/scenario"
+		;;
+	*) echo "Unknown target APK scenario" >&2; exit 1 ;;
+esac
 # Give each pinned dependency its repository filename. Only the release
 # packages are requested below, so the solver must select the dependencies.
 for source in "$runtime"/{adguardhome,digest,flock,rsync,libacl,libattr,libpopt0}.apk; do
@@ -92,6 +99,10 @@ rpc_pid=$(pidof rpcd)
 version=$(cat /usr/share/luci-app-adguardhome/version)
 [ -n "$version" ] && [ -d "/proc/$rpc_pid/fd" ] || fail 'Expected one rpcd'
 echo "ok - target package solver and install hooks loaded release $version"
+if [ -f /test/scenario ]; then
+	. /test/scenario
+	exit 0
+fi
 
 # Direct root ubus calls bypass session ACLs. Log in via the real JSON-RPC
 # gateway with two isolated accounts that have only the packaged grants.
@@ -193,11 +204,38 @@ for round in 1 2 3; do
 		fail 'Version cache did not invalidate after replacing the binary'
 done
 [ "$(wc -l </tmp/version-pids)" -eq 1 ] || fail 'Repeated version reads launched the core'
+restart_rpcd() {
+	local previous="$rpc_pid" attempts=10
+	/etc/init.d/rpcd stop
+	while [ -d "/proc/$previous" ]; do
+		attempts=$((attempts - 1))
+		[ "$attempts" -gt 0 ] || fail 'rpcd did not stop'
+		sleep 1
+	done
+	/etc/init.d/rpcd start
+	wait_for session
+	wait_for luci.adguardhome
+	rpc_pid=$(pidof rpcd)
+	[ "$rpc_pid" != "$previous" ] && [ -d "/proc/$rpc_pid/fd" ] || fail 'rpcd did not restart'
+}
+restart_rpcd
+[ "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.version')" = test-core-version ] &&
+	[ "$(wc -l </tmp/version-pids)" -eq 1 ] || fail 'rpcd restart launched a second core version probe'
 version_file=/usr/share/luci-app-adguardhome/version
 echo test-plugin-version >"$version_file"
 [ "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.plugin_version')" = test-plugin-version ] ||
 	fail 'Version cache did not invalidate on plugin change'
+[ "$(wc -l </tmp/version-pids)" -eq 1 ] || fail 'A plugin-only change launched the core'
 echo "$version" >"$version_file"
+cache=/var/run/luci-app-adguardhome-version/core
+[ -f "$cache" ] && [ ! -L "$cache" ] || fail 'Missing private CLI version cache'
+printf '%064d\nwrong-version' 0 >"$cache"
+restart_rpcd
+[ "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.version')" = test-core-version ] &&
+	[ "$(wc -l </tmp/version-pids)" -eq 2 ] || fail 'rpcd trusted corrupt cached output'
+reader=$(login agh-read)
+writer=$(login agh-write)
+[ "${#reader}" = 32 ] && [ "${#writer}" = 32 ] || fail 'Session renewal after rpcd restart failed'
 cat >/usr/bin/AdGuardHome <<'SLOW_CLI'
 #!/bin/sh
 echo $$ >>/tmp/stalled-pids
@@ -216,7 +254,7 @@ for worker in $(cat /tmp/stalled-pids); do
 done
 mv /usr/bin/AdGuardHome.saved /usr/bin/AdGuardHome
 check_reads
-echo 'ok - version cache, replacement, process-group timeout and recovery'
+echo 'ok - version cache across rpcd restarts, corruption, replacement, process-group timeout and recovery'
 
 # Stress the actual task pipe with both streams near the ubus limit.
 # A large single result can otherwise disappear between nonblocking reads.
@@ -613,6 +651,14 @@ guard=$(ubus call service list '{"name":"AdGuardHome"}' |
 [ -n "$guard" ] && [ "$guard" -gt 1 ] && kill -STOP "$guard" || fail 'Missing guard'
 exec 9<>/var/lock/AdGuardHome-integration.lock
 /usr/bin/flock -x -w 5 9 || fail 'Missing integration lock'
+tick=/var/run/luci-app-adguardhome/querylog-tick
+IFS=' ' read -r now rest </proc/uptime
+printf '%-16s\n' "$((${now%%.*} - 36))" >"$tick"
+ubus -t 5 call luci.adguardhome get_overview '{"poll":true}' 9>&- >/tmp/guard-status
+[ "$(jsonfilter -i /tmp/guard-status -e '@.status.querylog_paused')" = true ] &&
+	[ "$(jsonfilter -i /tmp/guard-status -e '@.status.dns_integration')" = unknown ] ||
+	fail 'A busy overview hid an expired heartbeat without a pause marker'
+printf '%-16s\n' "${now%%.*}" >"$tick"
 : >"$paused"
 ubus -t 5 call luci.adguardhome get_overview '{"poll":true}' 9>&- >/tmp/guard-status
 exec 9>&-

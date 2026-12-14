@@ -6,11 +6,7 @@ run_bounded() (
 	case "$$grace" in ""|*[!0-9]*) exit 125 ;; esac
 	[ "$$#" -gt 0 ] || exit 125
 	[ -x /usr/bin/setsid ] || exit 125
-	marker="$$(mktemp /tmp/luci-app-adguardhome-bounded.XXXXXX)" || exit 125
-	chmod 0600 "$$marker" || {
-		rm -f "$$marker"
-		exit 125
-	}
+	marker="$$(umask 077; mktemp /tmp/luci-app-adguardhome-bounded.XXXXXX)" || exit 125
 	printf '0\n' >"$$marker" || {
 		rm -f "$$marker"
 		exit 125

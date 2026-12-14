@@ -455,6 +455,7 @@ fi
 	integration_matches_desired() { [ "$redirect_mode" != redirect ] || dns_ipv6_listening; }
 	log_error() { :; }
 	service_enabled=1 MEMORY_ACTIVE=1
+	memory_paths_verified() { :; }
 	PLUGIN_CONFIG=adguardhome PLUGIN_SECTION=luci
 	MEMORY_BACKING_WORK_DIR="${test_tmp}/A"
 	MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"

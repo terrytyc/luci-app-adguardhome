@@ -124,7 +124,7 @@ set_fixture() {
 	persistent_work_dir="$test_tmp/$scenario/AdGuardHome"
 	persistent_config_file="$persistent_work_dir/AdGuardHome.yaml"
 	mkdir -m 0700 "$persistent_work_dir"
-	printf 'dns: { port: 53335 }\n' >"$persistent_config_file"
+	printf 'dns:\n  port: 53335\n' >"$persistent_config_file"
 	chmod 0600 "$persistent_config_file"
 	MEMORY_RUNTIME_DIR="$test_tmp/$scenario/ram"
 	MEMORY_WORK_DIR="$MEMORY_RUNTIME_DIR/work"
@@ -159,7 +159,7 @@ assert_prepared() {
 	[ "$MEMORY_ACTIVE:$MEMORY_BACKING_WORK_DIR" = "1:$persistent_work_dir" ]
 	[ "$config_file" = "$persistent_config_file" ]
 	[ ! -e "$MEMORY_WORK_DIR/AdGuardHome.yaml" ]
-	[ "$(cat "$persistent_config_file")" = 'dns: { port: 53335 }' ]
+	[ "$(cat "$persistent_config_file")" = "$(printf 'dns:\n  port: 53335\n')" ]
 	memory_bindings_valid "$persistent_work_dir"
 	[ ! "$persistent_work_dir/data" -ef "$MEMORY_DATA_DIR" ]
 	tree_is_mount_free "$persistent_work_dir/data"
@@ -537,7 +537,7 @@ chown "$ADGUARD_UID:$ADGUARD_GID" "$old_work_dir"
 persistent_work_dir="$test_tmp/transition/AdGuardHome-new"
 persistent_config_file="$persistent_work_dir/AdGuardHome.yaml"
 mkdir -m 0700 "$persistent_work_dir"
-printf 'dns: { port: 53335 }\n' >"$persistent_config_file"
+printf 'dns:\n  port: 53335\n' >"$persistent_config_file"
 chmod 0600 "$persistent_config_file"
 chown "$ADGUARD_UID:$ADGUARD_GID" "$persistent_config_file"
 memory_reconcile_requested_storage_locked

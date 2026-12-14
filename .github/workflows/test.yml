@@ -77,6 +77,13 @@ jobs:
           sudo bash scripts/tests/target-apk.integration.sh \
             "$RUNNER_TEMP/luci-full-runtime" "$RUNNER_TEMP/real-apks"
 
+      - name: Check core replacement, RAM ownership and process budgets
+        run: |
+          for scenario in core-package ram-paths profile; do
+            sudo env "AGH_SCENARIO=$scenario" bash scripts/tests/target-apk.integration.sh \
+              "$RUNNER_TEMP/luci-full-runtime" "$RUNNER_TEMP/real-apks"
+          done
+
       - name: Test standalone APK and feed signatures
         run: |
           bash scripts/tests/package-signing.integration.sh \

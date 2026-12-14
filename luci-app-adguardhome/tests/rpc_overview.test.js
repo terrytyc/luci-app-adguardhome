@@ -14,6 +14,7 @@ const extractFunction = require('./lib/source').extractFunction.bind(null, sourc
 
 const functions = [
 	'committed_config', 'has_pending_edits', 'version_key',
+	'version_reply', 'private_version_file', 'load_version_record', 'store_version_record', 'querylog_monitor_fresh',
 	'configured_boolean', 'configuration_state', 'service_snapshot', 'service_lookup', 'service_status',
 	'same_inode', 'read_yaml', 'credentials_info', 'credential_content', 'update_credentials', 'reset_yaml',
 	'requested_log_lines', 'requested_log_source', 'log_result', 'bounded_reader', 'overview_key', 'overview_cached',
@@ -54,6 +55,8 @@ const template = 'users:\n  - name: admin\n    password: template-hash\ndns:\n  
 
 const sandbox = {
 	running_log_batch: null, CORE_BINARY: '/usr/bin/AdGuardHome', version_cache: null,
+	MAX_VERSION_LENGTH: 256, VERSION_CACHE_DIR: '/var/run/luci-app-adguardhome-version',
+	VERSION_CACHE_FILE: '/var/run/luci-app-adguardhome-version/core',
 	MEMORY_WORK_DIRECTORY: '/tmp/luci-app-adguardhome-memory/work',
 	active_reads: {}, MAX_READ_WAITERS: 16, overview_cache: null,
 	index: (value, text) => value.indexOf(text),
@@ -69,7 +72,8 @@ const sandbox = {
 	YAML_JOB_STATE_LIMIT: 256,
 	TEMPLATE_DIRECTORY: '/usr/share/luci-app-adguardhome',
 	core_version: () => 'AdGuard Home, version v0.107.76',
-	readfile: pathname => pathname === '/usr/share/luci-app-adguardhome/version' ? '3.0.0-r6\n' : null,
+	readfile: pathname => pathname === '/usr/share/luci-app-adguardhome/version' ? '3.0.0-r6\n'
+		: pathname === '/proc/uptime' ? '150.5' : pathname.endsWith('/querylog-tick') ? '140' : null,
 	type: value => value == null ? 'null' : Array.isArray(value) ? 'array' : Number.isInteger(value) ? 'int' : typeof value,
 	push: (values, value) => values.push(value),
 	lc: value => value.toLowerCase(),
@@ -112,7 +116,7 @@ const sandbox = {
 				if (fixture.emptyService)
 					return {};
 				return { adguardhome: { instances: { adguardhome: {
-					running: fixture.running, command: [ sandbox.CORE_BINARY, '--work-dir',
+					running: fixture.running, command: [ sandbox.CORE_BINARY, '--config', fixture.configFile, '--work-dir',
 						fixture.active ? sandbox.MEMORY_WORK_DIRECTORY : fixture.workDir ],
 				} } } };
 			},
@@ -425,7 +429,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 		};
 		assert.equal(overview(37, false), 'pending');
 		lookups.shift()(0, { adguardhome: { instances: { adguardhome: { running: true,
-			command: [ sandbox.CORE_BINARY, '--work-dir', directory ] } } } });
+			command: [ sandbox.CORE_BINARY, '--work-dir', directory, '--config', path + '/AdGuardHome.yaml' ] } } } });
 		const worker = work.at(-1);
 		const frame = worker.fn({ send(part) {
 			assert.ok(JSON.stringify(part).length < 4096);
@@ -443,6 +447,58 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	}
 	Object.assign(sandbox, saved);
 	delete sandbox.uloop;
+}
+
+// Exercise cold rpcd reads separately from in-process reuse. A record
+// belongs to one stable binary and must be private, bounded and intact.
+{
+	const binary = { ...metadata(), uid: 0, mode: 0o755, ctime: 100, mtime: 99 };
+	const directory = { type: 'directory', uid: 0, gid: 0, mode: 0o700 };
+	const file = { ...metadata(), uid: 0, gid: 0, mode: 0o600, nlink: 1 };
+	let record, onRead;
+	const api = {
+		...sandbox, version_cache: null, time: () => 101, sha256: digest,
+		sprintf: (_fmt, value) => JSON.stringify(value),
+		lstat(path) {
+			if (path === api.CORE_BINARY) return { ...binary };
+			if (path === api.VERSION_CACHE_DIR) return { ...directory };
+			assert.equal(path, api.VERSION_CACHE_FILE);
+			return { ...file };
+		},
+		readfile(path, limit) {
+			assert.equal(path, api.VERSION_CACHE_FILE);
+			assert.equal(limit, record.length + 1);
+			if (onRead) onRead();
+			return record;
+		},
+	};
+	vm.runInNewContext(functions, api);
+	const key = api.version_key();
+	assert.ok(key);
+	record = digest(key + '\ncore') + '\ncore';
+	file.size = record.length;
+	for (const [ object, overrides ] of [
+		[ directory, { uid: 1, mode: 0o755, type: 'link' } ],
+		[ file, { type: 'link', uid: 1, gid: 1, mode: 0o644, nlink: 2, size: 1024 } ],
+		[ binary, { type: 'link', uid: 1, mode: 0o777, ctime: 101 } ],
+	]) {
+		for (const [ field, value ] of Object.entries(overrides)) {
+			const old = object[field];
+			object[field] = value;
+			if (object === binary) assert.equal(api.version_key(), null);
+			else assert.equal(api.load_version_record(key), null);
+			object[field] = old;
+		}
+	}
+	for (const object of [ file, binary ]) {
+		onRead = () => object.inode++;
+		assert.equal(api.load_version_record(key), null, 'replacement during read');
+		object.inode--;
+	}
+	onRead = null;
+	assert.equal(api.load_version_record(key), 'core');
+	binary.inode++;
+	assert.equal(api.load_version_record(api.version_key()), null, 'same size and mtime, new inode');
 }
 
 // Poll reuse is restricted to a healthy, unchanged, recent result. It
@@ -466,7 +522,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	});
 	function overview(expected, poll = true, pid = 23) {
 		const before = fixture.probeCalls.length;
-		const result = sandbox.overview({ running: true, pid, poll,
+		const result = sandbox.overview({ running: true, pid, poll, config_file: fixture.configFile,
 			work_dir: fixture.active ? sandbox.MEMORY_WORK_DIRECTORY : fixture.workDir });
 		assert.equal(fixture.probeCalls.length - before, expected);
 		sandbox.overview_cache = result._poll;
@@ -481,8 +537,14 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	assert.equal(sandbox.overview_cache.config.dns_port, 53335);
 	stamp += 15;
 	overview(1);
-	tickAge = 36;
-	overview(1);
+	fixture.probeFailure = 'exit';
+	for (tickAge of [ 36, -1, NaN ]) {
+		assert.equal(overview(1).querylog_paused, true, 'bad heartbeat survives lock contention');
+		assert.equal(sandbox.overview_cache, undefined);
+	}
+	tickAge = 35;
+	assert.equal(overview(1).querylog_paused, undefined);
+	fixture.probeFailure = null;
 	tickAge = 0;
 	overview(1);
 	overview(1, false);
@@ -512,10 +574,16 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	assert.ok(overview(1, true, 24).querylog_paused);
 	assert.ok(overview(1, true, 24).querylog_paused);
 	fixture.short = true;
-	sandbox.overview({ running: true, pid: 24, started: [ stamp - 1, 0 ] });
+	const command = { running: true, pid: 24, config_file: fixture.configFile, work_dir: sandbox.MEMORY_WORK_DIRECTORY };
+	sandbox.overview({ ...command, started: [ stamp - 1, 0 ] });
 	const probes = fixture.probeCalls.length;
-	sandbox.overview({ running: true, pid: 24, started: [ stamp - 2, 0 ] });
+	sandbox.overview({ ...command, started: [ stamp - 2, 0 ] });
 	assert.equal(fixture.probeCalls.length, probes, 'never start a probe after its time budget');
+	const wrong = sandbox.overview({ ...command, config_file: '/etc/Other/AdGuardHome.yaml' });
+	assert.equal(wrong.status.memory_active, false);
+	assert.equal(wrong.status.active_work_dir, null);
+	assert.equal(wrong.config.web, null);
+	assert.equal(wrong.status.dns_integration, 'unknown');
 	fixture.short = false;
 	Object.assign(sandbox, saved, { overview_cache: null });
 	reset();

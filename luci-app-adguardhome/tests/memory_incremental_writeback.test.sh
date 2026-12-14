@@ -3,6 +3,7 @@ set -eu
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 . "$script_dir/lib/function-body.sh"
 for name in memory_copy_live_data_locked memory_walk_data memory_verify_running_mount \
+	ram_paths_compatible memory_paths_verified \
 	memory_collect_old_rules; do
 	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" "$name")"
 done
@@ -17,6 +18,7 @@ ADGUARD_UID=853 ADGUARD_GID=853
 source="$MEMORY_WORK_DIR/data"
 target="$MEMORY_BACKING_WORK_DIR/data"
 mkdir -p "$source/nested dir/empty" "$target" "$temporary/bin"
+printf 'statistics:\n  dir_path: ""\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 printf 'same\n' >"$source/unchanged"
 printf 'new!\n' >"$source/changed"
 printf 'old!\n' >"$target/changed"
@@ -407,8 +409,8 @@ done
 # Escaped/encoded YAML references and missing configuration fail closed.
 printf 'old\n' >"$source/filters/400.txt.old"
 printf 'url: "\\x34\\x30\\x30.txt.old"\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
-memory_copy_stopped_data_locked
-[ -f "$source/filters/400.txt.old" ] && [ -f "$target/filters/400.txt.old" ]
+if memory_copy_stopped_data_locked; then exit 1; fi
+[ -f "$source/filters/400.txt.old" ] && [ ! -e "$target/filters/400.txt.old" ]
 
 # Only decimal list IDs count. Ports, comments, percentages in unrelated
 # fields and longer IDs must not protect a deleted short ID.
@@ -439,13 +441,25 @@ for reference in '0x1e240' '*alias' '123456.0'; do
 done
 printf 'old\n' >"$source/filters/400.txt.old"
 printf 'filters:\n  - id: 10\n    url: "\\x34\\x30\\x30.txt.old"\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
-memory_copy_stopped_data_locked
+printf 'disk\n' >"$target/filters/400.txt.old"
+if memory_copy_stopped_data_locked; then exit 1; fi
 [ -f "$source/filters/400.txt.old" ]
-[ -f "$target/filters/400.txt.old" ]
+[ "$(cat "$target/filters/400.txt.old")" = disk ]
 rm "$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
-memory_copy_stopped_data_locked
+if memory_copy_stopped_data_locked; then exit 1; fi
 [ -f "$source/filters/400.txt.old" ]
-[ -f "$target/filters/400.txt.old" ]
+[ "$(cat "$target/filters/400.txt.old")" = disk ]
+
+# The same guard must protect writes before rsync, not just stale-file
+# pruning after a stopped checkpoint. Both databases must remain untouched.
+printf 'disk-stats\n' >"$target/stats.db"
+printf 'ram-stats\n' >"$source/stats.db"
+for value in "dir_path: $target" "<<: {dir_path: $target}"; do
+	printf 'statistics:\n  %s\n' "$value" >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
+	if memory_copy_live_data_locked || memory_copy_stopped_data_locked; then exit 1; fi
+	[ "$(cat "$target/stats.db")" = disk-stats ] && [ "$(cat "$source/stats.db")" = ram-stats ]
+done
+printf 'statistics:\n  dir_path: ""\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 
 # Type conflicts fail without deleting disk data or nesting the wrong file.
 mkdir "$target/conflict"

@@ -2,6 +2,7 @@
 
 set -eu
 memory_verify_running_mount() { :; }
+memory_paths_verified() { :; }
 querylog_guard() { :; }
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"

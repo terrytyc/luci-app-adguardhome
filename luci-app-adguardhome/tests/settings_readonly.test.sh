@@ -81,6 +81,56 @@ TEST_WORK=/active-old/
 TEST_CONFIG=/active-old/AdGuardHome.yaml
 read_settings
 [ "$work_dir:$config_file" = /active-old:/active-old/AdGuardHome.yaml ]
+# Only a verified running writer can turn a retained generation into an
+# active path. None of these reads may create or remove a mismatch marker.
+(
+	MEMORY_RUNTIME_DIR="$temporary/ram"
+	MEMORY_WORK_DIR="$MEMORY_RUNTIME_DIR/work"
+	MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
+	mkdir "$MEMORY_RUNTIME_DIR"
+	marker="$MEMORY_RUNTIME_DIR/mount-mismatch"
+	pids="$temporary/pids"
+	official_pid() {
+		[ "$scenario" != stopped ] || return 1
+		if [ "$scenario" = replaced ] && [ -s "$pids" ]; then
+			printf '124\n'
+		else
+			printf '123\n'
+		fi
+		printf 'read\n' >>"$pids"
+	}
+	official_core_pids() {
+		[ "$scenario" != unowned ] && [ "$1" = 123 ] || return 1
+		OFFICIAL_SOCKET_PIDS=' 456'
+	}
+	official_memory_data_mount_visible() {
+		[ "$1" = 123 ] && [ "$OFFICIAL_SOCKET_PIDS" = ' 456' ] || return 1
+		case "$scenario" in
+			unknown) return 1 ;;
+			mismatch) return 2 ;;
+		esac
+	}
+	scenario=healthy
+	result="$(memory_status)"
+	[ "$result" = "$(printf 'requested=0\nactive=1\npersistent_work_dir=/active-old\nactive_work_dir=%s\nactive_data_dir=%s\nactive_config_file=/active-old/AdGuardHome.yaml\nbacking_work_dir=/active-old\n' \
+		"$MEMORY_WORK_DIR" "$MEMORY_DATA_DIR")" ]
+	for scenario in stopped unowned unknown mismatch replaced marked dangling changed; do
+		: >"$pids"
+		case "$scenario" in
+			marked) : >"$marker" ;;
+			dangling) ln -s missing "$marker" ;;
+			changed) TEST_WORK=/persistent; TEST_CONFIG=/persistent/AdGuardHome.yaml ;;
+		esac
+		rc=0
+		result="$(memory_status)" || rc=$?
+		[ "$rc" = 1 ] && [ "$result" = "$(printf 'requested=0\nactive=invalid\npersistent_work_dir=%s\n' "${TEST_WORK%/}")" ] || exit 1
+		case "$scenario" in
+			marked) [ -f "$marker" ]; rm "$marker" ;;
+			dangling) [ -L "$marker" ]; rm "$marker" ;;
+			*) [ ! -e "$marker" ] && [ ! -L "$marker" ] || exit 1 ;;
+		esac
+	done
+)
 TEST_WORK=/persistent
 if read_settings; then
 	printf 'a mixed old/new path pair was accepted\n' >&2

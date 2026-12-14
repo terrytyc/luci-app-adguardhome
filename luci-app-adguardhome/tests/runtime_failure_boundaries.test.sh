@@ -231,6 +231,7 @@ done
 	wait_for_core_stopped() { printf 'wait\n' >>"$events"; }
 	memory_copy_stopped_data_locked() { printf 'copy\n' >>"$events"; return 1; }
 	memory_verify_running_mount() { :; }
+	memory_paths_verified() { :; }
 	resume_yaml_runtime() { printf 'resume:%s\n' "$1" >>"$events"; }
 	log_error() { printf 'error:%s\n' "$*" >>"$events"; }
 	if orchestrate_core_locked; then

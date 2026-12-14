@@ -213,6 +213,7 @@ exec 187>&-
 	load_settings() { echo settings >>"$events"; MEMORY_ACTIVE=1; }
 	clear_recorded_integration_locked() { :; }
 	memory_verify_running_mount() { :; }
+	memory_paths_verified() { :; }
 	OFFICIAL_SERVICE=stop_fixture_core
 	stop_fixture_core() { echo "$1" >>"$events"; }
 	wait_for_core_stopped() { :; }

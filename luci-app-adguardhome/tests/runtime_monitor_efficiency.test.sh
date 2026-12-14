@@ -5,6 +5,7 @@ if ! (eval 'exec 1000<&0 && exec 1000<&-') 2>/dev/null; then
 fi
 set -eu
 memory_verify_running_mount() { :; }
+memory_paths_verified() { :; }
 querylog_guard() { :; }
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"

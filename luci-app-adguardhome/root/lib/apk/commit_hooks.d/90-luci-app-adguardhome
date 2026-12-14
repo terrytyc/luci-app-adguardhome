@@ -5,11 +5,13 @@
 [ -x /etc/init.d/AdGuardHome ] || exit 0
 case "$1" in pre-commit|post-commit) ;; *) exit 0 ;; esac
 
-# APK passes only the phase to commit hooks. Recognize an explicit deletion
-# in the direct APK parent's NUL-delimited arguments, never a substring or
-# the arguments of an unrelated update. Unknown transactions use prerm.
-explicit_plugin_removal() {
-	local arg command="" skip=0
+# APK passes the phase, not the solver's package list. Recognize the direct
+# parent's operation and package operands, not substrings in paths or options.
+# The official package starts its lowercase service from persistent UCI during
+# post-upgrade. A RAM writer must finish *before* that script can run.
+apk_operation() {
+	local arg command="" skip=0 operands=0 operation="" options=1 depends=0 plugin=0
+	APK_OPERATION=""
 	[ -r "/proc/$PPID/cmdline" ] || return 1
 	while IFS= read -r -d '' arg; do
 		if [ -z "$command" ]; then
@@ -17,16 +19,35 @@ explicit_plugin_removal() {
 			continue
 		fi
 		if [ "$skip" = 1 ]; then skip=0; continue; fi
-		case "$arg" in
-			-X|--repository|--repositories-file|--root|-p|--keys-dir|--cache-dir|--arch|--timeout|--wait|-W) skip=1 ;;
-			--simulate|-s) return 1 ;;
-			-*) ;;
-			del) command=del ;;
-			luci-app-adguardhome|luci-app-adguardhome@*) [ "$command" = del ] && return 0; return 1 ;;
-			*) [ "$command" = del ] || return 1 ;;
+		if [ "$options" = 1 ]; then
+			case "$arg" in
+				--) options=0; continue ;;
+				-X|--repository|--repositories-file|--root|-p|--keys-dir|--cache-dir|--arch|--timeout|--wait|-W|--virtual|-t|--cache-max-age|--progress-fd)
+					skip=1; continue ;;
+				--simulate|-s) return 1 ;;
+				--depends|-d|-d[ru]*|-r*d*|-u*d*) depends=1; continue ;;
+				-*) continue ;;
+			esac
+		fi
+		if [ "$command" = apk ]; then
+			case "$arg" in del|add|upgrade|fix) command="$arg" ;; *) return 1 ;; esac
+			continue
+		fi
+		operands=1
+		case "$command:$arg" in
+			del:luci-app-adguardhome|del:luci-app-adguardhome@*) operation=remove ;;
+			del:*) ;;
+			fix:luci-app-adguardhome|fix:luci-app-adguardhome@*|fix:luci-i18n-adguardhome-*) plugin=1 ;;
+			*:adguardhome|*:adguardhome[@=~\<\>]*|*:adguardhome.apk|*:*/adguardhome.apk|*:adguardhome-[0-9]*.apk|*:*/adguardhome-[0-9]*.apk)
+				operation=core ;;
 		esac
 	done <"/proc/$PPID/cmdline"
-	return 1
+	# An unqualified upgrade or repair may replace the core. Named upgrades
+	# of the LuCI packages alone use the normal RAM checkpoint handoff.
+	case "$command:$operands" in upgrade:0|fix:0) operation=core ;; esac
+	[ "$depends:$plugin" != 1:1 ] || operation=core
+	[ -n "$operation" ] || return 1
+	APK_OPERATION="$operation"
 }
 
 # Package pre-install/pre-upgrade failures do not stop APK extraction or its
@@ -44,7 +65,7 @@ fi
 
 # APK can retain the requested package because another world dependency
 # still needs it. Both phases then run under the same APK process.
-if explicit_plugin_removal; then set -- "$1" remove "$PPID"; fi
+if apk_operation; then set -- "$1" "$APK_OPERATION" "$PPID"; fi
 
 if ! /etc/init.d/AdGuardHome apk_commit "$@"; then
 	logger -t AdGuardHome "APK $1 service check failed; inspect the AdGuard Home service"

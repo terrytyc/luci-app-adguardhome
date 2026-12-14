@@ -59,6 +59,7 @@ OFFICIAL_SERVICE=fake_service
 wait_for_core_stopped() { [ "$CORE_RUNNING" = 0 ] && [ "$FAILURE" != wait ]; }
 memory_reconcile_requested_storage_locked() { :; }
 memory_verify_running_mount() { :; }
+memory_paths_verified() { :; }
 memory_deactivate_locked() {
 	record writeback
 	[ "$FAILURE" != writeback ] || return 1
