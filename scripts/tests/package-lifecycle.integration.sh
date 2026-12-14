@@ -98,6 +98,8 @@ for revision in 1 2 3 4 5; do
 	done
 	awk -f "$package/scripts/querylog-monitor.awk" "$payload/etc/init.d/AdGuardHome" \
 		> "$payload/usr/share/luci-app-adguardhome/querylog-monitor.sh"
+	awk -v coordinator=1 -f "$package/scripts/querylog-monitor.awk" "$payload/etc/init.d/AdGuardHome" \
+		> "$payload/usr/share/luci-app-adguardhome/monitor.sh"
 	printf '/etc/init.d/AdGuardHome\n/etc/uci-defaults/40_luci-AdGuardHome\n' > "$payload/lib/apk/packages/luci-app-adguardhome.list"
 	# Keep package networking out of the fixture; all DNS and HTTP checks use
 	# actual listening sockets in a private network namespace.

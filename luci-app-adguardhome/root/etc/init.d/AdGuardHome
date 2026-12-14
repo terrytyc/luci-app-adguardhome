@@ -389,7 +389,9 @@ validate_managed_work_dir_namespace() {
 		[ -n "$parent" ] || parent=/
 	done
 	[ -d "$parent" ] || return 1
-	parent="$(readlink -f "$parent")" || return 1
+	# validate_work_dir rejected dot components, redundant separators
+	# and all symlinks except the platform's /var -> /tmp.
+	case "$parent" in /var|/var/*) parent="$(readlink -f "$parent")" || return 1 ;; esac
 	filesystem="$(awk -v path="$parent" '
 		($2 == "/" || path == $2 || index(path, $2 "/") == 1) && length($2) >= longest {
 			longest = length($2); type = $3
@@ -800,27 +802,23 @@ memory_state_binds_persistent() {
 # packaged value 53335 is only present in the clean-install template; an
 # existing missing or invalid value must fail closed instead of being replaced.
 load_runtime_dns_port() {
-	local ports web_port directory snapshot
+	local ports web_port
 	if [ ! -f "$config_file" ] || [ -L "$config_file" ]; then
 		log_error "Config file is unavailable while reading the DNS port: ${config_file}"
 		return 1
 	fi
-	directory="$(mktemp -d /tmp/AdGuardHome-runtime.XXXXXX)" || return 1
-	snapshot="${directory}/AdGuardHome.yaml"
 	# The core atomically rewrites YAML at startup. Retry a replaced inode once;
-	# both attempts keep the same bounded capture and identity checks.
-	if ! snapshot_config_file "$config_file" "$snapshot" "" "" "" skip-hash &&
-	   ! snapshot_config_file "$config_file" "$snapshot" "" "" "" skip-hash; then
-		rm -rf "$directory"
-		log_error "Unable to take a safe YAML snapshot: ${config_file}"
-		return 1
+	# return 2 for an inconclusive read, distinct from an invalid configuration.
+	if ! ports="$(capture_root_file_bytes "$config_file" - 129)" &&
+	   ! ports="$(capture_root_file_bytes "$config_file" - 129)"; then
+		log_error "Unable to read the active YAML safely: ${config_file}"
+		return 2
 	fi
-	if ! ports="$(yaml_runtime_ports "$snapshot")"; then
-		rm -rf "$directory"
+	if [ "$ports" = invalid ]; then
 		log_error "Invalid or ambiguous dns.port in ${config_file}"
 		return 1
 	fi
-	rm -rf "$directory" || return 1
+	[ -n "$ports" ] || return 2
 	read -r dns_port web_port <<-EOF
 	$ports
 	EOF
@@ -838,11 +836,18 @@ load_runtime_dns_port() {
 # Read the same restricted block syntax on validation and during monitoring.
 # A zero-prefixed YAML integer can be octal to the core and decimal to awk.
 yaml_runtime_ports() {
-	awk '
+	LC_ALL=C awk -v expected="${2:-0}" '
+		# In streaming mode a successful read of invalid YAML must remain
+		# distinct from any nonzero producer/parser status under pipefail.
+		function invalid() {
+			if (expected) { print "invalid"; exit 0 }
+			exit 1
+		}
 		function port_number(s) {
 			if (s !~ /^[1-9][0-9]*$/ || length(s) > 5) return 0
 			return (s + 0 <= 65535 ? s + 0 : 0)
 		}
+		expected { bytes += length($0) + 1 }
 		/^[^[:space:]#][^:]*:/ {
 			section = ""
 			if ($0 ~ /^(dns|http|tls):[[:space:]]*($|#)/) {
@@ -882,13 +887,14 @@ yaml_runtime_ports() {
 			result[section] = value
 		}
 		END {
+			if (expected && bytes != expected + 1) exit 2
 			port = port_number(result["dns"])
 			if (unsafe || sections["tls"] > 1 || sections["http"] > 1 ||
-			    matches["http"] > 1 || sections["dns"] != 1 || matches["dns"] != 1 || !port) exit 1
+			    matches["http"] > 1 || sections["dns"] != 1 || matches["dns"] != 1 || !port) invalid()
 			web = 0
 			if (sections["http"] == 1 && matches["http"] == 1 && result["http"] ~ /:/) {
 				value = result["http"]; sub(/^.*:/, "", value)
-				if (value ~ /^0[0-9]/) exit 1
+				if (value ~ /^0[0-9]/) invalid()
 				web = port_number(value)
 			}
 			printf "%d %d\n", port, web
@@ -1916,7 +1922,18 @@ memory_verify_running_mount() (
 	official_memory_data_mount_visible "$supervisor" || visibility=$?
 	# A child can exit between the process snapshot and the mount check.
 	# Only a positively identified live mismatch survives this attempt.
-	case "$visibility" in 0) exit 0 ;; 2) ;; *) exit 1 ;; esac
+	case "$visibility" in
+		0)
+			# A core-side edit can replace the YAML without moving the writer.
+			# Refresh the stopped-copy proof only for that same verified writer.
+			if [ "${2:-}" = stop ] && [ -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ]; then
+				querylog_bind_runtime "" stop "$supervisor" ||
+					log_error "Unable to refresh log binding before stop; retaining previous checks"
+			fi
+			exit 0 ;;
+		2) ;;
+		*) exit 1 ;;
+	esac
 	memory_runtime_dir_valid && (umask 077; set -C; : >"$mismatch") || true
 	log_error "Official core is not using the RAM data mount; refusing to overwrite persistent data"
 	exit 1
@@ -1947,7 +1964,7 @@ memory_copy_live_data_locked() (
 	local backing_device backing_inode core_pid="" require_live="${1:-1}"
 	local QUERYLOG_SKIP_RELATIVE="" QUERYLOG_SKIP_CURRENT=0 skip_dir plan phase=online
 	local QUERYLOG_DELTA=""
-	local verified="" unchanged="" relative
+	local verified="" unchanged=""
 	[ "$MEMORY_ACTIVE" = 1 ] || exit 2
 	[ -n "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	memory_state_load light || exit 1
@@ -2083,12 +2100,9 @@ memory_copy_live_data_locked() (
 		[ -n "$core_pid" ] || exit 1
 		set -- "$@" "--exclude=/$QUERYLOG_DELTA"
 	fi
-	# Stream the anchored decimal names for stopped copies, so the number
-	# of exclusions does not expand the rsync command line.
-	[ -z "$AGH_OLD_IDS" ] || set -- "$@" --exclude-from=-
-	for relative in $unchanged; do
-		set -- "$@" "--exclude=/$relative"
-	done
+	# Both the stopped rule list and the online verification list contain
+	# only validated names. Do not expand large manifests on the command line.
+	[ -z "$AGH_OLD_IDS$unchanged" ] || set -- "$@" --exclude-from=-
 	[ -z "$core_pid" ] || [ "$(official_pid)" = "$core_pid" ] || exit 1
 	# Local rsync defaults to whole-file copies; both flags are required to
 	# reuse unchanged blocks without rewriting them into a temporary file.
@@ -2102,6 +2116,9 @@ memory_copy_live_data_locked() (
 	if [ -n "$AGH_OLD_IDS" ]; then
 		# shellcheck disable=SC2086
 		printf '/filters/%s.txt.old\n' $AGH_OLD_IDS | run_bounded 120 2 "$@" || exit 1
+	elif [ -n "$unchanged" ]; then
+		# shellcheck disable=SC2086
+		printf '/%s\n' $unchanged | run_bounded 120 2 "$@" || exit 1
 	else
 		run_bounded 120 2 "$@" || exit 1
 	fi
@@ -2311,25 +2328,35 @@ memory_prune_stopped_data_locked() (
 			target="$1"
 			source="$2"
 			shift 2
-			for path do
+			# Expand the current batch once. Reuse the positional
+			# parameters to group consecutive unlinks and rmdirs,
+			# preserving find -depth order and literal filenames.
+			batch=""
+			for path in "$@"; do
 				relative="${path#"$target"/}"
 				[ "$relative" != "$path" ] || exit 1
+				discard=0
 				case "$relative" in
 					filters/.[0-9]*.txt[0-9]*)
 						name="${relative#filters/.}"
 						id="${name%%.txt*}"; suffix="${name#*.txt}"
 						case "$id$suffix" in *[!0-9]*) ;; *)
-							if [ -f "$path" ]; then rm -f "$path" || exit 1; continue; fi ;;
+							[ ! -f "$path" ] || discard=1 ;;
 						esac
 						;;
 				esac
-				[ -e "$source/$relative" ] && continue
-				if [ -d "$path" ]; then
-					rmdir "$path"
-				else
-					rm -f "$path"
-				fi || exit 1
+				[ "$discard" = 1 ] || [ ! -e "$source/$relative" ] || continue
+				next=rm
+				[ ! -d "$path" ] || next=rmdir
+				if [ "$batch" != "$next" ]; then
+					[ -z "$batch" ] || "$@" || exit 1
+					batch="$next"
+					set -- "$batch"
+					[ "$batch" != rm ] || set -- rm -f
+				fi
+				set -- "$@" "$path"
 			done
+			[ -z "$batch" ] || "$@" || exit 1
 		' -depth -mindepth 1 || exit 1
 	memory_state_load light || exit 1
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
@@ -3149,6 +3176,26 @@ trusted_root_file_source() {
 	[ "$protected_ancestor" = 1 ]
 }
 
+# This producer runs in the left side of a pipeline. The only child reading
+# the held regular file is dd, so a hard deadline can use its exit status
+# directly, without run_bounded's writable /tmp marker or a grace period.
+runtime_yaml_stream() {
+	local child="" watchdog="" rc=0
+	[ -x /usr/bin/setsid ] || return 1
+	trap 'querylog_kill_group "$watchdog"; [ -z "$child" ] || kill -KILL "$child" 2>/dev/null; exit 1' HUP INT QUIT TERM
+	/bin/dd if=/proc/self/fd/8 bs=4096 count=129 </dev/null 2>/dev/null &
+	child=$!
+	/usr/bin/setsid /bin/sh -c 'sleep 5; kill -KILL "$1"' AGHYamlDeadline "$child" \
+		8<&- </dev/null >/dev/null 2>&1 &
+	watchdog=$!
+	wait "$child" 2>/dev/null || rc=$?
+	child=""
+	querylog_kill_group "$watchdog"
+	wait "$watchdog" 2>/dev/null || true
+	trap - HUP INT QUIT TERM
+	[ "$rc" = 0 ] && printf '\n'
+}
+
 capture_root_file_bytes() {
 	local source="$1" target="$2" blocks="$3"
 	trusted_root_file_source "$source" || return 1
@@ -3156,7 +3203,7 @@ capture_root_file_bytes() {
 		exec 8<"$source" || exit 1
 		[ -f /proc/self/fd/8 ] || exit 1
 		fd_metadata="$(LC_ALL=C ls -ldnL /proc/self/fd/8 2>/dev/null)" || exit 1
-		read -r fd_mode fd_links fd_owner fd_group fd_remainder <<-EOF
+		read -r fd_mode fd_links fd_owner fd_group fd_size fd_remainder <<-EOF
 		$fd_metadata
 		EOF
 		case "$fd_mode" in -*) ;; *) exit 1 ;; esac
@@ -3165,8 +3212,23 @@ capture_root_file_bytes() {
 			[ "$fd_owner" = 0 ] || exit 1
 		fi
 		[ ! -L "$source" ] && [ /proc/self/fd/8 -ef "$source" ] || exit 1
-		run_bounded 5 1 /bin/dd if=/proc/self/fd/8 \
-			bs=4096 count="$blocks" of="$target" 2>/dev/null || exit 1
+		if [ "$target" = - ]; then
+			# Only the active YAML reader may use the pipe. Keep its byte
+			# bound and both identity checks without a second YAML in /tmp.
+			[ "$source" = "$config_file" ] && [ "$blocks" = 129 ] || exit 1
+			case "$fd_size" in ''|*[!0-9]*) exit 1 ;; esac
+			if [ "$fd_size" -gt 0 ] && [ "$fd_size" -le "$MAX_YAML_SIZE" ]; then
+				# An extra LF makes awk count the exact bytes even without
+				# a final newline. Reject short reads and concurrent growth.
+				set -o pipefail
+				runtime_yaml_stream | yaml_runtime_ports - "$fd_size" || exit 1
+			else
+				printf 'invalid\n'
+			fi
+		else
+			run_bounded 5 1 /bin/dd if=/proc/self/fd/8 \
+				bs=4096 count="$blocks" of="$target" 2>/dev/null || exit 1
+		fi
 		[ ! -L "$source" ] && [ /proc/self/fd/8 -ef "$source" ] || exit 1
 		trusted_root_file_source "$source"
 	)
@@ -3618,6 +3680,13 @@ memory_restore_official_persistent_paths() {
 	[ "$MEMORY_ACTIVE" = 1 ] || return 0
 	backing="${MEMORY_BACKING_WORK_DIR%/}"
 	[ -n "$backing" ] && memory_state_binds_persistent "$backing" || return 1
+	# A pending edit never authorizes a commit. The read-only stop path
+	# already validated the saved paths, and must leave them unchanged.
+	if [ "${MEMORY_STOP_COMMITTED:-0}" = 1 ]; then
+		[ "$persistent_work_dir" = "$backing" ] &&
+			[ "$persistent_config_file" = "$backing/AdGuardHome.yaml" ]
+		return
+	fi
 	memory_commit_official_persistent_paths "$backing"
 }
 
@@ -4068,6 +4137,7 @@ load_dnsmasq_section() {
 	DNSMASQ_CLEANUP_SECTION=""
 	config_load dhcp || return 1
 	config_foreach remember_first_dnsmasq dnsmasq
+	DNSMASQ_FIRST="$DNSMASQ_SECTION"
 	if [ "$DNSMASQ_COUNT" = 0 ]; then
 		# An administrator may have removed the last instance. Never forget
 		# its recovery marker on a failed config read or a still-live daemon.
@@ -4127,20 +4197,22 @@ dnsmasq_listener_port() {
 # resolver. A jailed dnsmasq is a child of the PID advertised by procd.
 # Match TCP and UDP on the same address, including interface-only binds.
 dnsmasq_frontend_listening() (
-	local supervisor pid inodes wanted
+	local supervisor pid inodes selector
 	dnsmasq_listener_port || exit 1
 	case "$DNSMASQ_SECTION" in ''|*[!A-Za-z0-9_]*) exit 1 ;; esac
+	selector="@.dnsmasq.instances['$DNSMASQ_SECTION'].pid"
+	[ "${1:-}" != sole ] || selector='@.dnsmasq.instances[*].pid'
 	supervisor="$(ubus -t 2 -S call service list '{"name":"dnsmasq"}' 2>/dev/null |
-		jsonfilter -e "@.dnsmasq.instances['$DNSMASQ_SECTION'].pid" 2>/dev/null)" || exit 1
+		jsonfilter -e "$selector" 2>/dev/null)" || exit 1
 	case "$supervisor" in ''|*[!0-9]*) exit 1 ;; esac
-	wanted="$(printf '%04X' "$DNSMASQ_PORT")" || exit 1
 	for pid in $(pidof dnsmasq 2>/dev/null); do
 		[ "/proc/$pid/exe" -ef /usr/sbin/dnsmasq ] || continue
 		pid_is_supervised_descendant "$pid" "$supervisor" || continue
 		inodes="$(socket_inodes "$pid")" || continue
 		set -- /proc/net/udp /proc/net/tcp
 		[ ! -r /proc/net/udp6 ] || set -- "$@" /proc/net/udp6 /proc/net/tcp6
-		awk -v port="$wanted" -v owned=" ${inodes#* } " '
+		awk -v port="$DNSMASQ_PORT" -v owned=" ${inodes#* } " '
+			BEGIN { port=sprintf("%04X",port) }
 			$4 == "07" || $4 == "0A" {
 				if (substr($2, length($2)-3) != port || !index(owned, " " $10 " ")) next
 				if (FILENAME ~ /udp6?$/ && $4 == "07") udp[$2]=1
@@ -4162,6 +4234,69 @@ dnsmasq_takeover_is_safe() {
 	if [ "$GENERIC_SERVER_FOUND" != 0 ]; then
 		log_error "dnsmasq already has a generic upstream; refusing AdGuard Home takeover"
 		return 1
+	fi
+}
+
+# procd accepts a restart before dnsmasq has bound its sockets. Only a
+# socket pair owned by this configured instance completes a DNS handoff.
+wait_for_dnsmasq_frontend() {
+	local DNSMASQ_SECTION="${1:-${DNSMASQ_SECTION:-}}" attempts=5
+	[ "${RELOAD_SERVICES:-1}" != 0 ] || return 0
+	while ! dnsmasq_frontend_listening; do
+		[ "$attempts" -gt 0 ] || {
+			log_error "dnsmasq did not bind its configured TCP and UDP DNS listeners"
+			return 1
+		}
+		sleep 1 || return 1
+		attempts=$((attempts - 1))
+	done
+}
+
+# A deliberate stop removes the procd instance. A temporary crash leaves
+# its registration in place until respawn. Never start a stopped resolver
+# merely to restore its on-disk configuration.
+dnsmasq_withdraw_policy() {
+	local services section="$DNSMASQ_SECTION" noresolv
+	local previous_instance=named registrations
+	DNSMASQ_RELOAD=skip
+	[ "${RELOAD_SERVICES:-1}" != 0 ] && [ "$DNSMASQ_COUNT" != 0 ] || return 0
+	services="$(ubus -t 2 -S call service list '{"name":"dnsmasq"}' 2>/dev/null)" || return 1
+	case "$services" in
+		'{}'|*'"dnsmasq"'*) ;;
+		*) return 1 ;;
+	esac
+	# On retry the previous attempt may already have removed the section
+	# token. A sole registered instance is still safe to verify.
+	if [ -z "$section" ] && [ "$DNSMASQ_COUNT" = 1 ]; then section="$DNSMASQ_FIRST"; fi
+	if [ -z "$section" ]; then
+		case "$services" in *'"running":'*) DNSMASQ_RELOAD=reload ;; esac
+		return 0
+	fi
+	case "$section" in *[!A-Za-z0-9_]*) return 1 ;; esac
+	if ! printf '%s\n' "$services" | jsonfilter -e "@.dnsmasq.instances['$section'].running" >/dev/null 2>&1; then
+		# A committed rename need not have reached procd yet. Only skip a
+		# stopped service. A unique old registration can be checked before
+		# restarting under the new name, but never guess among instances.
+		case "$services" in
+			*'"running":'*) ;;
+			*) dnsmasq_instances_absent; return ;;
+		esac
+		[ "$DNSMASQ_COUNT" = 1 ] || return 1
+		registrations="$(printf '%s\n' "$services" |
+			jsonfilter -e '@.dnsmasq.instances[*].running' 2>/dev/null)" || return 1
+		case "$registrations" in true|false) previous_instance=sole ;; *) return 1 ;; esac
+	fi
+	DNSMASQ_RELOAD=reload
+	DNSMASQ_CHECK_SECTION="$section"
+	DNSMASQ_SECTION="$section" dnsmasq_listener_port || return 0
+	DNSMASQ_RELOAD=verify
+	[ -n "$DNSMASQ_SECTION" ] && [ -n "$1" ] || return 0
+	config_get noresolv "$DNSMASQ_SECTION" noresolv
+	[ "$noresolv" = 1 ] || return 0
+	DNSMASQ_CLEANUP_FOUND=0
+	dnsmasq_server_foreach "$DNSMASQ_SECTION" mark_managed_dnsmasq_upstream || return 1
+	if [ "$DNSMASQ_CLEANUP_FOUND" = 1 ] && dnsmasq_frontend_listening "$previous_instance"; then
+		DNSMASQ_ROLLBACK=1
 	fi
 }
 
@@ -4230,11 +4365,16 @@ restore_dnsmasq_config() {
 # A crashed instance remains registered while procd waits five seconds to
 # respawn it. An explicit stop removes the instance. Debounce only when
 # there is an owned DNS path to withdraw, then check the live service again.
-pending_dns_core_absent() {
-	local wait_seconds=2 state
+core_respawn_pending() {
+	local state
 	state="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
 		jsonfilter -e '@.adguardhome.instances.adguardhome.running' 2>/dev/null)" || state=""
-	[ "$state" != false ] || wait_seconds=6
+	[ "$state" = false ]
+}
+
+pending_dns_core_absent() {
+	local wait_seconds=2
+	core_respawn_pending && wait_seconds=6
 	sleep "$wait_seconds" || return 1
 	! official_running
 }
@@ -4243,7 +4383,9 @@ clear_managed_dnsmasq_upstream() {
 	local managed_port upstream previous_present previous_value="" owner=""
 	local plugin_revision dhcp_revision section="${PLUGIN_CONFIG}.${PLUGIN_SECTION}"
 	local defer_marker="${1:-}" committed
-	if [ "$defer_marker" = pending ]; then
+	local DNSMASQ_RELOAD=reload DNSMASQ_CHECK_SECTION="" DNSMASQ_ROLLBACK=0
+	case "$defer_marker" in ''|pending|stopping) ;; *) return 1 ;; esac
+	if [ -n "$defer_marker" ]; then
 		# Absolute UCI tuples read the committed file, never the user's CLI
 		# delta. Leave the marker intact until that delta is resolved.
 		committed="$UCI_CONFIG_DIRECTORY/$PLUGIN_CONFIG"
@@ -4258,7 +4400,7 @@ clear_managed_dnsmasq_upstream() {
 		log_error "Invalid managed dnsmasq upstream port '${managed_port}'"
 		return 1
 	}
-	if [ "$defer_marker" = pending ]; then
+	if [ -n "$defer_marker" ]; then
 		plugin_revision="$(yaml_file_hash "$committed")" || return 1
 	else
 		plugin_revision="$(dns_config_revision "$PLUGIN_CONFIG")" || return 1
@@ -4284,15 +4426,16 @@ clear_managed_dnsmasq_upstream() {
 			return 1
 			;;
 	esac
-	if [ "$defer_marker" = pending ]; then
+	if [ -n "$defer_marker" ]; then
 		[ -n "$owner" ] && [ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
 		# Subsequent monitor passes must not restart a restored dnsmasq.
 		[ -n "$DNSMASQ_SECTION" ] || return 0
-		pending_dns_core_absent || return 0
+		[ "$defer_marker" != pending ] || pending_dns_core_absent || return 0
 		[ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
 	else
 		dns_revision_matches "$PLUGIN_CONFIG" "$plugin_revision" || return 1
 	fi
+	dnsmasq_withdraw_policy "$owner" || return 1
 	if [ -n "$DNSMASQ_SECTION" ]; then
 		dns_edit_config dhcp "$dhcp_revision" restore_dnsmasq_config \
 			"$upstream" "$previous_present" "$previous_value" "$owner" || return 1
@@ -4304,9 +4447,24 @@ clear_managed_dnsmasq_upstream() {
 		dnsmasq_restored_state_matches "$upstream" "$previous_present" \
 			"$previous_value" || return 1
 	fi
-	[ "${DNSMASQ_COUNT:-1}" = 0 ] || reload_service_if_present /etc/init.d/dnsmasq restart || return 1
+	if [ "$DNSMASQ_RELOAD" != skip ]; then
+		if ! reload_service_if_present /etc/init.d/dnsmasq restart ||
+		   { [ "$DNSMASQ_RELOAD" = verify ] && ! wait_for_dnsmasq_frontend "$DNSMASQ_CHECK_SECTION"; }; then
+			# Keep the durable marker and the live core. If this was a
+			# working, owned route, put it back only on unchanged inputs.
+			if [ "$DNSMASQ_ROLLBACK" = 1 ] && [ "$defer_marker" != pending ] &&
+			   [ "$(yaml_file_hash "$UCI_CONFIG_DIRECTORY/$PLUGIN_CONFIG")" = "$plugin_revision" ] &&
+			   dns_port="$managed_port" redirect_mode=dnsmasq-upstream OFFICIAL_SOCKET_SNAPSHOT_READY=0 dns_port_listening; then
+				dns_edit_config dhcp "$dhcp_revision" write_dnsmasq_upstream "$upstream" "$owner" &&
+					memory_durability_barrier && dns_revision_matches dhcp "$DNS_APPLIED_REVISION" &&
+					reload_service_if_present /etc/init.d/dnsmasq restart && wait_for_dnsmasq_frontend ||
+					log_error "Unable to restore the previous dnsmasq upstream after withdrawal failed"
+			fi
+			return 1
+		fi
+	fi
 	dns_revision_matches dhcp "$dhcp_revision" || return 1
-	[ "$defer_marker" != pending ] || return 0
+	[ -z "$defer_marker" ] || return 0
 	clear_dnsmasq_recovery_marker "$plugin_revision"
 }
 
@@ -4358,6 +4516,7 @@ set_dnsmasq_upstream() {
 	fi
 	dhcp_revision="$DNS_APPLIED_REVISION"
 	if ! reload_service_if_present /etc/init.d/dnsmasq restart ||
+	   ! wait_for_dnsmasq_frontend ||
 	   ! dns_revision_matches dhcp "$dhcp_revision" ||
 	   ! dns_revision_matches "$PLUGIN_CONFIG" "$plugin_revision"; then
 		clear_managed_dnsmasq_upstream || true
@@ -4620,9 +4779,9 @@ install_check() (
 		failure='unable to read a valid DNS port from the active YAML'
 	elif ! official_socket_snapshot; then
 		failure='the supervised core has no owned sockets'
-	elif [ -n "${NORMALIZER_RUNTIME_DIR:-}" ] && [ -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ] &&
-	     ! querylog_writer_current; then
-		failure='query log protection is paused after the core was replaced'
+	elif [ -n "${NORMALIZER_RUNTIME_DIR:-}" ] &&
+	     { ! querylog_writer_current || [ -e "$NORMALIZER_RUNTIME_DIR/querylog-paused" ]; }; then
+		failure='query log protection is paused; check the running instance and log directory'
 	else
 		OFFICIAL_SOCKET_SNAPSHOT_READY=1
 		if ! dns_port_listening; then
@@ -4674,7 +4833,8 @@ overview_status() (
 	[ "$https_port" = 0 ] || ! web_listening "$https_port" || https=1
 	[ "$http_port" = 0 ] || ! web_listening "$http_port" || http=1
 	printf 'integration=%s\nhttps=%s\nhttp=%s\n' "$integration" "$https" "$http"
-	if [ -n "${NORMALIZER_RUNTIME_DIR:-}" ] && ! querylog_writer_current; then
+	if [ -n "${NORMALIZER_RUNTIME_DIR:-}" ] &&
+	   { ! querylog_writer_current || [ -e "$NORMALIZER_RUNTIME_DIR/querylog-paused" ]; }; then
 		printf 'querylog=paused\n'
 	fi
 )
@@ -4759,7 +4919,7 @@ pid_is_supervised_descendant() {
 	return 1
 }
 
-# One listening check owns one short-lived snapshot, scoped by its subshell.
+# One listening check owns one short-lived snapshot, scoped by its caller.
 # Reuse the running service, authenticated core PIDs and their FD inodes across
 # UDP/TCP/IPv4/IPv6 checks; the next poll always rebuilds all of them.
 socket_inodes() {
@@ -4802,8 +4962,9 @@ official_core_pids() {
 }
 
 official_socket_snapshot() {
-	local supervisor result
+	local supervisor result table
 	OFFICIAL_SOCKET_INODES=" "
+	OFFICIAL_LISTENERS=""
 	supervisor="$(official_pid)"
 	official_core_pids "$supervisor" || return 1
 	# shellcheck disable=SC2086
@@ -4811,35 +4972,64 @@ official_socket_snapshot() {
 	case "$result" in "0100007F "*|"7F000001 "*) ;; *) return 1 ;; esac
 	OFFICIAL_LOOPBACK="${result%% *}"
 	OFFICIAL_SOCKET_INODES=" ${result#* } "
+	# The RAM bind check only needs the process identities above. A status
+	# request can also ask for two web ports in this same snapshot.
+	[ "${dns_port:-0}:${http_port:-0}:${https_port:-0}" != 0:0:0 ] || return 0
+	set --
+	for table in /proc/net/udp /proc/net/tcp /proc/net/udp6 /proc/net/tcp6; do
+		[ ! -r "$table" ] || set -- "$@" "$table"
+	done
+	[ "$#" -gt 0 ] || return 1
+	# Feed descriptors on stdin, not argv. One pass serves all four tables.
+	# Keep only distinct owned matches for these ports, never a table dump.
+	OFFICIAL_LISTENERS="$(awk -v dns="${dns_port:-0}" -v http="${http_port:-0}" \
+		-v https="${https_port:-0}" -v loopback="$OFFICIAL_LOOPBACK" '
+		BEGIN {
+			if (dns) ports[sprintf("%04X", dns)] = dns
+			if (http) ports[sprintf("%04X", http)] = http
+			if (https) ports[sprintf("%04X", https)] = https
+		}
+		NR == 1 {
+			for (i=1; i<=NF; i++) owned[$i]=1
+			next
+		}
+		FNR == 1 {
+			proto=FILENAME
+			sub(/^.*\//, "", proto)
+			state = proto ~ /^tcp/ ? "0A" : "07"
+			next
+		}
+		$4 == state && ($10 in owned) {
+			split($2, addr, ":")
+			port=toupper(addr[2])
+			if (!(port in ports)) next
+			address=toupper(addr[1])
+			if (proto ~ /6$/)
+				scope = address == "00000000000000000000000000000000" ? "wildcard" : "other"
+			else
+				scope = address == "00000000" ? "wildcard" : (address == loopback ? "loopback" : "other")
+			found[proto ":" ports[port] ":" scope]=1
+		}
+		END { for (key in found) printf " %s ", key }
+	' - "$@" <<-EOF
+	$OFFICIAL_SOCKET_INODES
+	EOF
+	)" || return 1
 }
 
-# A foreign listener must never trigger takeover.  Require an inode from the
-# current official snapshot and an address reachable by the integration mode.
+# A foreign listener must never trigger takeover. Each token came from a
+# matching owned inode, transport, address family, port and listener state.
 official_owns_socket() {
-	local table="$1" address_mode="$2" expected_state port_hex inode
-	[ -r "$table" ] || return 1
-	case "$table" in
-		/proc/net/tcp|/proc/net/tcp6) expected_state=0A ;;
-		/proc/net/udp|/proc/net/udp6) expected_state=07 ;;
+	local prefix=" ${1##*/}:${dns_port}:"
+	case "$2" in
+		any) case "$OFFICIAL_LISTENERS" in *"$prefix"*) return 0 ;; esac ;;
+		ipv4-loopback)
+			case "$OFFICIAL_LISTENERS" in *"${prefix}loopback "*) return 0 ;; esac
+			;;
+		ipv4-wildcard|ipv6-wildcard) ;;
 		*) return 1 ;;
 	esac
-	port_hex="$(printf '%04X' "$dns_port")" || return 1
-	for inode in $(awk -v wanted="$port_hex" -v mode="$address_mode" \
-		-v wanted_state="$expected_state" -v loopback="$OFFICIAL_LOOPBACK" '
-		NR > 1 {
-			split($2,a,":")
-			address=toupper(a[1])
-			if (toupper(a[2]) != wanted) next
-			if (toupper($4) != wanted_state) next
-			if (mode == "ipv4-loopback" &&
-			    address != "00000000" && address != loopback) next
-			if (mode == "ipv4-wildcard" && address != "00000000") next
-			if (mode == "ipv6-wildcard" &&
-			    address != "00000000000000000000000000000000") next
-			print $10
-		}' "$table"); do
-		case "$OFFICIAL_SOCKET_INODES" in *" ${inode} "*) return 0 ;; esac
-	done
+	case "$OFFICIAL_LISTENERS" in *"${prefix}wildcard "*) return 0 ;; esac
 	return 1
 }
 
@@ -4853,9 +5043,11 @@ official_owns_ipv4_reachable_socket() {
 	official_owns_socket "$ipv6_table" ipv6-wildcard
 }
 
-dns_port_listening() (
-	[ "${OFFICIAL_SOCKET_SNAPSHOT_READY:-0}" = 1 ] || official_socket_snapshot || exit 1
-	official_memory_data_mount_visible || exit 1
+dns_port_listening() {
+	local OFFICIAL_SOCKET_PIDS="${OFFICIAL_SOCKET_PIDS:-}" OFFICIAL_LISTENERS="${OFFICIAL_LISTENERS:-}"
+	local OFFICIAL_SOCKET_INODES OFFICIAL_LOOPBACK
+	[ "${OFFICIAL_SOCKET_SNAPSHOT_READY:-0}" = 1 ] || official_socket_snapshot || return 1
+	official_memory_data_mount_visible || return 1
 	if [ "$redirect_mode" = dnsmasq-upstream ]; then
 		# dnsmasq is configured with 127.0.0.1#port.  Require both UDP and
 		# TCP on an IPv4-reachable loopback/wildcard listener before
@@ -4875,30 +5067,32 @@ dns_port_listening() (
 			/proc/net/tcp /proc/net/tcp6 ipv4-wildcard
 		return
 	fi
-	(official_owns_socket /proc/net/udp any ||
-		official_owns_socket /proc/net/udp6 any) &&
-		(official_owns_socket /proc/net/tcp any ||
-		official_owns_socket /proc/net/tcp6 any)
-)
+	{ official_owns_socket /proc/net/udp any ||
+		official_owns_socket /proc/net/udp6 any; } &&
+		{ official_owns_socket /proc/net/tcp any ||
+		official_owns_socket /proc/net/tcp6 any; }
+}
 
-dns_ipv6_listening() (
-	[ "${OFFICIAL_SOCKET_SNAPSHOT_READY:-0}" = 1 ] || official_socket_snapshot || exit 1
+dns_ipv6_listening() {
+	local OFFICIAL_SOCKET_PIDS OFFICIAL_SOCKET_INODES OFFICIAL_LOOPBACK
+	local OFFICIAL_LISTENERS="${OFFICIAL_LISTENERS:-}"
+	[ "${OFFICIAL_SOCKET_SNAPSHOT_READY:-0}" = 1 ] || official_socket_snapshot || return 1
 	# family=any redirects both UDP and TCP to every local IPv6 address.
 	official_owns_socket /proc/net/udp6 ipv6-wildcard &&
 		official_owns_socket /proc/net/tcp6 ipv6-wildcard
-)
+}
 
-web_listening() (
-	local port="$1"
-	is_valid_port "$port" || return 1
-	[ "${OFFICIAL_SOCKET_SNAPSHOT_READY:-0}" = 1 ] || official_socket_snapshot || exit 1
-	dns_port="$port"
+web_listening() {
+	local dns_port="$1" OFFICIAL_SOCKET_PIDS OFFICIAL_SOCKET_INODES OFFICIAL_LOOPBACK
+	local OFFICIAL_LISTENERS="${OFFICIAL_LISTENERS:-}"
+	is_valid_port "$dns_port" || return 1
+	[ "${OFFICIAL_SOCKET_SNAPSHOT_READY:-0}" = 1 ] || official_socket_snapshot || return 1
 	if official_owns_socket /proc/net/tcp any ||
 	   official_owns_socket /proc/net/tcp6 any; then
 		return 0
 	fi
 	return 1
-)
+}
 
 wait_for_core_ready() {
 	local expected_port="$1" expected_mode="$2" expected_work_dir="$3"
@@ -5060,7 +5254,7 @@ rollback_yaml_update() {
 		return 1
 	clear_recorded_integration_locked >/dev/null 2>&1 || return 1
 	if official_running; then
-		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
+		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 		"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 		wait_for_core_stopped || return 1
 	fi
@@ -5660,7 +5854,7 @@ fail_safe_locked() {
 	local rc=0
 	clear_recorded_integration_locked || return 1
 	if [ -x "$OFFICIAL_SERVICE" ]; then
-		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
+		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 		"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || rc=1
 		wait_for_core_stopped >/dev/null 2>&1 || rc=1
 	fi
@@ -5721,6 +5915,9 @@ memory_deactivate_locked() {
 	previous_work_dir="$old_backing"
 	work_dir="$persistent_work_dir"
 	config_file="$persistent_config_file"
+	# The next regular start reconciles the jail entry. Do not commit or
+	# revert any staged plugin options while retiring an existing mount.
+	[ "${MEMORY_STOP_COMMITTED:-0}" != 1 ] || return 0
 	# Only an enabled start needs a new YAML for TLS access. Stopping must not
 	# initialize or validate the newly selected workdir.
 	[ "$service_enabled" != 1 ] || [ "$old_backing" = "$persistent_work_dir" ] ||
@@ -5738,7 +5935,7 @@ memory_reconcile_requested_storage_locked() {
 	     [ "$MEMORY_BACKING_WORK_DIR" != "$persistent_work_dir" ]; }; then
 		clear_recorded_integration_locked || return 1
 		if official_running; then
-			[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
+			[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 			"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 			wait_for_core_stopped || return 1
 		fi
@@ -5843,17 +6040,33 @@ querylog_load_binding() {
 
 querylog_bind_runtime() (
 	local record="$NORMALIZER_RUNTIME_DIR/querylog-runtime" process pid supervisor signature temporary
-	local QUERYLOG_PROCESS OFFICIAL_SOCKET_PIDS="" metadata baseline="${1:-}"
-	[ "$QUERYLOG_START_PATH" != unverified ] || exit 1
-	supervisor="$(official_pid)" && official_core_pids "$supervisor" || exit 1
+	local QUERYLOG_PROCESS metadata baseline="${1:-}" expected="" previous="" revision=""
+	if [ "${2:-}" = stop ]; then
+		# Reuse the supervisor and exact jail already authenticated by the
+		# caller. Never transfer permission to a different PID or directory.
+		supervisor="$3"
+		work_dir="$MEMORY_BACKING_WORK_DIR"
+		root_private_directory "$NORMALIZER_RUNTIME_DIR" && root_private_file "$record" || exit 1
+		{
+			IFS='|' read -r expected previous &&
+				IFS='|' read -r revision baseline
+		} <"$record" || exit 1
+		[ -n "$expected" ] && [ -n "$previous" ] && [ -n "$revision" ] || exit 1
+		QUERYLOG_START_PATH="${previous##*|}"
+	else
+		[ "$QUERYLOG_START_PATH" != unverified ] || exit 1
+		supervisor="$(official_pid)" && official_core_pids "$supervisor" || exit 1
+	fi
 	set -- $OFFICIAL_SOCKET_PIDS
 	[ "$#" = 1 ] || exit 1
 	pid="$1"
 	querylog_process_identity "$pid" || exit 1
 	process="$QUERYLOG_PROCESS"
+	[ -z "$expected" ] || [ "$process" = "$expected" ] || exit 1
 	metadata="$(querylog_guard record "$work_dir")" || exit 1
 	signature="${metadata%%$'\n'*}"
 	[ "$signature" != "$metadata" ] || exit 1
+	[ -z "$previous" ] || [ "$signature" = "$previous" ] || exit 1
 	[ "${signature##*|}" = "$QUERYLOG_START_PATH" ] &&
 		[ "$work_dir" -ef "/proc/$pid/root$work_dir" ] &&
 		[ "$work_dir/data" -ef "/proc/$pid/root$work_dir/data" ] &&
@@ -5861,6 +6074,7 @@ querylog_bind_runtime() (
 		[ "$QUERYLOG_START_PATH" -ef "/proc/$pid/root$QUERYLOG_START_PATH" ] || exit 1
 	querylog_process_identity "$pid" && [ "$process" = "$QUERYLOG_PROCESS" ] &&
 		[ "$(official_pid)" = "$supervisor" ] || exit 1
+	[ -z "$revision" ] || [ "$revision" != "${metadata#*$'\n'}" ] || exit 0
 	root_private_directory "$NORMALIZER_RUNTIME_DIR" || exit 1
 	[ ! -e "$record" ] && [ ! -L "$record" ] || root_private_file "$record" || exit 1
 	temporary="$(mktemp "$NORMALIZER_RUNTIME_DIR/.querylog-runtime.XXXXXX")" || exit 1
@@ -5869,6 +6083,8 @@ querylog_bind_runtime() (
 		rm -f "$temporary"
 		exit 1
 	fi
+	[ -z "$expected" ] || exit 0
+	[ ! -e "$NORMALIZER_RUNTIME_DIR/querylog-paused" ] || rm -f "$NORMALIZER_RUNTIME_DIR/querylog-paused"
 	# The final scan and its plan run concurrently. Keep one spare inode
 	# beside the root-owned record for the second marker after log cleanup.
 	if [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
@@ -5896,7 +6112,9 @@ querylog_reconcile_writer() (
 	# A matching file alone cannot prove what an out-of-band restart read.
 	# Reject later edits, then take a fresh controlled startup boundary.
 	current="$(querylog_guard respawn "$work_dir" "${QUERYLOG_PROCESS#*:}")" || exit 1
-	[ "$current" = "$signature" ] && [ "$(core_runtime_fingerprint)" = "$baseline" ] &&
+	[ "$current" = "$signature" ] &&
+		{ [ "$(core_runtime_fingerprint)" = "$baseline" ] ||
+		  [ "$(core_runtime_fingerprint previous-protection)" = "$baseline" ]; } &&
 		[ "$(official_pid)" = "$supervisor" ] || exit 1
 	if [ "$redirect_mode" = dnsmasq-upstream ]; then
 		load_dnsmasq_section && dnsmasq_frontend_listening || exit 1
@@ -5927,11 +6145,41 @@ querylog_kill_group() {
 	kill -KILL "-$1" 2>/dev/null || kill -KILL "$1" 2>/dev/null || true
 }
 
+querylog_live_record() {
+	# One read-only probe replaces the process-wide pidof scan, two
+	# permission lookups and the executable lookup on every guard tick.
+	# The record is short, root-private and deliberately never cached.
+	/usr/bin/ucode -e '
+		import { lstat, readfile, readlink } from "fs";
+		let dir = ARGV[0], file = dir + "/querylog-runtime";
+		let d = lstat(dir);
+		if (d?.type != "directory" || d.uid || d.gid || d.mode != 0o700) exit(3);
+		let f = lstat(file);
+		if (f?.type != "file" || f.uid || f.gid || f.mode != 0o600 ||
+		    f.nlink != 1 || !f.size || f.size > 8192) exit(3);
+		let record = readfile(file, 8193);
+		if (!record || length(record) != f.size) exit(3);
+		let line = split(record, "\n")[0];
+		let id = match(line, /^([1-9][0-9]*):[0-9]+\|./);
+		if (!id) exit(3);
+		let exe = readlink("/proc/" + id[1] + "/exe");
+		if (exe != ARGV[1] && exe != ARGV[1] + " (deleted)") exit(3);
+		print(line);
+	' "$NORMALIZER_RUNTIME_DIR" "$CORE_BINARY"
+}
+
 querylog_guard() (
 	local child="" watchdog="" rc=0 close_fds
 	local AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML=""
 	case "$1" in
-		live) querylog_load_binding "$3" || AGH_QUERYLOG_BINDING=unverified ;;
+		live)
+			if [ -n "${4:-}" ]; then
+				querylog_process_identity "$3" && [ "$QUERYLOG_PROCESS" = "${4%%|*}" ] || exit 3
+				AGH_QUERYLOG_BINDING="${4#*|}"
+				set -- "$1" "$2" "$3"
+			else
+				querylog_load_binding "$3" || AGH_QUERYLOG_BINDING=unverified
+			fi ;;
 		save|backing|stopped|ram|disk) querylog_load_binding || AGH_QUERYLOG_BINDING=unverified ;;
 	esac
 	export AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML
@@ -6072,10 +6320,14 @@ querylog_recover_stopped() (
 querylog_check_running() {
 	# A committed edit may still be waiting for reload, or its reload may
 	# have failed. Bind cleanup to one running instance and its actual jail.
-	local instance work="" supervisor command argument pid root OFFICIAL_SOCKET_PIDS=""
+	local instance work="" supervisor command argument pid root OFFICIAL_SOCKET_PIDS="" record=""
 	instance="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
 		jsonfilter -e '@.adguardhome.instances[@.running=true].pid' \
-			-e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null)" || return 0
+			-e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null)" || {
+		# During startup the monitor can precede the first procd instance.
+		[ ! -e "${NORMALIZER_RUNTIME_DIR:-}/querylog-runtime" ] && return 0
+		return 1
+	}
 	[ -n "$instance" ] || return 0
 	# jsonfilter emits all PIDs first, then one argument per line. A second
 	# running instance cannot pass the executable check on line two.
@@ -6092,14 +6344,26 @@ querylog_check_running() {
 	EOF
 	[ -n "$work" ] || return 1
 	validate_managed_work_dir_namespace "$work" || return 1
-	validate_work_dir_mount_dependency "$work" || return 1
-	official_core_pids "$supervisor" || return 1
+	if [ "${QUERYLOG_MONITOR_TICK:-}" != 1 ] || [ -e /etc/config/fstab ] || [ -L /etc/config/fstab ]; then
+		validate_work_dir_mount_dependency "$work" || return 1
+	fi
+	if [ "${QUERYLOG_MONITOR_TICK:-}" = 1 ]; then
+		record="$(querylog_live_record)" || return 3
+		QUERYLOG_TICK_RECORD="$record"
+		pid="${record%%:*}"
+		[ -d "/proc/$pid/fd" ] && pid_is_supervised_descendant "$pid" "$supervisor" || return 3
+		OFFICIAL_SOCKET_PIDS="$pid"
+	else
+		official_core_pids "$supervisor" || return 1
+	fi
 	for pid in $OFFICIAL_SOCKET_PIDS; do
 		root="/proc/$pid/root$work"
 		[ "$root" -ef "$work" ] && [ "$root/data" -ef "$work/data" ] &&
 			[ "$root/AdGuardHome.yaml" -ef "$work/AdGuardHome.yaml" ] || return 1
 	done
-	if [ "${1:-}" = live ]; then
+	if [ -n "$record" ]; then
+		querylog_guard live "$work" "$pid" "$record"
+	elif [ "${1:-}" = live ]; then
 		querylog_guard live "$work" "$pid"
 	elif [ "$work/data" -ef "$MEMORY_DATA_DIR" ]; then
 		memory_state_load light && [ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$work" ] &&
@@ -6137,11 +6401,24 @@ querylog_before_writeback() {
 	log_error "Continuing RAM write-back without refilling reclaimed query logs"
 }
 
+# Re-enter the normal settings parser without the pending CLI overlay. Only
+# an authenticated, still-selected RAM generation may use this fallback.
+memory_read_committed_active() {
+	[ -f "${MEMORY_STATE_FILE:-}" ] &&
+		load_settings "${1:-light}" 1 committed &&
+		[ "$MEMORY_ACTIVE" = 1 ] && [ "$memory_requested" = 1 ] &&
+		[ "$service_enabled" = 1 ] &&
+		[ "$MEMORY_BACKING_WORK_DIR" = "$persistent_work_dir" ] &&
+		validate_work_dir_mount_dependency "$persistent_work_dir"
+}
+
 # Return 2 when RAM mode is no longer eligible for the requested live copy.
 memory_writeback_locked_command() {
 	local current_revision scheduled_previous=""
 	# The copy boundary performs one full scan; settings only need identity here.
-	load_settings light || return 1
+	load_settings light || {
+		[ "$?" = 2 ] && memory_read_committed_active || return 1
+	}
 	if [ -n "${1:-}" ]; then
 		current_revision="$(settings_current_revision)" || return 1
 		[ "$current_revision" = "$1" ] || return 2
@@ -6245,7 +6522,7 @@ prepare_wrapper_locked() {
 	fi
 	if [ "$service_enabled" != 1 ]; then
 		clear_recorded_integration_locked || return 1
-		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
+		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 		"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 		wait_for_core_stopped || return 1
 		if [ "$MEMORY_ACTIVE" = 1 ]; then
@@ -6355,7 +6632,10 @@ settings_update_locked() {
 		log_error "Unable to prove that the previous AdGuard Home settings were restored"
 		return 2
 	fi
+	# Applying settings is also the explicit recovery action for an
+	# unverified log directory, even if the YAML and core PID are unchanged.
 	if [ "$fast_apply" = 1 ] &&
+	   [ ! -e "$NORMALIZER_RUNTIME_DIR/querylog-paused" ] && querylog_writer_current &&
 	   { [ "$settings_unchanged" = 1 ] || load_settings light; } &&
 	   load_runtime_dns_port && core_runtime_matches && official_socket_snapshot &&
 	   OFFICIAL_SOCKET_SNAPSHOT_READY=1 && dns_port_listening &&
@@ -6480,7 +6760,7 @@ orchestrate_core_locked() {
 	"$OFFICIAL_SERVICE" disable >/dev/null 2>&1 || return 1
 	clear_recorded_integration_locked || return 1
 	# Delete even a stopped official instance and its pending trigger rules.
-	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
+	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 	"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 	wait_for_core_stopped || return 1
 	# A coordinated reload/restart reaches this stopped-core boundary.  Directly
@@ -6575,7 +6855,7 @@ reconcile_core_locked() {
 	if [ "$service_enabled" != 1 ]; then
 		clear_recorded_integration_locked || return 1
 		if official_running; then
-			[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
+			[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 			"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 			wait_for_core_stopped || return 1
 		fi
@@ -6596,21 +6876,48 @@ reconcile_core_locked() {
 		fi
 		return 0
 	fi
-	if ! load_runtime_dns_port; then
+	load_runtime_dns_port || {
+		if [ "$?" = 2 ]; then
+			# A read failure cannot authorize a new route. Retain only an
+			# existing, owned route to the original live TCP+UDP listener.
+			case "$redirect_mode" in
+				dnsmasq-upstream)
+					dns_port="$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_UPSTREAM}")" || dns_port=""
+					;;
+				redirect)
+					dns_port="$(uci -q get "firewall.${FIREWALL_SECTION}.dest_port")" || dns_port=""
+					;;
+				*) dns_port="" ;;
+			esac
+			case "$dns_port" in 0*|53) dns_port="" ;; esac
+			if is_valid_port "$dns_port" && official_socket_snapshot &&
+			   OFFICIAL_SOCKET_SNAPSHOT_READY=1 dns_port_listening &&
+			   OFFICIAL_SOCKET_SNAPSHOT_READY=1 integration_matches_desired; then
+				return 1
+			fi
+			if [ "${1:-}" != retried ] && core_respawn_pending; then
+				sleep 6 || return 1
+				reconcile_core_locked retried
+				return
+			fi
+		fi
 		clear_recorded_integration_locked || return 1
 		return 0
-	fi
-	if ! official_socket_snapshot; then
-		clear_recorded_integration_locked || return 1
-		return 0
-	fi
+	}
 	# Only the following read-only checks share this round's owned socket set.
 	# Reset before any wait, restart or integration change.
-	OFFICIAL_SOCKET_SNAPSHOT_READY=1
-	if ! dns_port_listening; then
+	if ! official_socket_snapshot || ! OFFICIAL_SOCKET_SNAPSHOT_READY=1 dns_port_listening; then
+		# Keep the owned route during procd's short respawn window. Start
+		# this pass over just once with a fresh settings and socket snapshot.
+		if [ "${1:-}" != retried ] && core_respawn_pending; then
+			sleep 6 || return 1
+			reconcile_core_locked retried
+			return
+		fi
 		clear_recorded_integration_locked || return 1
 		return 0
 	fi
+	OFFICIAL_SOCKET_SNAPSHOT_READY=1
 	if integration_matches_desired; then
 		# The active YAML is always the persistent file, including RAM-data mode.
 		if [ -n "${NORMALIZER_RUNTIME_DIR:-}" ] && [ -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ] &&
@@ -6625,7 +6932,13 @@ reconcile_core_locked() {
 		clear_recorded_integration_locked >/dev/null 2>&1 || true
 		return 1
 	}
-	apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir"
+	apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir" || return 1
+	if [ -n "${NORMALIZER_RUNTIME_DIR:-}" ] && [ -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ] &&
+	   ! querylog_writer_current; then
+		ADGUARDHOME_LOG_SILENT=0 querylog_reconcile_writer
+		return
+	fi
+	return 0
 }
 
 do_redirect_locked() {
@@ -6697,6 +7010,7 @@ apk_reconcile_locked() {
 
 apk_commit() {
 	local phase="${1:-}" current previous changed=0 temporary
+	local transaction="${3:-}" resume=""
 	local snapshot="${NORMALIZER_RUNTIME_DIR}/apk-core-before"
 	case "$phase" in pre-commit|post-commit) ;; *) return 1 ;; esac
 	if [ ! -e "$NORMALIZER_RUNTIME_DIR" ] && [ ! -L "$NORMALIZER_RUNTIME_DIR" ]; then
@@ -6710,8 +7024,15 @@ apk_commit() {
 	if [ "$phase" = pre-commit ]; then
 		# This volatile snapshot is replaced on every transaction, including
 		# after interruption. Never hold a lock across an APK transaction.
+		if [ "${2:-}" = remove ]; then
+			case "$transaction" in ''|0*|*[!0-9]*) return 1 ;; esac
+			if official_running && coordinator_present; then
+				resume="restore:$transaction"
+			fi
+		fi
 		temporary="$(mktemp "${NORMALIZER_RUNTIME_DIR}/.apk-core.XXXXXX")" || return 1
-		if ! printf '%s\n' "$current" >"$temporary" ||
+		if ! { [ -z "$resume" ] || printf '%s\n' "$resume"; } >"$temporary" ||
+		   ! printf '%s\n' "$current" >>"$temporary" ||
 		   ! mv -f "$temporary" "$snapshot"; then
 			rm -f "$temporary"
 			return 1
@@ -6730,7 +7051,17 @@ apk_commit() {
 	fi
 	if [ -f "$snapshot" ]; then
 		previous="$(cat "$snapshot")" || return 1
+		case "$previous" in
+			restore:*)
+				{ IFS= read -r resume && previous="$(cat)"; } <"$snapshot" || return 1
+				;;
+		esac
 		[ "$previous" = "$current" ] || changed=1
+		# The installed hook survived the removal. Resume only a core that
+		# this transaction actually pre-stopped, subject to enabled below.
+		if [ "${2:-}" = remove ] && [ "$resume" = "restore:$transaction" ]; then
+			changed=1
+		fi
 	fi
 	# Also check enabled=0 with no monitor, and first installation where this
 	# hook did not exist at pre-commit. Do not recursively invoke apk here.
@@ -6783,11 +7114,39 @@ service_triggers() {
 	json_close_array
 }
 
-# This is the only process supervised by the compatibility wrapper.  It never
-# launches or adopts the core; it merely reconciles DNS takeover with the state
-# reported by the official lowercase procd service.
+# Hold both ends of a private FIFO and unlink it immediately. The timed read
+# blocks ash without another sleeping process. Fall back if /tmp is full.
+monitor_timer_open() {
+	local fifo="$NORMALIZER_RUNTIME_DIR/.timer-$$"
+	root_private_directory "$NORMALIZER_RUNTIME_DIR" || return 1
+	mkfifo -m 600 "$fifo" 2>/dev/null || return 1
+	exec 185<>"$fifo"
+	rm -f "$fifo" || return 1
+	MONITOR_TIMER_READY=1
+}
+
+monitor_wait() {
+	local delay="$1" start end rest ignored
+	if [ "$MONITOR_TIMER_READY" = 1 ]; then
+		read -r start rest </proc/uptime || start=0
+		IFS= read -r -t "$delay" ignored <&185 || true
+		read -r end rest </proc/uptime || end=0
+		# Never spin on a missing read option or a closed descriptor.
+		[ $((${end%%.*} - ${start%%.*})) -ge "$delay" ] && return 0
+		MONITOR_TIMER_READY=0
+	fi
+	sleep "$delay" &
+	MONITOR_SLEEP_PID=$!
+	wait "$MONITOR_SLEEP_PID" || true
+	MONITOR_SLEEP_PID=""
+}
+
 monitor_terminate() {
 	trap - TERM INT
+	if [ -n "${MONITOR_SLEEP_PID:-}" ]; then
+		kill "$MONITOR_SLEEP_PID" 2>/dev/null || true
+		wait "$MONITOR_SLEEP_PID" 2>/dev/null || true
+	fi
 	# rc.common/procd may replace an instance without calling stop_service().
 	# Cleanup here could therefore race the replacement's freshly applied DNS
 	# integration.  Coordinated stop always cleans through stop_wrapper_locked.
@@ -6797,14 +7156,30 @@ monitor_terminate() {
 querylog_monitor() {
 	# A separate procd instance must never wait on rc.common, the integration
 	# lock, DNS reconciliation or rsync. Only inspect the live core's logs.
-	local failed=0 rc
+	local failed=0 rc MONITOR_TIMER_READY=0 MONITOR_SLEEP_PID=""
+	local QUERYLOG_MONITOR_TICK=1 QUERYLOG_TICK_RECORD current
+	local paused="$NORMALIZER_RUNTIME_DIR/querylog-paused"
 	exec 1000>&-
 	trap monitor_terminate TERM INT
+	monitor_timer_open || true
 	while :; do
+		QUERYLOG_TICK_RECORD=""
 		if querylog_check_running live; then
+			[ ! -e "$paused" ] || { root_private_directory "$NORMALIZER_RUNTIME_DIR" && rm -f "$paused"; }
 			failed=0
 		else
 			rc=$?
+			# Presence alone is sufficient. A zero-length marker works even
+			# with no data blocks left. Only write on a status transition.
+			if [ ! -e "$paused" ] && root_private_directory "$NORMALIZER_RUNTIME_DIR"; then
+				current=""
+				[ ! -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ] ||
+					IFS= read -r current <"$NORMALIZER_RUNTIME_DIR/querylog-runtime" || current=""
+				# Avoid overwriting a newer writer's successful rebind.
+				if [ "$QUERYLOG_TICK_RECORD" = "$current" ] || [ -z "$QUERYLOG_TICK_RECORD" ]; then
+					(umask 077; set -C; : >"$paused") 2>/dev/null || true
+				fi
+			fi
 			if [ "$failed" != "$rc" ]; then
 				if [ "$rc" = 3 ]; then
 					log_error "Query log path or process is unverified; reload AdGuard Home to restore space protection"
@@ -6814,8 +7189,7 @@ querylog_monitor() {
 				failed="$rc"
 			fi
 		fi
-		sleep 15 &
-		wait $!
+		monitor_wait 15
 	done
 }
 
@@ -6827,7 +7201,7 @@ monitor_interval_locked() {
 	# subshell.  A DNS-only reconciliation failure must not reset a valid RAM
 	# deadline; failed settings/RAM loading leaves this local flag unset.
 	ADGUARDHOME_LOG_SILENT=1 reconcile_core_locked >/dev/null || true
-	if [ "$MONITOR_SETTINGS_BUSY" = 1 ]; then
+	if [ "$MONITOR_SETTINGS_BUSY" = 1 ] && ! memory_read_committed_active; then
 		printf 'busy\n'
 		return 0
 	fi
@@ -6849,6 +7223,7 @@ monitor_interval_locked() {
 }
 
 monitor() {
+	local MONITOR_TIMER_READY=0 MONITOR_SLEEP_PID=""
 	local interval last_interval="" interval_seconds=0
 	local last_verified="" verified
 	local now=0 next_writeback=0 writeback_rc=0
@@ -6858,6 +7233,7 @@ monitor() {
 	# forever behind the monitor instance.
 	exec 1000>&-
 	trap monitor_terminate TERM INT
+	monitor_timer_open || true
 	while :; do
 		interval="$(run_locked monitor_interval_locked)" || interval=busy
 		if [ "$interval" = busy ]; then
@@ -6905,8 +7281,7 @@ monitor() {
 				fi
 			fi
 		fi
-		sleep "$MONITOR_INTERVAL" &
-		wait $!
+		monitor_wait "$MONITOR_INTERVAL"
 	done
 }
 
@@ -6929,7 +7304,7 @@ declare_monitor_instance() {
 		if [ "$command" = querylog_monitor ]; then
 			procd_set_param command /bin/sh /usr/share/luci-app-adguardhome/querylog-monitor.sh
 		else
-			procd_set_param command "$initscript" "$command"
+			procd_set_param command /bin/sh /usr/share/luci-app-adguardhome/monitor.sh
 		fi
 		procd_set_param stdout 1
 		procd_set_param stderr 1
@@ -7016,7 +7391,7 @@ service_started() {
 }
 
 stop_wrapper_locked() {
-	local shutdown_mode="$1" settings_rc=0 package
+	local shutdown_mode="$1" settings_rc=0 package MEMORY_STOP_COMMITTED=0 dns_rc=0
 	if [ "${APK_SCRIPT:-}" = pre-deinstall ]; then
 		for package in "$PLUGIN_CONFIG" dhcp firewall; do
 			uci_guard_no_delta "$package" || return 1
@@ -7028,8 +7403,27 @@ stop_wrapper_locked() {
 	[ "$shutdown_mode" = 1 ] && RELOAD_SERVICES=0
 	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_prepare_stop || return 1
 	load_settings || settings_rc=$?
-	clear_recorded_integration_locked || return 1
-	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
+	if [ "$settings_rc" = 2 ]; then
+		memory_read_committed_active full || {
+			log_error "Pending settings prevent authentication of the active RAM data"
+			return 1
+		}
+		MEMORY_STOP_COMMITTED=1
+		settings_rc=0
+		clear_managed_dnsmasq_upstream stopping && clear_firewall_redirect || dns_rc=1
+	else
+		clear_recorded_integration_locked || dns_rc=1
+	fi
+	if [ "$dns_rc" != 0 ]; then
+		# Keep the resolver alive if its owned route cannot be restored.
+		# Shutdown may continue anyway, so save the verified running data.
+		if [ "$shutdown_mode" = 1 ] && [ "$settings_rc" = 0 ] &&
+		   [ "${MEMORY_ACTIVE:-0}" = 1 ] && official_running; then
+			memory_copy_live_data_locked || log_error "Unable to save live RAM data before shutdown"
+		fi
+		return 1
+	fi
+	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 	if [ "$settings_rc" != 0 ]; then
 		[ ! -x "$OFFICIAL_SERVICE" ] || "$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || true
 		return 1

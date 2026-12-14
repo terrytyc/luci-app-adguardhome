@@ -7,7 +7,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/run-bounded.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.5.4
+PKG_VERSION:=3.6.0
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -108,6 +108,9 @@ define Build/Prepare/luci-app-adguardhome
 	awk -f $(ADGUARDHOME_SOURCE_DIR)scripts/querylog-monitor.awk \
 		$(PKG_BUILD_DIR)/root/etc/init.d/AdGuardHome \
 		>$(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/querylog-monitor.sh
+	awk -v coordinator=1 -f $(ADGUARDHOME_SOURCE_DIR)scripts/querylog-monitor.awk \
+		$(PKG_BUILD_DIR)/root/etc/init.d/AdGuardHome \
+		>$(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/monitor.sh
 	find $(PKG_BUILD_DIR)/root $(PKG_BUILD_DIR)/htdocs -type d -exec chmod 0755 {} +
 	find $(PKG_BUILD_DIR)/root $(PKG_BUILD_DIR)/htdocs -type f -exec chmod 0644 {} +
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/init.d/AdGuardHome

@@ -97,9 +97,28 @@ assert_events() {
 		record removal
 		return 1
 	}
-	if apk_commit pre-commit remove 2>"$test_tmp/removal-error"; then exit 1; fi
+	TEST_RUNNING=1
+	if apk_commit pre-commit remove 123 2>"$test_tmp/removal-error"; then exit 1; fi
 	assert_events removal
 	grep -q 'Removal blocked' "$test_tmp/removal-error"
+	# When the solver retains the package, the same transaction may resume
+	# only its own pre-stopped service. A stale marker must be ignored.
+	run_bounded() { TEST_RUNNING=0; }
+	TEST_ENABLED=1
+	for case_name in retained stopped different; do
+		reset_events
+		TEST_RUNNING=1 TEST_COORDINATOR='{}' transaction=123
+		[ "$case_name" != stopped ] || { TEST_RUNNING=0; TEST_COORDINATOR=""; }
+		[ "$case_name" != different ] || transaction=456
+		apk_commit pre-commit remove 123
+		TEST_COORDINATOR=""
+		apk_commit post-commit remove "$transaction"
+		if [ "$case_name" = retained ]; then
+			assert_events "$(printf 'locked:apk_reconcile_locked 1\nofficial:disable\norchestrate')"
+		else
+			assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
+		fi
+	done
 )
 
 # Upgrade, same-version reinstall and init-script-only replacement all count

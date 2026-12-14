@@ -143,7 +143,7 @@ procd_close_service
 TEST_ENABLED=1
 orchestrate_core_locked
 read_monitor_state
-expected="monitor|command $initscript monitor|stdout 1|stderr 1|respawn 3600 5 0|term_timeout 5"
+expected="monitor|command /bin/sh /usr/share/luci-app-adguardhome/monitor.sh|stdout 1|stderr 1|respawn 3600 5 0|term_timeout 5"
 expected="$expected;querylog_monitor|command /bin/sh /usr/share/luci-app-adguardhome/querylog-monitor.sh|stdout 1|stderr 1|respawn 3600 5 0|term_timeout 5"
 [ "$LIVE_DEFINITION" = "$expected" ]
 [ "$MONITOR_STARTS:$MONITOR_PID:$CORE_STARTS" = 1:1:1 ]

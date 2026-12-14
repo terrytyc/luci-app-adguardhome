@@ -15,6 +15,8 @@ const MAX_VERSION_LENGTH = 256;
 const MAX_CONFIG_LENGTH = 512 * 1024;
 const MAX_LOG_LENGTH = 512 * 1024;
 const active_reads = {};
+// Only the rpcd parent retains a sanitized status snapshot. No YAML or logs.
+let overview_cache = null;
 const MAX_READ_WAITERS = 16;
 const YAML_UPDATE_COMMAND = '/etc/init.d/AdGuardHome';
 const YAML_JOB_DIRECTORY = '/var/run/luci-app-adguardhome-yaml';
@@ -562,82 +564,103 @@ function requested_log_lines(value) {
 }
 
 function requested_log_source(value) {
-	return value == 'plugin' ? 'plugin' : 'core';
+	return value == 'both' || value == 'plugin' ? value : 'core';
 }
 
-function newest_first_log(output, source) {
-	let records = [];
-	for (let line in split(output, '\n'))
-		if (length(line))
-			push(records, line);
-
-	return {
-		log: join('\n', reverse(records)),
-		lines: length(records),
-		source,
-	};
+// The RPC deadline can kill only the ucode worker. Use a private process
+// group and expire the entire shell command before that deadline. Only
+// literal commands and validated overview arguments reach this helper.
+function bounded_reader(command, short) {
+	return popen(`exec /usr/bin/setsid /bin/sh -c '
+		exec 9>&1
+		{
+			${command} >&9
+			echo $?
+		} | {
+			if read -t ${short ? 1 : 2} status; then exit "$status"; fi
+			kill -KILL "-$$"
+			exit 1
+		}
+	'`, 'r');
 }
 
-function read_log(value, requested_source) {
-	let requested = requested_log_lines(value);
-	let source = requested_log_source(requested_source);
+// logread filters the original syslog message before adding the timestamp
+// and priority. Keep the most recent complete records independently, so a
+// verbose core cannot push plugin diagnostics out of the other result.
+function append_log_line(streams, line) {
+	let tag = match(line, /AdGuardHome([[]|:)/);
+	if (!tag)
+		return;
+	let stream = tag[1] == ':' ? streams.plugin : streams.core;
+	let bytes = length(line) + 1;
+	if (bytes > MAX_LOG_LENGTH)
+		return;
+	while (length(stream.rows) >= 500 || stream.bytes + bytes > MAX_LOG_LENGTH)
+		stream.bytes -= length(shift(stream.rows)) + 1;
+	push(stream.rows, line);
+	stream.bytes += bytes;
+}
+
+function read_logs() {
+	let streams = { core: { rows: [], bytes: 0 }, plugin: { rows: [], bytes: 0 } };
 	let pipe = null;
-	let output = null;
 	let status = -1;
-
 	try {
-		// ImmortalWrt 25.12.1's ucode popen() accepts a command string only.
-		// The source selects one of two fixed, anchored syslog-tag patterns and
-		// the line count has already been reduced to one of three decimal
-		// literals.  Filter before tailing because logread applies its own -l
-		// limit before -e.  `[[]` is the ERE-safe literal opening bracket.
-		let pattern = source == 'plugin' ? '^AdGuardHome:' : '^AdGuardHome[[]';
-		// The outer uloop deadline can kill only the ucode worker. Run the
-		// whole pipeline in its own session, with a shorter deadline on its
-		// exit status. FD 9 carries only the original bounded log output.
-		pipe = popen(`exec /usr/bin/setsid /bin/sh -c '
-			set -o pipefail
-			exec 9>&1
-			{
-				/sbin/logread -e "${pattern}" | /usr/bin/tail -n ${requested} | /usr/bin/tail -c ${MAX_LOG_LENGTH + 1} >&9
-				echo $?
-			} | {
-				if read -t 2 status; then exit "$status"; fi
-				kill -KILL "-$$"
-				exit 1
-			}
-		'`, 'r');
+		pipe = bounded_reader('/sbin/logread -e "^AdGuardHome[:[]"');
 		if (!pipe)
-			return { error: 'Unable to open the system log reader', source };
-
-		output = pipe.read(MAX_LOG_LENGTH + 1);
+			return { error: 'Unable to open the system log reader' };
+		let partial = '', skip = false;
+		while (true) {
+			let chunk = pipe.read(8192);
+			if (!chunk)
+				break;
+			let parts = split(chunk, '\n');
+			for (let i = 0; i < length(parts); i++) {
+				if (length(partial) + length(parts[i]) >= MAX_LOG_LENGTH)
+					skip = true;
+				if (!skip)
+					partial += parts[i];
+				if (i + 1 == length(parts))
+					break;
+				if (!skip && length(partial))
+					append_log_line(streams, partial);
+				partial = '';
+				skip = false;
+			}
+		}
+		if (!skip && length(partial))
+			append_log_line(streams, partial);
 		status = pipe.close();
 		pipe = null;
 	}
 	catch (error) {
 		if (pipe) {
-			try {
-				pipe.close();
-			}
-			catch (close_error) {
-				// Ignore cleanup errors; the read failure is returned below.
-			}
+			try { pipe.close(); }
+			catch (close_error) { }
 		}
-
-		return { error: 'Unable to read the system log', source };
+		return { error: 'Unable to read the system log' };
 	}
-
 	if (status != 0)
-		return { error: 'The system log reader exited unsuccessfully', source };
-	if (type(output) != 'string')
-		return { error: 'The system log reader returned invalid output', source };
+		return { error: 'The system log reader exited unsuccessfully' };
+	return { core: reverse(streams.core.rows), plugin: reverse(streams.plugin.rows) };
+}
 
-	if (length(output) > MAX_LOG_LENGTH) {
-		let newline = index(output, '\n');
-		output = substr(output, newline >= 0 ? newline + 1 : length(output) - MAX_LOG_LENGTH);
+function log_result(streams, source, lines) {
+	if (streams?.error || !streams)
+		return { source, error: streams?.error || 'Unable to read the system log' };
+	if (source == 'both') {
+		let core = log_result(streams, 'core', lines);
+		let plugin = log_result(streams, 'plugin', lines);
+		// Leave room for the ubus envelope when both streams approach
+		// 512 KiB. The client can fetch the second one on its own.
+		if (length(core.log) + length(plugin.log) > 2 * MAX_LOG_LENGTH - 4096)
+			plugin = { retry: true };
+		return { core, plugin };
 	}
-
-	return newest_first_log(output, source);
+	if (type(streams[source]) != 'array')
+		return { source, error: 'The system log reader returned invalid output' };
+	let rows = slice(streams[source], 0, lines);
+	return { log: join('\n', rows), lines: length(rows), source };
 }
 
 function random_token() {
@@ -1934,16 +1957,25 @@ function config_info(content) {
 	return result;
 }
 
-function probe_overview(config, redirect, running) {
+function probe_overview(config, redirect, running, started) {
+	// procd and YAML lookup share the outer 3 s deadline. Never launch a
+	// fresh two-second shell group with only a fraction of a second left.
+	let elapsed = 0;
+	if (started) {
+		let now = clock(true);
+		elapsed = (now[0] - started[0]) * 1000 + (now[1] - started[1]) / 1000000;
+		if (elapsed >= 1800)
+			return null;
+	}
 	let mode = match(redirect || '', /^(none|redirect|dnsmasq-upstream)$/)
 		? redirect : 'unknown';
 	let pipe = null;
 	try {
 		// Only validated integer ports and a fixed mode literal enter this
 		// command. One child shares its socket snapshot across all probes.
-		pipe = popen(`${YAML_UPDATE_COMMAND} overview_status ${config.dns_port || 0} ` +
+		pipe = bounded_reader(`${YAML_UPDATE_COMMAND} overview_status ${config.dns_port || 0} ` +
 			`${mode} ${running ? config.https?.port || 0 : 0} ` +
-			`${running ? config.http?.port || 0 : 0} 2>/dev/null`, 'r');
+			`${running ? config.http?.port || 0 : 0} 2>/dev/null`, elapsed >= 800);
 		if (!pipe)
 			return null;
 		let output = pipe.read(128);
@@ -1997,6 +2029,51 @@ function overview_generation(recover) {
 	return close_yaml_job_lock(lock) && recovered ? overview_generation(false) : null;
 }
 
+// Only a visible page's periodic poll can reuse a healthy probe. Recheck
+// procd, UCI, YAML, RAM mounts, monitor records and task generation on
+// every poll. Keep the fingerprint private and bounded in the rpcd parent.
+function overview_key(snapshot, generation, config, status, content) {
+	if (!snapshot?.pid || !status.running || !generation || !config.path || !content)
+		return null;
+	let inputs = [ snapshot.pid, generation, config.path, config.redirect,
+		status.memory_requested, status.memory_active, sha256(content) ];
+	for (let path in [ '/etc/config/adguardhome', '/etc/config/firewall', '/etc/config/dhcp',
+		'/tmp/.uci/adguardhome', '/tmp/.uci/firewall', '/tmp/.uci/dhcp',
+		'/var/run/luci-app-adguardhome/querylog-runtime',
+		'/var/run/luci-app-adguardhome/querylog-paused', config.path, config.work_dir + '/data' ]) {
+		let st = lstat(path);
+		push(inputs, st ? [ st.dev, st.inode, st.size, st.mtime, st.ctime ] : null);
+	}
+	if (config.redirect == 'dnsmasq-upstream') {
+		// A frontend can stop or be replaced independently of the core.
+		let conn = connect();
+		if (!conn)
+			return null;
+		let state = conn.call('service', 'list', { name: 'dnsmasq' });
+		conn.disconnect();
+		if (!state?.dnsmasq?.instances)
+			return null;
+		for (let instance in values(state.dnsmasq.instances))
+			push(inputs, [ instance.running, instance.pid ]);
+	}
+	return sha256(sprintf('%J', inputs));
+}
+
+function overview_cached(key) {
+	if (!key || overview_cache?.key != key)
+		return null;
+	let age = clock(true)[0] - overview_cache.at;
+	if (age < 0 || age >= 25)
+		return null;
+	let lock = open('/var/lock/AdGuardHome-integration.lock', 'r');
+	if (!lock)
+		return null;
+	let valid = lock.lock('sn') &&
+		same_inode(stat('/proc/self/fd/' + lock.fileno()), lstat('/var/lock/AdGuardHome-integration.lock'));
+	lock.close();
+	return valid ? overview_cache.probe : null;
+}
+
 function overview_info(snapshot) {
 	let result = {
 		status: { running: null, memory_requested: false, memory_active: false },
@@ -2008,15 +2085,20 @@ function overview_info(snapshot) {
 		result.status = service_status(configuration, snapshot);
 		let can_probe = generation != null &&
 			(result.status.running === true || configuration.redirect == 'none');
-		let config = config_info(read_yaml(configuration, false)?.content);
+		let content = read_yaml(configuration, false)?.content;
+		let config = config_info(content);
 		result.config.dns_port = config.dns_port;
 		result.status.dns_integration = 'unknown';
 		if (can_probe && (config.dns_port || config.https || config.http)) {
-			let probe = probe_overview(config, configuration.redirect,
-				result.status.running === true);
+			let key = overview_key(snapshot, generation, configuration, result.status, content);
+			let cached = snapshot?.poll ? overview_cached(key) : null;
+			let probe = cached || probe_overview(config, configuration.redirect,
+				result.status.running === true, snapshot?.started);
 			// The shell separately takes its integration read lock. Discard
 			// its result if any task started or finished during the probe.
 			if (probe && overview_generation(false) == generation) {
+				if (key && !probe.paused && (probe.integration == 'ready' || probe.integration == 'none'))
+					result._poll = cached ? overview_cache : { key, at: clock(true)[0], probe };
 				result.status.dns_integration = probe.integration;
 				if (probe.paused && result.status.running === true)
 					result.status.querylog_paused = true;
@@ -2090,11 +2172,50 @@ function worker_read(read, snapshot) {
 	return result;
 }
 
+// uloop.task reads a length-prefixed JSON message from a nonblocking
+// pipe. A large result can be discarded on a partial read. Keep each
+// frame, including its length and JSON envelope, below Linux PIPE_BUF.
+// Encoding individual chunks also preserves UTF-8 split across writes.
+function log_task(read, finish, no_input) {
+	let chunks = { core: [], plugin: [] };
+	return uloop.task(function(pipe) {
+		let result = worker_read(read);
+		if (!result || result.error)
+			return result;
+		let sizes = {};
+		for (let source in [ 'core', 'plugin' ]) {
+			let text = join('\n', result[source]);
+			delete result[source];
+			sizes[source] = length(text);
+			for (let i = 0; i < length(text); i += 2850)
+				if (!pipe.send({ source, chunk: b64enc(substr(text, i, 2850)) }))
+					return { error: 'Unable to read the system log' };
+		}
+		return { sizes };
+	}, function(frame) {
+		if (frame?.chunk) {
+			push(chunks[frame.source], b64dec(frame.chunk));
+			return;
+		}
+		if (!frame?.sizes)
+			return finish(frame);
+		let streams = {};
+		for (let source in [ 'core', 'plugin' ]) {
+			let text = join('', chunks[source]);
+			delete chunks[source];
+			if (length(text) != frame.sizes[source])
+				return finish({ error: 'Unable to read the system log' });
+			streams[source] = length(text) ? split(text, '\n') : [];
+		}
+		finish(streams);
+	}, no_input);
+}
+
 // Run slow probes outside rpcd's event loop. rpcd starts its own response
 // timer only after we return a deferred handle. Bound the child as well.
-function deferred_read(request, read, key) {
+function deferred_read(request, read, key, project) {
 	if (!request?.reply)
-		return read();
+		return project ? project(read()) : read();
 	// Coalesce only identical live reads. Each caller needs a separate
 	// rpcd deferred handle, but none needs a separate fork or YAML copy.
 	let waiting = active_reads[key];
@@ -2104,7 +2225,8 @@ function deferred_read(request, read, key) {
 	function reply(result) {
 		if (connection)
 			connection.disconnect();
-		request.reply(result || { error: 'AdGuard Home status is temporarily unavailable' });
+		let output = result || { error: 'AdGuard Home status is temporarily unavailable' };
+		request.reply(project ? project(output) : output);
 	}
 	let replies = [ reply ];
 	// OpenWrt 25.12 uloop closes the output pipe in task_clear() only
@@ -2117,6 +2239,11 @@ function deferred_read(request, read, key) {
 		if (timer)
 			timer.cancel();
 		delete active_reads[key];
+		if (key == 'overview') {
+			overview_cache = result?._poll;
+			if (overview_cache)
+				delete result._poll;
+		}
 		for (let send in replies) {
 			// One caller may have disconnected while the probe ran.
 			try { send(result); }
@@ -2126,13 +2253,15 @@ function deferred_read(request, read, key) {
 	if (!waiting && key == 'overview') {
 		// procd may be busy. Yield to rpcd even before the service lookup,
 		// then reuse its result in the worker rather than querying twice.
+		let started = clock(true);
 		connection = connect();
 		pending = connection?.defer('service', 'list', { name: SERVICE_NAME }, function(rc, state) {
 			if (replied)
 				return;
-			let running = rc || type(state) != 'object' ? null :
-				state?.[SERVICE_NAME]?.instances?.[INSTANCE_NAME]?.running === true;
-			child = uloop.task(() => worker_read(read, { running: running }), finish, no_input);
+			let instance = state?.[SERVICE_NAME]?.instances?.[INSTANCE_NAME];
+			let running = rc || type(state) != 'object' ? null : instance?.running === true;
+			let snapshot = { running, pid: instance?.pid, poll: request.args?.poll === true, started };
+			child = uloop.task(() => worker_read(read, snapshot), finish, no_input);
 		});
 	}
 	else {
@@ -2145,7 +2274,8 @@ function deferred_read(request, read, key) {
 			pending = connection?.defer('session', 'access', {}, function() {});
 		}
 		if (pending && !waiting)
-			child = uloop.task(() => worker_read(read), finish, no_input);
+			child = key == 'logs' ? log_task(read, finish, no_input) :
+				uloop.task(() => worker_read(read), finish, no_input);
 	}
 	if (!pending) {
 		if (connection)
@@ -2167,6 +2297,7 @@ function deferred_read(request, read, key) {
 
 const methods = {
 	get_overview: {
+		args: { poll: false },
 		call: function(request) {
 			return deferred_read(request, (snapshot) => overview_info(snapshot), 'overview');
 		},
@@ -2191,9 +2322,7 @@ const methods = {
 		call: function(request) {
 			let lines = requested_log_lines(request.args.lines);
 			let source = requested_log_source(request.args.source);
-			return deferred_read(request, function() {
-				return read_log(lines, source);
-			}, `log:${source}:${lines}`);
+			return deferred_read(request, read_logs, 'logs', (streams) => log_result(streams, source, lines));
 		},
 	},
 	get_yaml: {

@@ -11,6 +11,8 @@ init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
 fail_safe_body="$(function_body "$init_file" fail_safe_locked)"
 stopped_copy_body="$(function_body "$init_file" memory_copy_stopped_data_locked)"
 dnsmasq_clear_body="$(function_body "$init_file" clear_managed_dnsmasq_upstream)"
+dnsmasq_withdraw_policy() { DNSMASQ_RELOAD=reload; }
+wait_for_dnsmasq_frontend() { :; }
 for dns_action in write_dnsmasq_marker write_dnsmasq_upstream delete_dnsmasq_marker restore_dnsmasq_config; do
 	eval "$(function_body "$init_file" "$dns_action")"
 done

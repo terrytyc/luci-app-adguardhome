@@ -224,6 +224,37 @@ uci() {
 	return 0
 }
 
+# A committed rename changes the UCI key before the running procd key.
+# Verify the old sole listener for rollback and the new one after restart.
+(
+	config_context=dhcp
+	DNSMASQ_SECTION=cfg01411c
+	DNSMASQ_COUNT=1
+	DNSMASQ_CLEANUP_UPSTREAM=127.0.0.1#53335
+	TEST_SERVERS="$DNSMASQ_CLEANUP_UPSTREAM"
+	TEST_NORESOLV=1
+	registrations_mock=true
+	ubus() { printf '%s\n' '{"dnsmasq":{"instances":{"old":{"running":true}}}}'; }
+	jsonfilter() {
+		cat >/dev/null
+		[ "$2" = '@.dnsmasq.instances[*].running' ] || return 1
+		printf '%s\n' "$registrations_mock"
+	}
+	dnsmasq_frontend_listening() { [ "$1" = sole ]; }
+	dnsmasq_withdraw_policy token
+	[ "$DNSMASQ_RELOAD:$DNSMASQ_CHECK_SECTION:$DNSMASQ_ROLLBACK" = verify:cfg01411c:1 ]
+	registrations_mock='true
+false'
+	if dnsmasq_withdraw_policy token; then exit 1; fi
+	ubus() { echo '{}'; }
+	dnsmasq_instances_absent() { return 1; }
+	if dnsmasq_withdraw_policy token; then exit 1; fi
+	dnsmasq_instances_absent() { return 0; }
+	dnsmasq_withdraw_policy token
+	[ "$DNSMASQ_RELOAD" = skip ]
+)
+dnsmasq_withdraw_policy() { DNSMASQ_RELOAD=reload; }
+wait_for_dnsmasq_frontend() { :; }
 TEST_SERVERS='/example.test/192.0.2.53'
 load_dnsmasq_section
 if TEST_FRONTEND_PORT=0 dnsmasq_takeover_is_safe; then exit 1; fi

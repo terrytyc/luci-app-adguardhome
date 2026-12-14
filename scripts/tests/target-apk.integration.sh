@@ -57,6 +57,9 @@ wait_for() {
 }
 
 ip link set lo up
+# netifd normally creates dnsmasq's default resolver directory.
+mkdir -p /tmp/resolv.conf.d
+: >/tmp/resolv.conf.d/resolv.conf.auto
 ubusd >/tmp/ubusd.log 2>&1 &
 procd -S >/tmp/procd.log 2>&1 &
 supervisor=$!
@@ -122,6 +125,12 @@ done
 [ "$(call "$writer" luci.adguardhome get_yaml '{}' | jsonfilter -e '@.result[1].path')" = /etc/AdGuardHome/AdGuardHome.yaml ] ||
 	fail 'Write-authorized YAML read failed'
 echo 'ok - uhttpd enforces guest, read-only and writer session ACLs'
+logger -t AdGuardHome plugin-pair
+logger -t 'AdGuardHome[17]' core-pair
+pair=$(call "$reader" luci.adguardhome get_log '{"source":"both","lines":100}')
+jsonfilter -s "$pair" -e '@.result[1].plugin.log' | grep -q 'plugin-pair' &&
+	jsonfilter -s "$pair" -e '@.result[1].core.log' | grep -q 'core-pair' ||
+	fail 'Combined system log read lost a source'
 
 # Stall the actual service lookup. The other three methods must complete
 # while the deferred overview is pending, with the same rpcd still running.
@@ -166,6 +175,28 @@ sleep 1
 after=$(fd_count)
 [ "$after" -le "$before" ] || fail "rpcd descriptors grew from $before to $after"
 echo "ok - deferred overview timeout, concurrent reads and recovery, rpcd descriptors $before -> $after"
+
+# Stress the actual task pipe with both streams near the ubus limit.
+# A large single result can otherwise disappear between nonblocking reads.
+mv /sbin/logread /sbin/logread.saved
+cat >/sbin/logread <<'LARGE_LOGS'
+#!/bin/sh
+awk 'BEGIN { for (i = 0; i < 650; i++) {
+	printf "AdGuardHome[10]: %d %01100d\n", i, 1
+	printf "AdGuardHome: %d %01100d\n", i, 1
+} }'
+LARGE_LOGS
+chmod 0755 /sbin/logread
+for round in 1 2 3 4; do
+	ubus -t 5 call luci.adguardhome get_log '{"source":"both","lines":500}' >/tmp/bulk-log
+	[ "$(jsonfilter -i /tmp/bulk-log -e '@.plugin.retry')" = true ] &&
+		grep -Fq 'AdGuardHome[10]: 649 ' /tmp/bulk-log || fail 'Lost the large combined log response'
+	ubus -t 5 call luci.adguardhome get_log '{"source":"plugin","lines":500}' >/tmp/bulk-log
+	grep -Fq 'AdGuardHome: 649 ' /tmp/bulk-log || fail 'Lost the large plugin log response'
+done
+mv /sbin/logread.saved /sbin/logread
+rm -f /tmp/bulk-log
+echo 'ok - large dual log replies and single-stream retry over the native rpcd task pipe'
 
 # Exercise real rpcd workers near the 512 KiB limit. Keep the active
 # configuration byte-for-byte intact underneath this private bind mount.
@@ -248,6 +279,10 @@ awk '
 	/^overview_status\(\) \(/ {
 		print
 		print "\t: >/tmp/probe-entered"
+		print "\tif [ -e /tmp/probe-timeout ]; then"
+		print "\t\topen_integration_read_lock || exit 2"
+		print "\t\t: >/tmp/probe-lock-held; sleep 12; exit 2"
+		print "\tfi"
 		print "\t/usr/bin/flock -s -w 5 8 8</tmp/probe-gate || exit 2"
 		next
 	}
@@ -257,6 +292,19 @@ chmod 0755 /tmp/probe-script
 exec 9<>/tmp/probe-gate
 /usr/bin/flock -x 9
 mount -o bind /tmp/probe-script "$coordinator"
+quick=$(ubus -t 5 call luci.adguardhome get_overview '{"poll":true}' 9>&-)
+[ ! -e /tmp/probe-entered ] &&
+	[ "$(jsonfilter -s "$quick" -e '@.config.web.port')" = 3000 ] &&
+	[ -z "$(jsonfilter -s "$quick" -e '@._poll')" ] ||
+	fail 'Unchanged periodic poll missed the validated probe or exposed the internal snapshot'
+: >/tmp/probe-timeout
+response=$(ubus -t 5 call luci.adguardhome get_overview 9>&-)
+[ -e /tmp/probe-lock-held ] &&
+	[ "$(jsonfilter -s "$response" -e '@.status.dns_integration')" = unknown ] &&
+	/usr/bin/flock -x -w 1 /var/lock/AdGuardHome-integration.lock /bin/busybox true ||
+	fail 'A timed-out probe continued holding the integration lock'
+rm /tmp/probe-timeout /tmp/probe-entered
+echo 'ok - periodic poll reused live state and timed-out overview released its process group lock'
 ubus -t 5 call luci.adguardhome get_overview 9>&- >/tmp/probe-response &
 probing=$!
 sleep 1
@@ -381,6 +429,15 @@ for marker in first second; do
 	/usr/bin/flock -w 8 /var/lock/AdGuardHome-integration.lock /bin/true ||
 		fail "Scheduled copy $marker kept the integration lock"
 	if [ "$marker" = first ]; then
+		# Change both the requested location and the interval in the CLI
+		# overlay. Manual and scheduled copies must still reach the active
+		# generation, without committing or reverting those changes.
+		uci set adguardhome.luci.memory_writeback_interval=17
+		uci set adguardhome.config.work_dir=/mnt/uncommitted
+		uci set adguardhome.luci.run_from_memory=0
+		uci set adguardhome.config.enabled=0
+		staged=$(uci changes adguardhome)
+		saved=$(sha256sum /etc/config/adguardhome)
 		echo manual >"$file"
 		/etc/init.d/AdGuardHome memory_writeback || fail 'Manual copy after timer failed'
 		[ "$(cat "$disk")" = manual ] || fail 'Manual copy after timer lost data'
@@ -388,7 +445,11 @@ for marker in first second; do
 done
 /etc/init.d/AdGuardHome stop || fail 'Stop after scheduled write-back failed'
 [ "$(cat "$file")" = second ] || fail 'Last timer result was not durable'
-echo 'ok - two real timer deadlines, manual copy, lock release and stop'
+[ ! -e /mnt/uncommitted ] && [ ! -e /tmp/luci-app-adguardhome-memory ] &&
+	[ "$(sha256sum /etc/config/adguardhome)" = "$saved" ] &&
+	[ "$(uci changes adguardhome)" = "$staged" ] || fail 'Staged workdir or timer edit was applied or lost'
+uci revert adguardhome
+echo 'ok - two real timer deadlines, manual copy, lock release and stop with staged options'
 
 # Simulate the writer exiting just before a guard tick on an exhausted
 # private /tmp. No watchdog marker can be created until the log is removed.
@@ -403,6 +464,19 @@ IFS='|' read -r original rest <"$binding"
 writer="${original%%:*}"
 [ -n "$writer" ] && [ "/proc/$writer/exe" -ef /usr/bin/AdGuardHome ] ||
 	fail 'Missing initial log writer'
+# The core's own switch rewrites YAML atomically. No other fingerprint
+# change can take this recovery path. An explicit pause defeats a warm poll.
+paused=/var/run/luci-app-adguardhome/querylog-paused
+: >"$paused"
+ubus -t 5 call luci.adguardhome get_overview '{"poll":true}' >/tmp/guard-status
+[ "$(jsonfilter -i /tmp/guard-status -e '@.status.querylog_paused')" = true ] ||
+	fail 'Warm poll hid suspended log protection'
+if /etc/init.d/AdGuardHome install_check; then fail 'Install missed paused protection'; fi
+rm -f "$paused"
+wget -q -O- --header='Authorization: Basic YWRtaW46YWRtaW4=' --header='Content-Type: application/json' \
+	--post-data='{"enabled":false,"duration":0}' http://127.0.0.1:3000/control/protection >/dev/null ||
+	fail 'Could not toggle the running core protection setting'
+grep -qx '  protection_enabled: false' "$config" || fail 'The core did not persist the toggle'
 kill -KILL "$writer"
 sleep 8
 /etc/init.d/adguardhome running || fail 'procd failed to recover the test writer'
@@ -412,6 +486,7 @@ IFS='|' read -r replacement rest <"$binding"
 	[ "/proc/${replacement%%:*}/exe" -ef /usr/bin/AdGuardHome ] ||
 	fail 'Replaced core retained an obsolete log binding'
 /etc/init.d/AdGuardHome install_check || fail 'Recovered writer was not ready'
+grep -qx '  protection_enabled: false' "$config" || fail 'Lost core protection setting during recovery'
 echo 'ok - restored a verified query log binding after procd respawn'
 /etc/init.d/adguardhome stop || fail 'Unable to stop isolated writer'
 sleep 1
@@ -430,6 +505,8 @@ dd if=/dev/zero of="$log" bs=4096 count=8200 2>/dev/null || :
 /etc/init.d/AdGuardHome start || fail 'Live shutdown fixture startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'Live shutdown fixture not ready'
 echo shutdown >"$file"
+uci set adguardhome.luci.memory_writeback_interval=17
+staged=$(uci changes adguardhome)
 : >"$log.1"
 chown 853:853 "$log.1"
 dd if=/dev/zero of="$log.1" bs=4096 count=8200 2>/dev/null || :
@@ -437,6 +514,8 @@ dd if=/dev/zero of="$log.1" bs=4096 count=8200 2>/dev/null || :
 /etc/init.d/AdGuardHome shutdown || fail 'Shutdown failed after live tmpfs burst'
 [ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = shutdown ] ||
 	fail 'Live full tmpfs shutdown did not persist ordinary data and unmount'
+[ "$(uci changes adguardhome)" = "$staged" ] || fail 'Full tmpfs shutdown changed pending UCI'
+uci revert adguardhome
 echo 'ok - active shutdown after full tmpfs, ordinary files committed'
 
 # Test the installed OpenWrt procd/ujail resolver and the target APK's own
@@ -447,6 +526,17 @@ uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
 uci commit dhcp
 uci set adguardhome.luci.redirect=dnsmasq-upstream
 uci commit adguardhome
+# A successful procd request does not guarantee that the newly launched
+# frontend can actually claim the configured port.
+/usr/sbin/dnsmasq -k -u root -g root -C /dev/null -R -p 5053 >/tmp/holder.log 2>&1 &
+holder=$!
+sleep 1
+kill -0 "$holder" || fail 'Port conflict fixture did not start'
+if "$coordinator" start; then fail 'Accepted a foreign DNS listener after failed restart'; fi
+kill "$holder"
+wait "$holder" || :
+/etc/init.d/dnsmasq stop
+"$coordinator" stop || fail 'Failed to retire rejected takeover'
 "$coordinator" start || fail 'Could not activate dnsmasq upstream'
 "$coordinator" install_check || fail 'Custom loopback-only DNS listener not recognized'
 nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'No live frontend before uninstall'
@@ -469,6 +559,69 @@ nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'Blocked uninstall left DN
 umount /etc/config/dhcp
 echo 'ok - explicit APK removal aborts before losing a live DNS frontend or core'
 
+# The UCI name has changed without reloading the still-live old instance.
+# The original upstream file is no longer usable. The service request
+# succeeds but dnsmasq exits asynchronously. Re-arm the prior working route.
+uci rename 'dhcp.@dnsmasq[0]=renamed'
+uci commit dhcp
+mv /tmp/resolv.conf.d /tmp/hidden-resolver
+if remove_plugin >/tmp/async-failed.log 2>&1; then fail 'APK ignored a failed async DNS restart'; fi
+grep -q 'Removal blocked' /tmp/async-failed.log || fail 'Asynchronous failure did not block removal'
+[ "$(dns_service_pids)" = "$original_pids" ] && "$coordinator" install_check ||
+	fail 'Asynchronous DNS failure lost the recovery state or original service'
+nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'Working DNS route was not restored'
+ubus -S call service list '{"name":"dnsmasq"}' |
+	jsonfilter -e '@.dnsmasq.instances.renamed.pid' >/dev/null || fail 'Renamed frontend was not reloaded'
+mv /tmp/hidden-resolver /tmp/resolv.conf.d
+echo 'ok - asynchronous DNS failure blocks removal and restores the verified previous upstream'
+
+# Trigger a normal monitor pass while procd is still waiting to respawn.
+IFS='|' read -r previous rest <"$binding"
+kill -KILL "${previous%%:*}"
+sleep 1
+"$coordinator" reconcile || fail 'Failed to reconcile during procd respawn'
+"$coordinator" install_check || fail 'DNS and log binding did not recover in the same pass'
+
+# APK can leave the main package installed as a language dependency.
+main_only() {
+	apk --allow-untrusted --network=no --repositories-file /dev/null \
+		--repository /test/packages.adb --sync=no "$@" luci-app-adguardhome
+}
+main_only del >/tmp/retained.log 2>&1 || fail 'Retained dependency transaction failed'
+apk info -e luci-app-adguardhome >/dev/null && "$coordinator" install_check ||
+	fail 'APK kept the main package but left the running service stopped'
+main_only add >/tmp/explicit.log 2>&1 || fail 'Could not restore explicit APK dependency'
+/etc/init.d/dnsmasq stop
+sleep 1
+if pidof dnsmasq >/dev/null; then fail 'Explicitly stopped resolver remained alive'; fi
+"$coordinator" stop || fail 'Failed to withdraw a manually stopped DNS frontend'
+sleep 1
+if pidof dnsmasq >/dev/null; then fail 'Withdrawal restarted a manually stopped resolver'; fi
+main_only del >/tmp/kept-stopped.log 2>&1 || fail 'Stopped dependency transaction failed'
+if /etc/init.d/adguardhome running; then fail 'APK started a manually stopped service'; fi
+main_only add >/tmp/explicit.log 2>&1 || fail 'Could not restore explicit APK dependency'
+"$coordinator" start && "$coordinator" install_check || fail 'Recovery after retained transaction failed'
+echo 'ok - retained dependency restores only a pre-stopped service and respects manual DNS stop'
+
+# A valid YAML larger than free tmpfs must not cause the monitor to revoke
+# the working upstream. Leave the real configuration untouched underneath.
+(
+	umask 077
+	awk 'BEGIN { for (i = 0; i < 4700; i++) print "# 0123456789012345678901234567890123456789012345678901234567890123456789012345678901234567890123456789" }
+		{ print }' "$config" >/test/large-yaml
+	[ "$(wc -c </test/large-yaml)" -le 524288 ] || fail 'DNS pressure YAML exceeds the supported size'
+	mount -o bind /test/large-yaml "$config"
+	trap 'rm -f /tmp/dns-pressure; umount "$config"; mount -t tmpfs -o remount,size=128m tmpfs /tmp; rm -f /test/large-yaml' EXIT
+	mount -t tmpfs -o remount,size=32m tmpfs /tmp
+	free=$(df -Pk /tmp | awk 'NR == 2 { print $4 }')
+	[ "$free" -gt 256 ] || fail 'Not enough tmpfs for DNS pressure fixture'
+	dd if=/dev/zero of=/tmp/dns-pressure bs=1024 count=$((free - 256)) 2>/dev/null
+	"$coordinator" reconcile && "$coordinator" install_check ||
+		fail 'Large active YAML withdrew the live upstream under tmpfs pressure'
+	nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'No live DNS frontend during pressure'
+)
+echo 'ok - DNS takeover survived a YAML larger than free tmpfs'
+
 # The pending setting must survive withdrawal of the committed upstream.
 uci set adguardhome.luci.memory_writeback_interval=17
 pending=$(uci changes adguardhome)
@@ -478,8 +631,9 @@ sleep 1
 [ "$(uci changes adguardhome)" = "$pending" ] || fail 'Lost staged plugin edit'
 if uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner' ||
 	uci -q get 'dhcp.@dnsmasq[0].server'; then fail 'Dead upstream remained in DHCP'; fi
-[ -n "$(pidof dnsmasq)" ] && [ -s /var/etc/dnsmasq.conf.* ] || fail 'Restored resolver did not start'
-if grep -qF 'server=127.0.0.1#53335' /var/etc/dnsmasq.conf.*; then fail 'Stale runtime DNS upstream'; fi
+# OpenWrt can leave the previous name's unused file after a UCI rename.
+[ -n "$(pidof dnsmasq)" ] && [ -s /var/etc/dnsmasq.conf.renamed ] || fail 'Restored resolver did not start'
+if grep -qF 'server=127.0.0.1#53335' /var/etc/dnsmasq.conf.renamed; then fail 'Stale runtime DNS upstream'; fi
 uci revert adguardhome
 "$coordinator" stop || fail 'Deferred DNS marker cleanup failed'
 "$coordinator" start || fail 'Could not reactivate after staged edit'

@@ -47,20 +47,34 @@ function sourceErrorMessage(source, error) {
 		: _('Unable to read the AdGuard Home core log: %s').format(errorMessage(error));
 }
 
-async function fetchLog(source, lines, scope) {
+async function fetchLogs(lines, scope) {
+	let reply;
 	try {
-		const result = normalizeLog(await operation.requestActive(
-			() => callGetLog(source, lines),
-			scope,
-		));
-		if (result.source !== source)
-			throw new Error(_('The log source response was invalid.'));
-		return result;
+		reply = await operation.requestActive(() => callGetLog('both', lines), scope);
 	} catch (error) {
 		if (operation.isPageInactiveError(error))
 			throw error;
-		return { log: '', lines: 0, source, error };
+		reply = { error: errorMessage(error) };
 	}
+	const logs = {};
+	for (const source of LOG_SOURCES) {
+		try {
+			if (reply?.error)
+				throw new Error(reply.error);
+			// Only near the ubus size ceiling do we need a second call.
+			const value = reply?.[source]?.retry === true
+				? await operation.requestActive(() => callGetLog(source, lines), scope)
+				: reply?.[source];
+			if (!value || (!value.error && value.source !== source))
+				throw new Error(_('The log source response was invalid.'));
+			logs[source] = normalizeLog(value);
+		} catch (error) {
+			if (operation.isPageInactiveError(error))
+				throw error;
+			logs[source] = { log: '', lines: 0, source, error };
+		}
+	}
+	return logs;
 }
 
 function logOutput(result) {
@@ -84,10 +98,7 @@ return view.extend({
 		const pageScope = operation.createPageScope();
 		this.pageScope = pageScope;
 		try {
-			const [ core, plugin ] = await Promise.all([
-				fetchLog('core', DEFAULT_LINES, pageScope),
-				fetchLog('plugin', DEFAULT_LINES, pageScope),
-			]);
+			const { core, plugin } = await fetchLogs(DEFAULT_LINES, pageScope);
 			return { core, plugin, pageScope };
 		} catch (error) {
 			return operation.abandonInactiveLoad(error);
@@ -171,14 +182,10 @@ return view.extend({
 		this.refreshButton.disabled = true;
 
 		try {
-			const [ core, plugin ] = await Promise.all([
-				fetchLog('core', lines, scope),
-				fetchLog('plugin', lines, scope),
-			]);
+			const results = await fetchLogs(lines, scope);
 			if (!operation.isPageActive(scope))
 				return;
 
-			const results = { core, plugin };
 			const failures = [];
 
 			for (const source of LOG_SOURCES) {

@@ -76,7 +76,7 @@ managed_body="$(function_body "$init_file" sync_yaml_managed_fields_checked)"
 	fi
 )
 
-# Dynamic DNS ports are intentionally read from a fresh snapshot each time.
+# Dynamic DNS ports are intentionally read from a fresh descriptor each time.
 # There is no monitor-lifetime cache which can conceal an official Web UI edit.
 runtime_body="$(function_body "$init_file" load_runtime_dns_port)"
 parser_body="$(function_body "$init_file" yaml_runtime_ports)"
@@ -174,10 +174,10 @@ trap 'rm -rf "$test_tmp"' EXIT
 	eval "$port_body"
 	config_file="${test_tmp}/AdGuardHome.yaml"
 	redirect_mode=none
-	SNAPSHOTS=0
-	snapshot_config_file() {
-		SNAPSHOTS=$((SNAPSHOTS + 1))
-		cp "$1" "$2"
+	capture_root_file_bytes() {
+		[ "$2:$3" = '-:129' ] || return 1
+		printf 'capture\n' >>"$test_tmp/reads"
+		yaml_runtime_ports "$1"
 	}
 	log_error() { :; }
 	printf 'http:\n  address: 0.0.0.0:3000\ndns:\n  port: 53335\n' >"$config_file"
@@ -185,7 +185,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 	[ "$dns_port" = 53335 ]
 	printf 'http:\n  address: 0.0.0.0:3000\ndns:\n  port: 55353\n' >"$config_file"
 	load_runtime_dns_port
-	[ "$dns_port:$SNAPSHOTS" = 55353:2 ]
+	[ "$dns_port:$(grep -c '^capture$' "$test_tmp/reads")" = 55353:2 ]
 	printf 'http:\n  address: 0.0.0.0:3000\ndns:\n  port: 53335\n  port: 55353\n' >"$config_file"
 	if load_runtime_dns_port; then
 		printf 'ambiguous YAML DNS port was accepted\n' >&2

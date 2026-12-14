@@ -157,7 +157,8 @@ memory_copy_live_data_locked 0
 	: >"$phases"
 	memory_copy_live_data_locked
 	[ "$(cat "$phases")" = "$(printf 'online\nverify-online')" ]
-	grep -Fqx -- '--exclude=/stable.db' "$temporary/last-rsync"
+	grep -Fqx -- '--exclude-from=-' "$temporary/last-rsync"
+	[ "$(cat "$temporary/excludes")" = /stable.db ]
 	: >"$phases"
 	repeat=1
 	if memory_copy_live_data_locked; then exit 1; fi
@@ -281,21 +282,27 @@ rm "$MEMORY_RUNTIME_DIR/mount-mismatch"
 )
 (
 	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" stop_wrapper_locked)"
+	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" querylog_release_slot)"
 	load_settings() { :; }
 	clear_recorded_integration_locked() { :; }
 	official_running() { return 0; }
 	wait_for_core_stopped() { :; }
 	memory_deactivate_locked() { :; }
 	OFFICIAL_SERVICE=stop_probe
+	NORMALIZER_RUNTIME_DIR="$temporary"
+	: >"$temporary/querylog-runtime"
+	querylog_bind_runtime() { printf '%s\n' "$1:$2:$3" >"$temporary/stop-binding"; }
 	stop_probe() { : >"$temporary/stop-called"; }
 	WRONG_MOUNT=1
 	if stop_wrapper_locked 0; then exit 1; fi
 	[ ! -e "$temporary/stop-called" ]
+	[ ! -e "$temporary/stop-binding" ]
 	[ -e "$MEMORY_RUNTIME_DIR/mount-mismatch" ]
 	rm "$MEMORY_RUNTIME_DIR/mount-mismatch"
 	WRONG_MOUNT=0
 	stop_wrapper_locked 0
 	[ -e "$temporary/stop-called" ]
+	[ "$(cat "$temporary/stop-binding")" = ':stop:123' ]
 )
 memory_copy_live_data_locked
 cmp "$source/other/querylog.json.1" "$target/other/querylog.json.1"

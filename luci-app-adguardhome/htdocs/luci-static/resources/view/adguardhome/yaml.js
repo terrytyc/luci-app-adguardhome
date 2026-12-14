@@ -532,7 +532,33 @@ return view.extend({
 		}
 
 		if (previous.length === lines.length) {
-			for (let i = 0; i < lines.length; i++)
+			// Preserve unchanged nodes on typing. For a paste or reload,
+			// parse the changed block once instead of rewriting each row.
+			let first = -1, last = -1, changed = 0;
+			for (let i = 0; i < lines.length; i++) {
+				if (lines[i] !== previous[i]) {
+					if (first < 0)
+						first = i;
+					last = i;
+					changed++;
+				}
+			}
+			if (changed >= 64) {
+				if (first === 0 && last === lines.length - 1) {
+					layer.innerHTML = highlightYaml(lines, activeLine);
+					return;
+				}
+				rows[this.activeYamlLine].classList.remove('active');
+				const range = layer.ownerDocument.createRange();
+				range.setStartBefore(rows[first]);
+				range.setEndAfter(rows[last]);
+				const block = range.createContextualFragment(highlightYaml(lines.slice(first, last + 1), -1));
+				range.deleteContents();
+				range.insertNode(block);
+				rows[activeLine].classList.add('active');
+				return;
+			}
+			for (let i = first; i >= 0 && i <= last; i++)
 				if (lines[i] !== previous[i])
 					rows[i].innerHTML = highlightYamlLine(lines[i]) || '&#8203;';
 			if (this.activeYamlLine === activeLine)

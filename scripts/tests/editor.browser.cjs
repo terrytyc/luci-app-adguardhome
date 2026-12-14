@@ -242,6 +242,29 @@ async function checkHighlightResume(page) {
 	assert.deepEqual(await page.evaluate(() => window.limitSnapshot()), snapshot);
 	await page.evaluate(() => {
 		delete window.limitSnapshot;
+		const editor = app.yamlEditor, layer = app.yamlHighlight;
+		const original = editor.value, first = layer.firstElementChild, last = layer.lastElementChild;
+		const observer = new MutationObserver(() => {});
+		observer.observe(layer, { childList: true, subtree: true });
+		for (const partial of [ true, false ]) {
+			const rows = original.split('\n').map((text, index) =>
+				partial && (index < 500 || index > 4400) ? text : '  - "||other.test' + index + '^"');
+			editor.value = rows.join('\n');
+			editor.setSelectionRange(31, 700, 'backward');
+			editor.scrollTop = 320;
+			const top = editor.scrollTop;
+			app.refreshYamlEditor();
+			if (observer.takeRecords().filter(record => record.addedNodes.length).length > 2 ||
+			    layer.childElementCount !== 5000 || layer.children[1379].textContent !== rows[1379] ||
+			    editor !== app.yamlEditor || editor.selectionDirection !== 'backward' ||
+			    editor.selectionStart !== 31 || editor.selectionEnd !== 700 || editor.scrollTop !== top ||
+			    !layer.children[app.activeYamlLine].classList.contains('active') ||
+			    layer.querySelectorAll('.active').length !== 1)
+				throw new Error('Large equal-line replacement lost state or rebuilt rows individually');
+			if (partial && (layer.firstElementChild !== first || layer.lastElementChild !== last))
+				throw new Error('Unchanged syntax nodes were lost');
+		}
+		observer.disconnect();
 		return app.reloadYaml();
 	});
 }

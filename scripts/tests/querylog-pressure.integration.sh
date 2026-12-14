@@ -163,6 +163,36 @@ rm "$data/$current" "$target/$current"
 )
 config ''
 echo 'ok - detached final copy rechecks RAM identity and YAML before omitting reclaimed logs'
+# The sparse verification list is independent of the 32-entry timer cache.
+# Exercise its byte limit, retaining the largest candidate even when last.
+(
+	names=(hole{01..33}.db)
+	for dir in "$data" "$target"; do
+		(cd "$dir" && truncate -s 256K "${names[@]}" && chown 853:853 "${names[@]}")
+	done
+	sleep 2
+	[[ $(plan) == 'sparse 8448 .' && $(probe save "$(plan)" online) == verify-sparse ]]
+	result=$(plan verify-online)
+	[[ $result == "0 .||${names[*]}" ]]
+	for dir in "$data" "$target"; do rm "$dir"/hole*.db; done
+	printf -v pad '%0130d' 0
+	names=()
+	for i in {1..400}; do names+=("$pad-$i.db"); done
+	for dir in "$data" "$target"; do
+		(cd "$dir" && truncate -s 4K "${names[@]}" && truncate -s 8M big.db &&
+			chown 853:853 "${names[@]}" big.db)
+	done
+	sleep 2
+	result=$(plan verify-online)
+	[[ $result == *'||big.db '* && ${#result} -lt 65536 && $result != '0 .||'* ]]
+	[[ -z $(probe save "${result%%|*}" verify-online) ]]
+	truncate -s 9M "$data/impossible"
+	if plan verify-online 2>"$base/insufficient"; then exit 1; fi
+	grep -q 'Insufficient space even after all eligible sparse file savings' "$base/insufficient"
+	rm "$data/impossible"
+	for dir in "$data" "$target"; do rm "$dir"/"$pad"-*.db "$dir/big.db"; done
+)
+echo 'ok - live sparse estimates handle 33 pairs, prioritize savings and stop futile scans'
 # A byte-identical sparse target needs no allocation with checksum rsync.
 # Both phases keep the full estimate until actual pressure calls for a
 # second comparison. Live exclusions are scoped to just this one copy.

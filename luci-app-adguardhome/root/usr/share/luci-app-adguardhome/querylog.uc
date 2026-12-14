@@ -277,6 +277,71 @@ function remember_pair(cache, name, src, dst) {
 	splice(rows, pos, 0, { size: src.size, name, pair });
 }
 
+function identity(st) {
+	return st.dev.major + ':' + st.dev.minor + ':' + st.inode;
+}
+
+// Only the second, low-space live pass needs this list. Keep the greatest
+// possible savings with a bounded metadata budget, independent of the
+// cross-round cache. Never carry a sparse exclusion over to another round.
+function sparse_stamp(src, dst) {
+	return join(':', [ identity(src), identity(dst), src.size, src.mode,
+		src.mtime, src.ctime, dst.mtime, dst.ctime ]);
+}
+
+function sparse_candidate(list, name, amount, src, dst) {
+	let rows = list.rows, low = 0, high = length(rows);
+	while (low < high) {
+		let mid = int((low + high) / 2);
+		if (rows[mid].amount > amount ||
+		    (rows[mid].amount == amount && rows[mid].name < name))
+			low = mid + 1;
+		else
+			high = mid;
+	}
+	let stamp = sparse_stamp(src, dst);
+	let cost = length(name) + length(stamp) + 64;
+	splice(rows, low, 0, { name, amount, stamp, cost });
+	list.cost += cost;
+	list.savings += amount;
+	while (list.cost > 65536) {
+		let last = pop(rows);
+		list.cost -= last.cost;
+		list.savings -= last.amount;
+	}
+}
+
+function verify_sparse_candidates(list, source, backing, key, block, bytes, skip) {
+	let free = space(backing);
+	if (free == null)
+		die('Unable to check RAM write-back filesystem\n');
+	// If real pressure already exists the regular guard must still be able
+	// to reclaim its logs. Otherwise avoid a futile full read of every pair.
+	if (free >= 0 && free < (bytes - list.savings + 1023) / 1024) {
+		let reclaim = 0;
+		if (key != '/') {
+			let dest = key == '.' ? backing : backing + '/' + key;
+			for (let name in FILES)
+				reclaim += (log_stat(dest, name)?.blocks || 0) * 512;
+		}
+		if (free + (reclaim + 1023) / 1024 < (bytes - list.savings + 1023) / 1024)
+			die('Insufficient space even after all eligible sparse file savings\n');
+	}
+	for (let row in list.rows) {
+		let from = source + '/' + row.name, to = backing + '/' + row.name;
+		let src = lstat(from), dst = lstat(to);
+		if (src?.type != 'file' || dst?.type != 'file' || src.uid != 853 || dst.uid != 853 ||
+		    src.nlink != 1 || dst.nlink != 1 || src.size != dst.size || src.mode != dst.mode ||
+		    sparse_stamp(src, dst) != row.stamp || file_growth(src, dst, block) != row.amount)
+			die('Sparse file changed before comparison\n');
+		if (sparse_equal(from, to, src, dst)) {
+			push(skip, row.name);
+			bytes -= row.amount;
+		}
+	}
+	return bytes;
+}
+
 // Consume the existing walk's NUL stream. Only the managed log pair is
 // accounted for separately. A slash cannot be a relative filename.
 function plan(source, backing, key, block, phase) {
@@ -285,6 +350,7 @@ function plan(source, backing, key, block, phase) {
 	let online = phase == 'online' || phase == 'verify-online';
 	let cache = online && ARGV[5] ? scheduled_cache(ARGV[5], source, backing) : null;
 	let skip = [], now = time();
+	let candidates = null;
 	while ((name = stdin.read('\u0000')) != null) {
 		if (substr(name, -1) != '\u0000')
 			die('Incomplete RAM file list\n');
@@ -312,20 +378,21 @@ function plan(source, backing, key, block, phase) {
 			// Live: only omit a stable pair for this one copy, with an exact,
 			// anchored rsync exclusion. A concurrent edit cannot consume the
 			// unbudgeted holes; the next pass checks it again. Never cache it.
-			let stable = online && length(skip) < 32 && length(name) <= 160 &&
+			let stable = online && length(name) <= 160 &&
 				match(name, /^[A-Za-z0-9_./-]+$/) && src.uid == 853 && dst.uid == 853 &&
 				src.nlink == 1 && dst.nlink == 1 && src.mode == dst.mode &&
 				src.ctime && dst.ctime && src.ctime < now - 1 && dst.ctime < now - 1;
-			if (stable && phase == 'verify-online' &&
-			    sparse_equal(source + '/' + name, backing + '/' + name, src, dst)) {
-				push(skip, name);
-				continue;
+			if (stable && phase == 'verify-online') {
+				candidates ??= { rows: [], cost: 0, savings: 0 };
+				sparse_candidate(candidates, name, amount, src, dst);
 			}
 			if (phase == 'stopped' || (phase == 'online' && stable))
 				sparse = true;
 		}
 		bytes += amount;
 	}
+	if (!conflict && candidates)
+		bytes = verify_sparse_candidates(candidates, source, backing, key, block, bytes, skip);
 	print(conflict ? 'conflict' : (sparse ? 'sparse ' : '') + ((bytes + 1023) / 1024) + ' ' + key);
 	if (cache)
 		for (let row in cache.largest) {
@@ -347,10 +414,6 @@ function require_space(volume, required) {
 			' KiB growth, ' + free + ' KiB available after reserve\n');
 		exit(1);
 	}
-}
-
-function identity(st) {
-	return st.dev.major + ':' + st.dev.minor + ':' + st.inode;
 }
 
 function report_cleanup(file) {
@@ -461,6 +524,7 @@ function main(mode, work, backing, arg) {
 		if (!live.process || !live.yaml)
 			return;
 	}
+	let before = mode == 'record' ? lstat(work + '/AdGuardHome.yaml') : null;
 	let path = log_directory(work, live, mode == 'inspect' ? backing : null);
 	let data = work + '/data';
 	if (mode == 'inspect') {
@@ -492,6 +556,9 @@ function main(mode, work, backing, arg) {
 	let revision = yaml ? join(':', [ identity(yaml), yaml.size, yaml.mtime, yaml.ctime ]) : null;
 	if (mode == 'bind' || mode == 'record' || mode == 'respawn') {
 		if (!signature)
+			exit(3);
+		if (mode == 'record' && (!before || !yaml ||
+		    revision != join(':', [ identity(before), before.size, before.mtime, before.ctime ])))
 			exit(3);
 		if (mode == 'respawn') {
 			// Linux /proc starttime is in USER_HZ ticks. Require the

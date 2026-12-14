@@ -132,6 +132,37 @@ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 	[ -f "$MEMORY_BACKING_DATA_MOUNT/kept dir/value" ]
 	[ ! -e "$MEMORY_BACKING_DATA_MOUNT/stale dir" ]
 	[ ! -e "$MEMORY_BACKING_DATA_MOUNT/$stale_newline" ]
+
+	# Old download remnants and ordinary stale files share bounded batches.
+	# An error from the final batch must still prevent a successful stop.
+	mkdir -p "$temporary/bin" "$MEMORY_BACKING_DATA_MOUNT/filters" "$MEMORY_WORK_DIR/data/filters"
+	export PRUNE_EVENTS="$temporary/prune-events"
+	cat >"$temporary/bin/rm" <<'SH'
+#!/bin/sh
+echo "$#" >>"$PRUNE_EVENTS"
+[ "${PRUNE_FAIL:-0}" = 0 ] || exit 1
+exec /bin/rm "$@"
+SH
+	chmod +x "$temporary/bin/rm"
+	PATH="$temporary/bin:$PATH"
+	i=0
+	while [ "$i" -lt 300 ]; do
+		: >"$MEMORY_BACKING_DATA_MOUNT/filters/.$i.txt123"
+		: >"$MEMORY_WORK_DIR/data/filters/.$i.txt123"
+		: >"$MEMORY_BACKING_DATA_MOUNT/filters/obsolete $i"
+		i=$((i+1))
+	done
+	: >"$MEMORY_BACKING_DATA_MOUNT/filters/.123.txt456-alt"
+	: >"$MEMORY_WORK_DIR/data/filters/.123.txt456-alt"
+	memory_prune_stopped_data_locked
+	[ "$(find "$MEMORY_BACKING_DATA_MOUNT/filters" -type f | wc -l)" = 1 ]
+	[ -f "$MEMORY_BACKING_DATA_MOUNT/filters/.123.txt456-alt" ]
+	[ -f "$MEMORY_WORK_DIR/data/filters/.123.txt123" ]
+	awk '$1 > 129 { exit 1 } END { if (!NR || NR > 16) exit 1 }' "$PRUNE_EVENTS"
+	: >"$MEMORY_BACKING_DATA_MOUNT/failure"
+	export PRUNE_FAIL=1
+	if memory_prune_stopped_data_locked; then exit 1; fi
+	[ -f "$MEMORY_BACKING_DATA_MOUNT/failure" ]
 )
 
 (

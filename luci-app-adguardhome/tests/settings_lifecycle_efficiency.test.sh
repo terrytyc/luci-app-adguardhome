@@ -74,6 +74,9 @@ assert_count() { [ "$(call_count "$2")" = "$1" ] || {
 	exit 1
 }; }
 reset_settings_fixture() {
+	rm -f "$NORMALIZER_RUNTIME_DIR/querylog-paused"
+	querylog_process_identity "$$"
+	printf '%s|verified\n' "$QUERYLOG_PROCESS" >"$NORMALIZER_RUNTIME_DIR/querylog-runtime"
 	STORED_ENABLED=1 STORED_WORK=/persistent STORED_VERBOSE=0 STORED_RAM=1
 	STORED_MODE=dnsmasq-upstream STORED_INTERVAL=60
 	RAW_ENABLED=1 RAW_CONFIG=/persistent/AdGuardHome.yaml RAW_MEMORY=1 RAW_INTERVAL=60
@@ -157,12 +160,14 @@ log_error() { :; }
 token=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 for change in unchanged forced disk redirect interval dns dns-repair-unchanged core work ram missing-baseline dead-core wrong-bind fallback unmounted \
              normalized-enabled normalized-interval missing-field drift-after-commit drift-after-refresh \
-             dns-final-drift dns-repair-failure; do
+             dns-final-drift dns-repair-failure paused-log stale-writer; do
 	reset_settings_fixture
 	requested_work=/persistent requested_verbose=0 requested_ram=1
 	requested_mode=dnsmasq-upstream requested_interval=60 force_restart=0
 	case "$change" in
 		forced) force_restart=1 ;;
+		paused-log) : >"$NORMALIZER_RUNTIME_DIR/querylog-paused" ;;
+		stale-writer) printf '%s:0|stale\n' "$$" >"$NORMALIZER_RUNTIME_DIR/querylog-runtime" ;;
 		disk) STORED_RAM=0 RAW_MEMORY=0 RAM_ACTIVE=0 requested_ram=0 ;;
 		redirect) STORED_MODE=redirect requested_mode=redirect ;;
 		interval) requested_interval=120 ;;
@@ -204,7 +209,7 @@ for change in unchanged forced disk redirect interval dns dns-repair-unchanged c
 	assert_count 1 snapshot
 	assert_count "$restarted" load:full
 	case "$change" in
-		forced|core|work|ram|fallback|unmounted) assert_count 2 load:light; assert_count 0 fingerprint ;;
+		forced|core|work|ram|fallback|unmounted|paused-log|stale-writer) assert_count 2 load:light; assert_count 0 fingerprint ;;
 		unchanged|disk|redirect|missing-baseline|dead-core|wrong-bind|drift-after-refresh)
 			assert_count 2 load:light; assert_count 1 fingerprint ;;
 		dns-repair-unchanged) assert_count 2 load:light; assert_count 2 fingerprint ;;
@@ -217,7 +222,7 @@ for change in unchanged forced disk redirect interval dns dns-repair-unchanged c
 		*) assert_count 0 write-guard; assert_count 0 commit ;;
 	esac
 	case "$change" in
-		forced|core|work|ram|fallback|unmounted|missing-baseline|drift-after-commit|drift-after-refresh)
+		forced|core|work|ram|fallback|unmounted|missing-baseline|drift-after-commit|drift-after-refresh|paused-log|stale-writer)
 			assert_count 0 owned-snapshot ;;
 		dns|dns-repair-unchanged) assert_count 2 owned-snapshot ;;
 		*) assert_count 1 owned-snapshot ;;

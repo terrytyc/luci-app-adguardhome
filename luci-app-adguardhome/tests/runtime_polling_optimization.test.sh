@@ -229,15 +229,15 @@ socket_inodes() {
 # Run the production awk expression unchanged over deterministic kernel-table
 # fixtures, while the PID/FD collection uses this real shell's /proc directory.
 awk() {
-	if [ "$#" = 10 ]; then
-		case "${10}" in
-			/proc/net/*)
-				command awk "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$8" "$9" \
-					"${test_tmp}/${10##*/}"
-				return
-				;;
+	local argument matched=0
+	for argument in "$@"; do
+		shift
+		case "$argument" in
+			/proc/net/*) argument="${test_tmp}/${argument##*/}"; matched=1 ;;
 		esac
-	fi
+		set -- "$@" "$argument"
+	done
+	[ "$matched" = 0 ] || printf 'tables\n' >>"$calls"
 	command awk "$@"
 }
 table() {
@@ -262,6 +262,7 @@ dns_port_listening
 [ "$(grep -cx service "$calls")" = 1 ]
 [ "$(grep -cx pidof "$calls")" = 1 ]
 [ "$(grep -cx identity "$calls")" = 1 ]
+[ "$(grep -cx tables "$calls")" = 1 ]
 # UDP and TCP must not scan the same FD more than once in one check.
 [ "$(grep -c '^fd:' "$calls")" = "$(grep '^fd:' "$calls" | sort -u | wc -l)" ]
 [ "$OFFICIAL_SOCKET_PIDS:$OFFICIAL_SOCKET_INODES" = stale:stale ]
@@ -340,10 +341,35 @@ if web_listening 53336; then
 fi
 [ "$dns_port" = 53335 ]
 
+# All three ports share one procfs pass for this request only. A new pass
+# must clear the previous matches even if service discovery now fails.
+(
+	: >"$calls"
+	http_port=3000 https_port=443
+	printf '1: 0100007F:0BB8 00000000:0000 0A 0:0 0:0 0 0 0 123\n' >>"$test_tmp/tcp"
+	printf '2: 00000000000000000000000000000001:01BB 0:0 0A 0:0 0:0 0 0 0 123\n' >>"$test_tmp/tcp6"
+	official_socket_snapshot
+	OFFICIAL_SOCKET_SNAPSHOT_READY=1
+	dns_port_listening && web_listening 3000 && web_listening 443 || exit 1
+	[ "$(grep -cx tables "$calls")" = 1 ]
+	table tcp
+	table tcp6
+	official_socket_snapshot
+	if web_listening 3000 || web_listening 443 || dns_port_listening; then exit 1; fi
+	[ "$(grep -cx tables "$calls")" = 2 ]
+	table tcp 0100007F 0A
+	official_socket_snapshot
+	web_listening 53335
+	LIVE=0
+	if official_socket_snapshot || web_listening 53335; then exit 1; fi
+	[ "$(grep -cx tables "$calls")" = 3 ]
+)
+
 # The complete read-only redirect round, not just one helper, reuses its
 # owned socket set. Every later round and every mutating boundary is fresh.
 (
 	eval "$(function_body "$init_file" reconcile_core_locked)"
+	core_respawn_pending() { return 1; }
 	load_settings() {
 		service_enabled=1 MEMORY_ACTIVE=0 memory_requested=0 redirect_mode=redirect
 		work_dir=/etc/AdGuardHome

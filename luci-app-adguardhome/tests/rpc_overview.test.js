@@ -15,14 +15,14 @@ const extractFunction = require('./lib/source').extractFunction.bind(null, sourc
 const functions = [
 	'configured_boolean', 'configuration_state', 'service_running', 'service_status',
 	'same_inode', 'read_yaml', 'credentials_info', 'credential_content', 'update_credentials', 'reset_yaml',
-	'requested_log_lines', 'requested_log_source',
+	'requested_log_lines', 'requested_log_source', 'log_result', 'bounded_reader', 'overview_key', 'overview_cached',
 	'yaml_scalar', 'yaml_config_values', 'yaml_section_value',
 	'valid_port', 'yaml_bool', 'valid_dns_name', 'http_port', 'yaml_material_value',
-	'tls_material_complete', 'config_info', 'probe_overview', 'overview_generation', 'overview_info', 'worker_read', 'deferred_read',
+	'tls_material_complete', 'config_info', 'probe_overview', 'overview_generation', 'overview_info', 'worker_read', 'log_task', 'deferred_read',
 	'root_private_directory', 'root_private_temporary_file', 'root_private_lock_file', 'yaml_archive_entry', 'scan_yaml_jobs',
 	'parse_yaml_job_state', 'mark_yaml_job_indeterminate',
 ].map(extractFunction).join('\n')
-	.replace(/for \(let (\w+) in (.+)\)/g, 'for (let $1 of $2)');
+	.replace(/for \(let (\w+) in /g, 'for (let $1 of ');
 
 const fixture = {};
 function reset() {
@@ -52,7 +52,8 @@ const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const template = 'users:\n  - name: admin\n    password: template-hash\ndns:\n  port: 53335\n';
 
 const sandbox = {
-	active_reads: {}, MAX_READ_WAITERS: 16,
+	active_reads: {}, MAX_READ_WAITERS: 16, overview_cache: null,
+	read_logs: () => {}, slice: (list, ...args) => list.slice(...args), join: (separator, arr) => arr.join(separator),
 	CONFIG_NAME: 'adguardhome', CONFIG_SECTION: 'config', LUCI_SECTION: 'luci',
 	CONFIG_FILENAME: 'AdGuardHome.yaml', SERVICE_NAME: 'adguardhome',
 	INSTANCE_NAME: 'adguardhome', YAML_UPDATE_COMMAND: '/etc/init.d/AdGuardHome',
@@ -191,7 +192,9 @@ const sandbox = {
 		assert.equal(fixture.locked, false, 'overview must not block new jobs or hide terminal results');
 		fixture.duringProbe?.();
 		assert.equal(mode, 'r');
-		const args = command.match(/^\/etc\/init\.d\/AdGuardHome overview_status (\d+) (none|redirect|dnsmasq-upstream|unknown) (\d+) (\d+) 2>\/dev\/null$/);
+		assert.ok(command.includes('exec /usr/bin/setsid /bin/sh -c'));
+		assert.ok(command.includes(`read -t ${fixture.short ? 1 : 2} status`) && command.includes('kill -KILL "-$$"'));
+		const args = command.match(/^\s*\/etc\/init\.d\/AdGuardHome overview_status (\d+) (none|redirect|dnsmasq-upstream|unknown) (\d+) (\d+) 2>\/dev\/null >&9$/m);
 		assert.ok(args, 'the shell command may contain only validated ports and a fixed mode');
 		const [ dns, redirect, https, http ] = args.slice(1);
 		fixture.probeCalls.push(args.slice(1));
@@ -298,15 +301,83 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	assert.equal(logs(22, 'core', 100), 22);
 	assert.equal(logs(23, 'plugin', 99), 23);
 	assert.equal(logs(24, 'plugin', 500), 24);
-	assert.equal(work.length, 6, 'only matching sources and normalized counts may share a pipeline');
-	work[4].finish('core');
-	work[5].finish('longer plugin log');
-	work[3].finish('plugin');
-	assert.deepEqual(answers.slice(18), [
-		[ 22, 'core' ], [ 24, 'longer plugin log' ], [ 21, 'plugin' ], [ 23, 'plugin' ],
+	assert.equal(work.length, 4, 'all concurrent log reads must share one bounded pipeline');
+	sandbox.b64dec = text => Buffer.from(text, 'base64').toString();
+	const plugin = Array(120).fill('plugin').join('\n');
+	const frame = (source, chunk) => work[3].finish({ source, chunk: Buffer.from(chunk).toString('base64') });
+	frame('core', 'core');
+	frame('plugin', plugin.slice(0, 17));
+	frame('plugin', plugin.slice(17));
+	assert.equal(answers.length, 18, 'a partial response must not complete any waiter');
+	work[3].finish({ sizes: { core: 4, plugin: plugin.length } });
+	assert.deepEqual(answers.slice(18).map(([ id, item ]) => [ id, item.source, item.lines ]), [
+		[ 21, 'plugin', 100 ], [ 22, 'core', 1 ], [ 23, 'plugin', 100 ], [ 24, 'plugin', 120 ],
 	]);
+	assert.equal(answers[21][1].log, plugin);
+	assert.equal(logs(25, 'plugin', 100), 25);
+	work[4].finish({ sizes: { core: 0, plugin: 42 } });
+	assert.match(answers[22][1].error, /Unable to read/, 'an incomplete log must fail explicitly');
 	assert.deepEqual(Object.keys(sandbox.active_reads), []);
 	delete sandbox.uloop;
+}
+
+// Poll reuse is restricted to a healthy, unchanged, recent result. It
+// must never extend its own lifetime or carry pending edits into the UI.
+{
+	const lock = '/var/lock/AdGuardHome-integration.lock';
+	const paused = '/var/run/luci-app-adguardhome/querylog-paused';
+	const saved = { lstat: sandbox.lstat, open: sandbox.open, connect: sandbox.connect };
+	let stamp = 1, available = true, frontend = 54;
+	const markers = {};
+	Object.assign(sandbox, {
+		values: Object.values, clock: () => [ stamp, 0 ], sprintf: (_fmt, data) => JSON.stringify(data),
+		connect: () => ({ call: () => ({ dnsmasq: { instances: { instance: { running: true, pid: frontend } } } }),
+			disconnect() {} }),
+		lstat: file => file === lock ? metadata() : markers[file] || saved.lstat(file),
+		open: (file, flags) => file === lock
+			? { fileno: () => 42, lock: mode => mode === 'sn' && available, close: () => {} }
+			: saved.open(file, flags),
+	});
+	function overview(expected, poll = true, pid = 23) {
+		const before = fixture.probeCalls.length;
+		const result = sandbox.overview({ running: true, pid, poll });
+		assert.equal(fixture.probeCalls.length - before, expected);
+		sandbox.overview_cache = result._poll;
+		return result.status;
+	}
+	overview(1, false);
+	stamp += 10;
+	overview(0);
+	stamp += 15;
+	overview(1);
+	overview(1, false);
+	available = false;
+	overview(1);
+	available = true;
+	markers['/tmp/.uci/dhcp'] = metadata();
+	overview(1);
+	delete markers['/tmp/.uci/dhcp'];
+	overview(1);
+	fixture.yaml = fixture.yaml.replace('3000', '3555');
+	overview(1);
+	frontend++;
+	overview(1);
+	fixture.active = true;
+	overview(1);
+	overview(1, true, 24);
+	overview(0, true, 24);
+	markers[paused] = metadata();
+	fixture.probeOutput = 'integration=ready\nhttps=0\nhttp=1\nquerylog=paused\n';
+	assert.ok(overview(1, true, 24).querylog_paused);
+	assert.ok(overview(1, true, 24).querylog_paused);
+	fixture.short = true;
+	sandbox.overview({ running: true, pid: 24, started: [ stamp - 1, 0 ] });
+	const probes = fixture.probeCalls.length;
+	sandbox.overview({ running: true, pid: 24, started: [ stamp - 2, 0 ] });
+	assert.equal(fixture.probeCalls.length, probes, 'never start a probe after its time budget');
+	fixture.short = false;
+	Object.assign(sandbox, saved, { overview_cache: null });
+	reset();
 }
 
 let result = sandbox.overview();
@@ -600,7 +671,7 @@ assert.equal((source.match(/read_yaml\([^)]*, false\)/g) ?? []).length, 1,
 const acl = JSON.parse(fs.readFileSync(path.join(packageRoot,
 	'root/usr/share/rpcd/acl.d/luci-app-adguardhome.json'), 'utf8'));
 assert.ok(acl['luci-app-adguardhome'].read.ubus['luci.adguardhome'].includes('get_overview'));
-assert.match(source, /get_overview:\s*\{\s*call: function\(request\) \{\s*return deferred_read\(request, \(snapshot\) => overview_info\(snapshot\), 'overview'\);/);
+assert.match(source, /get_overview:\s*\{\s*args: \{ poll: false \},\s*call: function\(request\) \{\s*return deferred_read\(request, \(snapshot\) => overview_info\(snapshot\), 'overview'\);/);
 for (const unused of [ 'get_status', 'get_config_info' ]) {
 	assert.equal(sandbox.rpc[unused], undefined);
 	assert.ok(!acl['luci-app-adguardhome'].read.ubus['luci.adguardhome'].includes(unused));

@@ -26,6 +26,7 @@ const USERNAME_RE = /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$/;
 const callGetOverview = rpc.declare({
 	object: 'luci.adguardhome',
 	method: 'get_overview',
+	params: [ 'poll' ],
 	expect: { '': { status: {}, config: {} } },
 	reject: true,
 });
@@ -145,9 +146,9 @@ function waitForSettingsUpdate(token, scope) {
 	}, uncertainSettingsUpdateError);
 }
 
-async function getOverview(scope) {
+async function getOverview(scope, poll = false) {
 	try {
-		const result = await operation.requestActive(callGetOverview, scope);
+		const result = await operation.requestActive(() => callGetOverview(poll), scope);
 		return {
 			status: {
 				running: typeof result?.status?.running === 'boolean' ? result.status.running : null,
@@ -608,7 +609,7 @@ return view.extend({
 			if (this.statusPollCallback === statusPollCallback)
 				this.statusPollCallback = null;
 		};
-		const statusPollCallback = async () => {
+		const statusPollCallback = async (force = false) => {
 			if (!operation.isPageActive(pageScope)) {
 				removeStatusPoll();
 				return;
@@ -619,7 +620,7 @@ return view.extend({
 			const requestId = ++statusRequestId;
 			let current = null;
 			try {
-				current = await getOverview(pageScope);
+				current = await getOverview(pageScope, force !== true);
 			} catch (error) {
 				if (operation.isPageInactiveError(error)) {
 					removeStatusPoll();
@@ -734,7 +735,7 @@ return view.extend({
 	refreshOverviewStatus(scope) {
 		if (!operation.isPageActive(scope) || typeof this.statusPollCallback !== 'function')
 			return;
-		this.statusPollCallback().catch(error => {
+		this.statusPollCallback(true).catch(error => {
 			if (!operation.isPageInactiveError(error) && operation.isPageActive(scope))
 				console.error('Unable to refresh AdGuard Home status after an operation:', error);
 		});

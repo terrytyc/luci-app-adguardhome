@@ -4,14 +4,21 @@ load_settings() {
 	local configured_work_dir official_work official_config state_rc=0
 	local MEMORY_STATE_CHECK="$${1:-full}"
 	local read_only="$${2:-0}"
+	local settings_package="$$PLUGIN_CONFIG"
 	MONITOR_SETTINGS_READY=0
 	if [ "$$read_only" = 1 ]; then
 		uci_guard_config_file_valid "$${UCI_CONFIG_DIRECTORY}/$${OFFICIAL_CONFIG}" || return 1
-		uci_guard_no_delta "$$OFFICIAL_CONFIG" || return $$?
+		if [ "$${3:-}" = committed ]; then
+			# Absolute UCI names omit CLI deltas. Only read the saved options
+			# for an existing RAM generation. Never normalize or commit here.
+			settings_package="$${UCI_CONFIG_DIRECTORY}/$${OFFICIAL_CONFIG}"
+		else
+			uci_guard_no_delta "$$OFFICIAL_CONFIG" || return $$?
+		fi
 	else
 		ensure_managed_config_present || return $$?
 	fi
-	config_load "$$PLUGIN_CONFIG" || return 1
+	config_load "$$settings_package" || return 1
 	validate_loaded_merged_sections || {
 		log_error "Merged AdGuard Home UCI must contain exactly the named config and luci sections"
 		return 1

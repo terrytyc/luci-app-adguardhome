@@ -40,8 +40,11 @@ if [ "$1" = pre-commit ]; then
 		echo "Commit or revert pending UCI changes before running APK." >&2
 		exit 1
 	}
-	if explicit_plugin_removal; then set -- "$1" remove; fi
 fi
+
+# APK can retain the requested package because another world dependency
+# still needs it. Both phases then run under the same APK process.
+if explicit_plugin_removal; then set -- "$1" remove "$PPID"; fi
 
 if ! /etc/init.d/AdGuardHome apk_commit "$@"; then
 	logger -t AdGuardHome "APK $1 service check failed; inspect the AdGuard Home service"

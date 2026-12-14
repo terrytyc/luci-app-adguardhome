@@ -92,7 +92,11 @@ async function testLogPresentation() {
 	const state = loadLogView(async (method, source) => {
 		assert.equal(method, 'get_log');
 		queries++;
-		return { log: refreshed && source === 'core' ? 'newest\noldest' : '', source, lines: 0 };
+		assert.equal(source, 'both');
+		return {
+			core: { log: refreshed ? 'newest\noldest' : '', source: 'core', lines: 0 },
+			plugin: { log: '', source: 'plugin', lines: 0 },
+		};
 	});
 	const view = state.definition;
 	const root = view.render(await view.load());
@@ -121,11 +125,11 @@ async function testLogPresentation() {
 	assert.equal(view.logOutputs.plugin.wrap, 'soft');
 	wrap.attrs.change({ target: { checked: false } });
 	assert.equal(view.logOutputs.core.wrap, 'off');
-	assert.equal(queries, 2, 'folding and wrapping must not issue log queries');
+	assert.equal(queries, 1, 'folding and wrapping must not issue log queries');
 	view.lineSelect.value = '100';
 	refreshed = true;
 	await view.handleRefresh();
-	assert.equal(queries, 4, 'manual refresh must query each source exactly once');
+	assert.equal(queries, 2, 'manual refresh needs a single combined log request');
 	assert.equal(view.logOutputs.core.rows, 20);
 	assert.equal(view.logOutputs.plugin.rows, 1);
 	assert.equal(view.logOutputs.core.scrollTop, 0);
@@ -134,7 +138,7 @@ async function testLogPresentation() {
 async function testLogErrorPresentation() {
 	const initialFailure = loadLogView(async (method, source) => {
 		assert.equal(method, 'get_log');
-		return { error: `${source} reader failed`, source };
+		return { core: { error: 'core reader failed' }, plugin: { error: 'plugin reader failed' } };
 	});
 	const failedLoad = await initialFailure.definition.load.call(initialFailure.definition);
 	initialFailure.definition.render.call(initialFailure.definition, failedLoad);
@@ -149,9 +153,13 @@ async function testLogErrorPresentation() {
 	let refresh = false;
 	const partialFailure = loadLogView(async (_method, source) => {
 		if (!refresh)
-			return { log: `${source}-old`, lines: 1, source };
-		if (source === 'core')
-			return { error: 'core refresh failed', source };
+			return {
+				core: { log: 'core-old', lines: 1, source: 'core' },
+				plugin: { log: 'plugin-old', lines: 1, source: 'plugin' },
+			};
+		if (source === 'both')
+			return { core: { error: 'core refresh failed' }, plugin: { retry: true } };
+		assert.equal(source, 'plugin');
 		return { log: 'plugin-new', lines: 1, source };
 	});
 	const initial = await partialFailure.definition.load.call(partialFailure.definition);
@@ -177,13 +185,8 @@ async function testLogErrorPresentation() {
 const helpers = [
 	'requested_log_lines',
 	'requested_log_source',
-	'newest_first_log',
-	'read_log',
-].map(name => extractFunction(rpcSource, name)).join('\n')
-	// ucode's `for (value in array)` iterates values; JavaScript spells that
-	// dependency-free host-test operation as `for (value of array)`.
-	.replace('for (let line in split(output, \'\\n\'))',
-		'for (let line of split(output, \'\\n\'))');
+	'bounded_reader', 'append_log_line', 'read_logs', 'log_result',
+].map(name => extractFunction(rpcSource, name)).join('\n');
 
 const MAX_LOG_LENGTH = 512 * 1024;
 let logInput = '';
@@ -195,33 +198,38 @@ const sandbox = {
 	type(value) {
 		if (Number.isInteger(value))
 			return 'int';
-		return typeof value;
+		return Array.isArray(value) ? 'array' : typeof value;
 	},
 	length: value => value.length,
 	split: (value, separator) => value.split(separator),
 	push: (array, value) => array.push(value),
+	shift: array => array.shift(),
+	slice: (array, start, end) => array.slice(start, end),
+	match: (line, re) => line.match(re),
 	reverse: array => Array.from(array).reverse(),
 	join: (separator, array) => array.join(separator),
 	substr: (value, start, count) => value.substr(start, count),
 	index: (value, search) => value.indexOf(search),
 	popen(command, mode) {
 		assert.equal(mode, 'r');
-		// Feed fixture bytes to logread; execute the generated pipeline with the
-		// target's BusyBox shell and tail, including its original -n/-c arguments.
+		// Execute the actual session wrapper, substituting only the logd reader.
 		const reader = stalled ? 'sleep 15' : `busybox grep -E "$2"; return ${logStatus}`;
 		const script = command
 			.replace('/usr/bin/setsid /bin/sh', '/usr/bin/setsid busybox ash')
-			.replace('set -o pipefail', `logread() { ${reader}; }\nset -o pipefail`)
-			.replace('/sbin/logread', 'logread').replaceAll('/usr/bin/tail', 'busybox tail');
+			.replace('exec 9>&1', `logread() { ${reader}; }\nexec 9>&1`)
+			.replace('/sbin/logread', 'logread');
 		const args = [ 'ash', '-c', script ];
 		logProcess = process.platform === 'win32'
 			? spawnSync('wsl.exe', [ '--exec', 'busybox', ...args ], { input: logInput, encoding: 'utf8', windowsHide: true, timeout: 8000 })
 			: spawnSync('busybox', args, { input: logInput, encoding: 'utf8', timeout: 8000 });
 		assert.ifError(logProcess.error);
+		let offset = 0;
 		return {
 			read(limit) {
-				assert.equal(limit, MAX_LOG_LENGTH + 1);
-				return logProcess.stdout.slice(0, limit);
+				assert.equal(limit, 8192);
+				const chunk = logProcess.stdout.slice(offset, offset + limit);
+				offset += chunk.length;
+				return chunk;
 			},
 			close: () => logProcess.status,
 		};
@@ -231,8 +239,7 @@ vm.createContext(sandbox);
 vm.runInContext(`${helpers}\nthis.testHelpers = {
 	requested_log_lines,
 	requested_log_source,
-	newest_first_log,
-	read_log,
+	read_log: (lines, source) => log_result(read_logs(), source, lines),
 };`, sandbox, { filename: rpcPath });
 
 const tested = sandbox.testHelpers;
@@ -249,17 +256,11 @@ assert.equal(tested.requested_log_source('plugin'), 'plugin');
 assert.equal(tested.requested_log_source('all'), 'core');
 assert.equal(tested.requested_log_source(undefined), 'core');
 
-assert.deepEqual(
-	JSON.parse(JSON.stringify(tested.newest_first_log(
-		'oldest\nmiddle\nnewest\n', 'plugin'
-	))),
-	{ log: 'newest\nmiddle\noldest', lines: 3, source: 'plugin' }
-);
-assert.deepEqual(
-	JSON.parse(JSON.stringify(tested.newest_first_log('', 'core'))),
-	{ log: '', lines: 0, source: 'core' }
-);
-
+assert.equal(tested.requested_log_source('both'), 'both');
+logInput = 'AdGuardHome: oldest\n' + 'AdGuardHome[1]: repeated\n'.repeat(900) + 'AdGuardHome: latest\n';
+const pair = tested.read_log(100, 'both');
+assert.equal(pair.plugin.log, 'AdGuardHome: latest\nAdGuardHome: oldest');
+assert.equal(pair.core.lines, 100);
 logInput = 'AdGuardHome[1]: oldest\nAdGuardHome: plugin\nAdGuardHome[1]: newest\n';
 for (const source of [ 'core', 'plugin' ]) {
 	const result = tested.read_log(100, source);
@@ -279,8 +280,6 @@ assert.equal(largeLog.log, largeLines.slice(-474).reverse().join('\n'),
 	'only the oldest incomplete record may be discarded at the byte limit');
 assert.equal(largeLog.lines, 474);
 assert.ok(Buffer.byteLength(largeLog.log) <= MAX_LOG_LENGTH);
-assert.equal(Buffer.byteLength(logProcess.stdout), MAX_LOG_LENGTH + 1,
-	'the pipeline itself must bound output before read() consumes it');
 logInput = 'AdGuardHome[1]:'.padEnd(MAX_LOG_LENGTH - 1, 'x') + '\n';
 assert.equal(tested.read_log(100, 'core').log, logInput.slice(0, -1),
 	'a complete record exactly at the byte limit must remain intact');
@@ -297,12 +296,12 @@ for (const lines of [ 100, 300, 500 ])
 logStatus = 7;
 assert.equal(tested.read_log(100, 'core').error,
 	'The system log reader exited unsuccessfully',
-	'pipefail must expose a failed logread even when both tail commands succeed');
+	'a failed logread must be reported');
 logStatus = 0;
 logInput = '';
 stalled = true;
 assert.equal(tested.read_log(100, 'plugin').error, 'The system log reader exited unsuccessfully',
-	'the session deadline must terminate a stalled reader and both tails before the host timeout');
+	'the session deadline must terminate the stalled reader before the host timeout');
 stalled = false;
 assert.equal(tested.read_log(100, 'core').log, '');
 
@@ -310,23 +309,10 @@ assert.ok(rpcSource.includes('exec /usr/bin/setsid /bin/sh -c'),
 	'the timeout signal must be confined to the log command session');
 assert.doesNotMatch(rpcSource, /logread[^\n]*\$\{requested_source\}/,
 	'caller-controlled source must never enter a shell command');
-assert.match(rpcSource, /pipe\.read\(MAX_LOG_LENGTH \+ 1\)/,
-	'log reads must remain bounded');
-const readLogSource = extractFunction(rpcSource, 'read_log');
-assert.doesNotMatch(readLogSource, /return \{ log: '', lines: 0, source \};/,
-	'log reader failures must not be reported as a successful empty log');
-assert.match(readLogSource, /return \{ error: 'Unable to read the system log', source \};/,
-	'log read exceptions must be exposed to the caller');
-assert.match(readLogSource, /status != 0[\s\S]*?error:/,
-	'non-zero log pipeline status must be exposed to the caller');
-assert.match(rpcSource, /args: \{ source: 'core', lines: 100 \}/,
-	'get_log must declare the bounded source and line arguments');
-
+assert.match(rpcSource, /pipe\.read\(8192\)/, 'read logs in bounded chunks');
+assert.match(rpcSource, /args: \{ source: 'core', lines: 100 \}/);
 assert.match(viewSource, /params: \[ 'source', 'lines' \]/);
-assert.match(viewSource, /fetchLog\('core', DEFAULT_LINES, pageScope\)/);
-assert.match(viewSource, /fetchLog\('plugin', DEFAULT_LINES, pageScope\)/);
-assert.match(viewSource, /Promise\.all\(\[/,
-	'the two independent sources should load together');
+assert.match(viewSource, /callGetLog\('both', lines\)/);
 assert.match(viewSource, /typeof result\?\.error === 'string'[\s\S]*?throw new Error\(result\.error\)/,
 	'the log view must surface RPC reader failures instead of showing an empty success');
 const normalizeLogSource = extractFunction(viewSource, 'normalizeLog');

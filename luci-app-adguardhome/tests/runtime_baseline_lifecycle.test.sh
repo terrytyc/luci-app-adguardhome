@@ -96,7 +96,9 @@ integration_status_locked() { :; }
 sync_monitor_instance() { printf 'monitor\n' >>"$events"; }
 orchestrate_core_locked() { printf 'restart\n' >>"$events"; }
 assert_light_apply() {
-	local operation requested_interval requested_mode revision
+	local operation requested_interval requested_mode revision QUERYLOG_PROCESS
+	querylog_process_identity "$current_pid"
+	printf '%s|verified\n' "$QUERYLOG_PROCESS" >"$NORMALIZER_RUNTIME_DIR/querylog-runtime"
 	for operation in unchanged interval dns; do
 		STORED_INTERVAL=60 STORED_MODE=none
 		requested_interval=60 requested_mode=none

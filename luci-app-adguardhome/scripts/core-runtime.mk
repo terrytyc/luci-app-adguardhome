@@ -11,6 +11,33 @@ core_runtime_fingerprint() (
 	snapshot="$${runtime_check_directory}/AdGuardHome.yaml"
 	snapshot_config_file "$$config_file" "$$snapshot" "" "" || exit 1
 	yaml_hash="$$SNAPSHOT_CONFIG_HASH"
+	if [ "$${1:-}" = previous-protection ]; then
+		# A protection toggle is persisted by the core itself. Reconstruct
+		# only the opposite canonical value. Every other byte, including
+		# whitespace, must still match the trusted startup fingerprint.
+		yaml_hash="$$(/usr/bin/ucode -e '
+			import { readfile } from "fs";
+			import { sha256 } from "digest";
+			let yaml = readfile(ARGV[0], 524289);
+			if (!yaml || length(yaml) > 524288) exit(1);
+			let lines = split(yaml, "\n"), section = false, changed = false;
+			for (let i = 0; i < length(lines); i++) {
+				if (match(lines[i], /^[^ \t]/))
+					section = lines[i] == "filtering:";
+				if (!section || !match(lines[i], /^  protection_enabled:/))
+					continue;
+				if (changed) exit(1);
+				if (lines[i] == "  protection_enabled: true")
+					lines[i] = "  protection_enabled: false";
+				else if (lines[i] == "  protection_enabled: false")
+					lines[i] = "  protection_enabled: true";
+				else exit(1);
+				changed = true;
+			}
+			if (!changed) exit(1);
+			print(sha256(join("\n", lines)));
+		' "$$snapshot")" || exit 1
+	fi
 	# Only the official section affects the core. DNS mode and the RAM timer
 	# belong to the coordinator; all other official options remain significant.
 	official="$$(uci -q show "$${OFFICIAL_CONFIG}.$${OFFICIAL_SECTION}")" || exit 1

@@ -13,7 +13,8 @@ source_file="${1:-${script_dir}/../root/usr/share/rpcd/ucode/luci.adguardhome}"
 for helper in $(sed -n 's/^function \([A-Za-z_][A-Za-z0-9_]*\)(.*/\1/p' "$source_file"); do
 	awk -v helper="$helper" '
 		$0 ~ "^function " helper "\\(" { definitions++; definition_line = NR; next }
-		$0 ~ helper "\\(" && !first_call_line { first_call_line = NR }
+		# A deferred worker passed by name also binds at the call site.
+		($0 ~ helper "\\(" || $0 ~ "deferred_read\\(request, " helper ",") && !first_call_line { first_call_line = NR }
 		END {
 			if (definitions != 1 || !first_call_line || definition_line >= first_call_line) {
 				printf "%s must be declared once before its first call (definition %d, call %d)\n", helper, definition_line, first_call_line > "/dev/stderr"

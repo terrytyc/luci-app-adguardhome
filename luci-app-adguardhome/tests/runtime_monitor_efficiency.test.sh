@@ -15,7 +15,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
 grep -qx MONITOR_INTERVAL=30 "$init_file"
-for name in reconcile_core_locked monitor_interval_locked monitor wait_for_core_ready \
+for name in reconcile_core_locked monitor_interval_locked memory_read_committed_active monitor wait_for_core_ready \
 	normalize_memory_writeback_interval; do
 	eval "$(function_body "$init_file" "$name")"
 done
@@ -76,6 +76,48 @@ TEST_ENABLED=1
 TEST_MODE=dnsmasq-upstream
 reconcile_core_locked
 [ "$(cat "$events")" = "$(printf 'settings\ndns-port\nsnapshot\nsocket\nintegration')" ]
+
+# A failed read can never establish DNS. Keep the previous route only when
+# the owned sockets and the complete previously managed rule still agree.
+(
+	eval "$(function_body "$init_file" is_valid_port)"
+	PLUGIN_CONFIG=adguardhome PLUGIN_SECTION=luci MANAGED_DNSMASQ_UPSTREAM=managed_dnsmasq_upstream
+	FIREWALL_SECTION=AdGuardHome
+	uci() {
+		case "$TEST_MODE:$*" in
+			'dnsmasq-upstream:-q get adguardhome.luci.managed_dnsmasq_upstream'|\
+			'redirect:-q get firewall.AdGuardHome.dest_port') printf '%s\n' "$RECORDED_PORT" ;;
+			*) return 1 ;;
+		esac
+	}
+	load_runtime_dns_port() { record dns-port; return "$READ_RC"; }
+	dns_port_listening() { record "socket:$dns_port"; [ "$TEST_RUNNING" = 1 ]; }
+	integration_matches_desired() { record integration; [ "$MATCH" = 1 ]; }
+	core_respawn_pending() { return 1; }
+	for TEST_MODE in dnsmasq-upstream redirect; do
+		: >"$events"
+		READ_RC=2 TEST_RUNNING=1 MATCH=1 RECORDED_PORT=53335
+		rc=0
+		reconcile_core_locked || rc=$?
+		[ "$rc" = 1 ]
+		[ "$(cat "$events")" = "$(printf 'settings\ndns-port\nsnapshot\nsocket:53335\nintegration')" ]
+		: >"$events"
+		RECORDED_PORT=53 reconcile_core_locked
+		[ "$(cat "$events")" = "$(printf 'settings\ndns-port\ncleanup')" ]
+		: >"$events"
+		MATCH=0
+		reconcile_core_locked
+		[ "$(tail -1 "$events")" = cleanup ]
+		: >"$events"
+		MATCH=1 TEST_RUNNING=0
+		reconcile_core_locked
+		[ "$(cat "$events")" = "$(printf 'settings\ndns-port\nsnapshot\nsocket:53335\ncleanup')" ]
+		: >"$events"
+		READ_RC=1 TEST_RUNNING=1
+		reconcile_core_locked
+		[ "$(cat "$events")" = "$(printf 'settings\ndns-port\ncleanup')" ]
+	done
+)
 
 # Start/apply readiness remains a short one-second stable-listener check,
 # including none mode.  Only the long-lived monitor skips none-mode probes.
@@ -306,7 +348,8 @@ events="${test_tmp}/monitor"
 			*) record unexpected-clock; return 1 ;;
 		esac
 	}
-	sleep() {
+	monitor_timer_open() { :; }
+	monitor_wait() {
 		[ "$*" = 30 ] || exit 1
 		record "state:${ROUND}:${next_writeback}:${last_interval}"
 	}

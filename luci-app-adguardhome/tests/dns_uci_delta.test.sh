@@ -60,6 +60,8 @@ config_foreach() {
 	done
 }
 reload_service_if_present() { :; }
+dnsmasq_withdraw_policy() { DNSMASQ_RELOAD=reload; }
+wait_for_dnsmasq_frontend() { :; }
 refresh_managed_config_snapshot() { [ "${TEST_SNAPSHOT_FAIL:-0}" != 1 ]; }
 memory_durability_barrier() { :; }
 dns_ipv6_listening() { return 1; }

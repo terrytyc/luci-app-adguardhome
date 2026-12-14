@@ -1,5 +1,8 @@
 #!/bin/sh
 
+if ! (set -o pipefail) 2>/dev/null; then
+	exec busybox ash "$0" "$@"
+fi
 set -eu
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
@@ -10,11 +13,14 @@ trap 'rm -rf "$test_tmp"' EXIT
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
 for name in yaml_runtime_ports yaml_get_section_value load_runtime_dns_port \
+	path_contains_symlink trusted_root_file_source capture_root_file_bytes runtime_yaml_stream querylog_kill_group \
 	snapshot_config_file secure_active_config active_config_hash held_config_hash is_valid_port; do
 	eval "$(function_body "$init_file" "$name")"
 done
 
 yaml="${test_tmp}/AdGuardHome.yaml"
+work_dir="$test_tmp"
+MAX_YAML_SIZE=524288
 calls="${test_tmp}/calls"
 awk() { printf 'awk\n' >>"$calls"; command awk "$@"; }
 # Frozen r5 (1c41900b) reader: compare complete success/rejection and effective
@@ -101,6 +107,7 @@ ports_match '53 3000' "dns:\n  port: '53'\nhttp:\n  address: '[::1]:3000'\n"
 ports_match '53335 3000' 'dns:\n    port: 1\n  port: 53335\nhttp:\n    address: 0.0.0.0:9\n  address: 0.0.0.0:3000\n'
 ports_match '53335 0' 'dns:\n  port: 53335\n  nested:\n    port: 53\nhttp:\n  address: missing-port\n'
 ports_match '53335 0' 'dns:\n  port: 53335\n'
+ports_match '53335 0' '# 中文\ndns:\n  port: 53335'
 ports_match '53335 0' 'dns:\n  port: 53335\ntls:\n  port_https: 0\n  port_dns_over_tls: 853\n'
 ports_match '53335 3000' 'dns:\n # shallow comment\n    port: 53335\nhttp:\n # another comment\n    address: 0.0.0.0:3000\n'
 for fixture in \
@@ -285,10 +292,32 @@ fi
 
 # The complete monitor-reader path also detects port collisions and explicit
 # port 53 integration restrictions without calculating a disposable hash.
+eval "$(function_body "$init_file" capture_root_file_bytes)"
 ROOT_PRIVATE=1
 config_file="$yaml"
 redirect_mode=none
 log_error() { :; }
+rc=0
+load_runtime_dns_port || rc=$?
+[ "$rc" = 1 ] # oversized
+printf 'dns:\n  port: 53335\n' >"$yaml"
+(
+	mktemp() { return 1; }
+	load_runtime_dns_port
+	[ "$dns_port" = 53335 ]
+	for fault in short longer partial_failure; do
+		runtime_yaml_stream() {
+			case "$fault" in
+				short) printf 'dns:\n  port: 53335\n' ;;
+				longer) printf 'dns:\n  port: 53335\n\n\n' ;;
+				partial_failure) printf 'dns:\n  port: 53335\n\n'; return 1 ;;
+			esac
+		}
+		rc=0
+		load_runtime_dns_port || rc=$?
+		[ "$rc" = 2 ]
+	done
+)
 printf 'dns:\n  port: 53335\nhttp:\n  address: 0.0.0.0:053335\n' >"$yaml"
 if load_runtime_dns_port; then exit 1; fi
 printf 'dns:\n  port: 53\n' >"$yaml"
@@ -312,11 +341,11 @@ load_runtime_dns_port
 		eval "$(function_body "$init_file" "$name")"
 	done
 	ROTATE=once
-	run_bounded() {
-		shift 2
-		"$@" || return 1
+	runtime_yaml_stream() {
+		/bin/dd if=/proc/self/fd/8 bs=4096 count=129 2>/dev/null || return 1
+		printf '\n'
 		printf 'capture\n' >>"$calls"
-		if [ "$ROTATE" = always ] || [ "$(wc -l <"$calls")" = 1 ]; then
+		if [ "$ROTATE" = always ] || [ "$(grep -c '^capture$' "$calls")" = 1 ]; then
 			cp "$config_file" "${config_file}.new"
 			mv "${config_file}.new" "$config_file"
 		fi
@@ -327,10 +356,9 @@ load_runtime_dns_port
 	[ "$(grep -c '^capture$' "$calls")" = 2 ]
 	ROTATE=always
 	: >"$calls"
-	if load_runtime_dns_port; then
-		printf 'repeated YAML replacement unexpectedly accepted\n' >&2
-		exit 1
-	fi
+	rc=0
+	load_runtime_dns_port || rc=$?
+	[ "$rc" = 2 ]
 	[ "$(grep -c '^capture$' "$calls")" = 2 ]
 )
 
