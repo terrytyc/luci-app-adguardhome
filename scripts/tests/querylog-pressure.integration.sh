@@ -115,6 +115,54 @@ write "$target/$current" 1025
 write "$target/$current" 1026
 [[ -z $(probe save "$(plan)" online) ]]
 rm "$data/$current" "$target/$current"
+# After EBUSY the final stopped copy sees disk at work/data. The original
+# RAM binding must still protect ordinary data without refilling a rotation.
+(
+	. luci-app-adguardhome/tests/lib/function-body.sh
+	eval "$(function_body luci-app-adguardhome/root/etc/init.d/AdGuardHome memory_finish_busy_copy)"
+	mkdir "$data/query logs" "$target/query logs" "$base/detached"
+	chown 853:853 "$data/query logs" "$target/query logs"
+	config "$data/query logs"
+	record=$(probe record)
+	export AGH_QUERYLOG_STOPPED_YAML="${record##*$'\n'}"
+	write "$data/query logs/$old" 2048
+	write "$target/query logs/$old" 64
+	write "$data/ordinary" 64
+	write "$target/fill" 6144
+	budget=$(plan stopped)
+	[[ $budget == '64 query logs' && $(probe save "$budget" stopped) == 'query logs 1' ]]
+	[[ ! -e "$target/query logs/$old" ]]
+	mount --bind "$data" "$base/detached"
+	mount --bind "$target" "$data"
+	MEMORY_DATA_DIR="$base/detached"
+	data=$MEMORY_DATA_DIR
+	memory_bindings_valid() { [[ $work/data -ef $target && ! $data -ef $target ]]; }
+	memory_copy_stopped_data_locked() {
+		[[ $(plan stopped) == "$budget" ]] || return 1
+		[[ $(probe save "$budget" stopped) == 'query logs 1' ]] || return 1
+		[[ $(AGH_QUERYLOG_STOPPED_YAML= plan stopped) == '2112 /' ]] || return 1
+		[[ $(plan online) == '2112 /' ]] || return 1
+		mv "$data/query logs" "$data/previous"
+		mkdir "$data/query logs"
+		if probe save "$budget" stopped 2>/dev/null; then return 1; fi
+		rmdir "$data/query logs"
+		mv "$data/previous" "$data/query logs"
+		# A replaced YAML with identical bytes invalidates even the new pass.
+		write "$target/query logs/$old" 64
+		cp "$work/AdGuardHome.yaml" "$work/new"
+		mv "$work/new" "$work/AdGuardHome.yaml"
+		[[ $(plan stopped) == '2048 /' ]] || return 1
+		if probe save "$budget" stopped 2>/dev/null; then return 1; fi
+		[[ -s "$target/query logs/$old" && -s "$data/query logs/$old" ]]
+	}
+	memory_finish_busy_copy "$work"
+	umount "$work/data"
+	umount "$base/detached"
+	rm "$work/data/ordinary" "$target/fill" "$work/data/query logs/$old" "$target/query logs/$old"
+	rmdir "$work/data/query logs" "$target/query logs" "$base/detached"
+)
+config ''
+echo 'ok - detached final copy rechecks RAM identity and YAML before omitting reclaimed logs'
 # A byte-identical sparse target needs no allocation with checksum rsync.
 # Both phases keep the full estimate until actual pressure calls for a
 # second comparison. Live exclusions are scoped to just this one copy.

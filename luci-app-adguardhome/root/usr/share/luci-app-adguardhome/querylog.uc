@@ -469,10 +469,25 @@ function main(mode, work, backing, arg) {
 		print(path + '\n');
 		return;
 	}
-	let signature = null;
+	let signature = null, logical = path;
+	let detached = saving && getenv('AGH_QUERYLOG_DETACHED_DATA');
+	if (detached) {
+		// After EBUSY the overlay is gone, but the authenticated RAM source
+		// and backing alias remain. Bind to the original inodes and YAML,
+		// retaining the configured path as part of the recorded signature.
+		if ((ARGV[4] != 'stopped' && ARGV[4] != 'verify') ||
+		    !getenv('AGH_QUERYLOG_STOPPED_YAML') || (mode == 'plan' && arg != detached) ||
+		    !same_entry(data, lstat(backing)) || !path ||
+		    (path != data && index(path, data + '/') != 0))
+			path = null;
+		else {
+			path = detached + substr(path, length(data));
+			data = detached;
+		}
+	}
 	if (directory(path) && directory(data))
 		signature = identity(lstat(work)) + '|' + identity(lstat(data)) +
-			'|' + identity(lstat(path)) + '|' + path;
+			'|' + identity(lstat(path)) + '|' + logical;
 	let yaml = lstat(work + '/AdGuardHome.yaml');
 	let revision = yaml ? join(':', [ identity(yaml), yaml.size, yaml.mtime, yaml.ctime ]) : null;
 	if (mode == 'bind' || mode == 'record' || mode == 'respawn') {

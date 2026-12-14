@@ -1325,6 +1325,9 @@ memory_finish_busy_copy() (
 	# A short-lived writer can exit between EBUSY and the next process
 	# check. Recheck bytes after ordinary writers can no longer reach RAM.
 	local MEMORY_MOUNTS_SUSPENDED=1 MEMORY_DETACHED_COPY=1
+	# The logical data path now sees disk. Only this final pass may resolve
+	# the original query-log binding against the detached RAM directory.
+	export AGH_QUERYLOG_DETACHED_DATA="$MEMORY_DATA_DIR"
 	memory_bindings_valid "$1" && memory_copy_stopped_data_locked &&
 		memory_bindings_valid "$1"
 )
