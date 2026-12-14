@@ -2,7 +2,7 @@
 # rc.common does not enable nounset; real YAML helpers accept omitted arguments.
 set -e
 
-# Exercise real uid permissions, cp and bind mounts without changing the host's
+# Exercise real uid permissions, rsync and bind mounts without changing the host's
 # mount namespace. These are test-host tools, never runtime dependencies.
 if [ "${ADGUARDHOME_TEST_PRIVATE_MOUNTS:-0}" != 1 ]; then
 	if [ "$(id -u)" != 0 ] || ! command -v unshare >/dev/null 2>&1 ||
@@ -63,7 +63,7 @@ run_bounded() {
 			[ "${TEST_FAIL_SCAN:-0}" != 1 ] || [ "$4" != "$MEMORY_DATA_DIR" ] || return 1
 		fi
 		[ "$operation" != AGHMemoryCheck ] || printf '%s\n' "$4" >>"$test_tmp/scans"
-		[ "$executable" != /bin/cp ] || [ "${TEST_FAIL_COPY:-0}" != 1 ] || return 1
+		[ "$operation" != AGHMemoryCopy ] || [ "${TEST_FAIL_COPY:-0}" != 1 ] || return 1
 		[ "$operation" != AGHMemorySave ] || [ "${TEST_FAIL_COPY:-0}" != 1 ] || return 1
 		[ "$operation" != AGHDataPrune ] || [ "${TEST_FAIL_PRUNE:-0}" != 1 ] || return 1
 		if [ "$executable" = /bin/sh ]; then
@@ -273,7 +273,7 @@ remove_prepared
 	[ "$(wc -l <"$test_tmp/identity-calls")" = 14 ]
 	remove_prepared
 
-	for failure in capacity copy prune; do
+	for failure in capacity copy prune sync; do
 		set_fixture "writeback-$failure-failure"
 		seed_data
 		memory_prepare_runtime_locked
@@ -285,6 +285,7 @@ remove_prepared
 			capacity) TEST_FAIL_CAPACITY=1 ;;
 			copy) TEST_FAIL_COPY=1 ;;
 			prune) TEST_FAIL_PRUNE=1 ;;
+			sync) memory_durability_barrier() { return 1; } ;;
 		esac
 		if memory_deactivate_locked; then
 			printf 'RAM was removed after a failed %s\n' "$failure" >&2
@@ -293,12 +294,68 @@ remove_prepared
 		[ "$MEMORY_ACTIVE" = 1 ] && [ -f "$MEMORY_STATE_FILE" ]
 		[ "$persistent_work_dir/data" -ef "$MEMORY_DATA_DIR" ]
 		[ "$(cat "$MEMORY_DATA_DIR/saved")" = 'RAM update' ]
-		[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/stale")" = 'keep on failure' ]
+		if [ "$failure" = sync ]; then
+			# Pruning already succeeded but the durability barrier failed.
+			[ ! -e "$MEMORY_BACKING_DATA_MOUNT/stale" ]
+			memory_bindings_valid "$persistent_work_dir"
+			memory_durability_barrier() { return 0; }
+		else
+			[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/stale")" = 'keep on failure' ]
+		fi
 		TEST_FAIL_CAPACITY=0 TEST_FAIL_COPY=0 TEST_FAIL_PRUNE=0
 		remove_prepared
 		[ "$(cat "$persistent_work_dir/data/saved")" = 'RAM update' ]
 	done
 )
+
+# Exercise real EBUSY from a held directory descriptor. Only the waiting
+# period is simulated. Both mounts must exist throughout each pause, and
+# retries must never replay the already committed copy, prune or sync.
+for side in overlay backing; do
+	for policy in transient persistent writer; do (
+		set_fixture "busy-$side-$policy"
+		seed_data
+		memory_prepare_runtime_locked
+		chown 853:853 "$persistent_work_dir" "$persistent_config_file"
+		printf 'new RAM data\n' >"$MEMORY_DATA_DIR/saved"
+		held="$persistent_work_dir/data"
+		[ "$side" = overlay ] || held="$MEMORY_BACKING_DATA_MOUNT"
+		exec 173<"$held"
+		: >"$test_tmp/waits"
+		: >"$test_tmp/syncs"
+		memory_durability_barrier() { printf 'sync\n' >>"$test_tmp/syncs"; }
+		sleep() {
+			memory_bindings_valid "$persistent_work_dir" || exit 1
+			printf '%s\n' "$1" >>"$test_tmp/waits"
+			[ "$policy" = persistent ] || exec 173<&-
+			# A writer may appear while an unrelated reader lets go.
+			if [ "$policy" = writer ]; then adguard_uid_process_exists() { return 0; }; fi
+		}
+		rc=0
+		memory_deactivate_locked 2>"$test_tmp/diagnostic" || rc=$?
+		[ "$(cat "$test_tmp/syncs")" = sync ]
+		if [ "$policy" != transient ]; then
+			[ "$rc" = 1 ] && [ "$MEMORY_ACTIVE" = 1 ] || exit 1
+			if [ "$policy" = writer ]; then
+				[ "$(cat "$test_tmp/waits")" = 1 ]
+				grep -Fq 'unsafe to retry' "$test_tmp/diagnostic"
+				adguard_uid_process_exists() { return 1; }
+			else
+				[ "$(cat "$test_tmp/waits")" = "$(printf '1\n2\n4')" ]
+				grep -Fq "$side mount busy after retries" "$test_tmp/diagnostic"
+				exec 173<&-
+			fi
+			[ -f "$MEMORY_STATE_FILE" ] && [ ! -e "$MEMORY_STATE_FILE.retired" ] || exit 1
+			memory_state_load light
+			cmp "$MEMORY_DATA_DIR/saved" "$MEMORY_BACKING_DATA_MOUNT/saved"
+			remove_prepared
+		else
+			[ "$rc" = 0 ] && [ "$(cat "$test_tmp/waits")" = 1 ] || exit 1
+			[ ! -e "$MEMORY_RUNTIME_DIR" ]
+		fi
+		[ "$(cat "$persistent_work_dir/data/saved")" = 'new RAM data' ]
+	); done
+done
 
 # If official path restoration cannot allocate scratch space, restore the
 # original pair without depending on a fresh scan or rewriting the record.

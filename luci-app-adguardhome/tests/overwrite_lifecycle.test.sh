@@ -30,7 +30,8 @@ for body in "$preinst" "$postinst" "$prerm" "$postrm"; do
 done
 
 overwrite_block="$(printf '%s\n' "$preinst" |
-	sed -n '/^if \[ -e \/etc\/init.d\/AdGuardHome \]/,/^fi$/p')"
+	sed -n '/^coordinator_budget() {/,/^program_files=/{ /^program_files=/!p; }
+	        /^coordinator_retry=0$/,/^fi$/p' | sed 's/\$\$/$/g')"
 for required in \
 	'[ -f /etc/init.d/AdGuardHome ]' \
 	'[ ! -L /etc/init.d/AdGuardHome ]' \
@@ -89,6 +90,51 @@ if (
 fi
 grep -q 'Unable to withdraw DNS takeover' "$test_tmp/stop-error"
 [ "$(cat "$stop_marker")" = "$(printf 'stop\ndo_redirect 0')" ]
+
+# Replay old coordinators with a fake monotonic clock. Stderr can contain
+# secrets or no useful diagnostics at all. Both paths must have one bounded
+# retry, consuming the original deadline and retaining RAM on failure.
+retry_block="$(printf '%s\n' "$preinst" |
+	sed -n '/^if \[ "\$\$coordinator_retry" = 1 \]; then$/,/^fi$/p' |
+	sed 's/\$\$/$/g; s|/tmp/luci-app-adguardhome-memory/state|$test_tmp/state|g')"
+runtime_overwrite="$(printf '%s\n' "$runtime_overwrite" |
+	sed 's|/proc/uptime|$test_tmp/clock|g')"
+printf 'unsaved\n' >"$test_tmp/state"
+for failure in busy silent timeout; do
+	printf '100.0 200.0\n' >"$test_tmp/clock"
+	: >"$stop_marker"
+	if (
+		run_bounded() {
+			printf '%s %s\n' "$1" "$4" >>"$stop_marker"
+			if [ "$4" = do_redirect ]; then return 0; fi
+			case "$failure" in
+				busy) printf 'umount: SECRET: Resource busy\n' >&2 ;;
+				timeout) return 124 ;;
+			esac
+			# The initial stop consumed 60 seconds.
+			printf '160.0 200.0\n' >"$test_tmp/clock"
+			return 1
+		}
+		sleep() {
+			printf 'sleep %s\n' "$1" >>"$stop_marker"
+			printf '163.0 200.0\n' >"$test_tmp/clock"
+		}
+		eval "$runtime_overwrite"
+		eval "$retry_block"
+	) 2>"$test_tmp/stop-error"; then
+		printf 'failed stop was accepted: %s\n' "$failure" >&2
+		exit 1
+	fi
+	grep -q 'apk fix luci-app-adguardhome' "$test_tmp/stop-error"
+	if grep -q SECRET "$test_tmp/stop-error"; then exit 1; fi
+	[ "$(cat "$test_tmp/state")" = unsaved ]
+	if [ "$failure" = timeout ]; then
+		[ "$(cat "$stop_marker")" = '180 stop' ]
+	else
+		[ "$(cat "$stop_marker")" = "$(printf '180 stop\n120 do_redirect\nsleep 3\n117 stop')" ]
+	fi
+	if [ "$failure" = busy ]; then grep -q 'RAM mount busy' "$test_tmp/stop-error"; fi
+done
 
 managed_block="$(sed -n \
 	'/^if \[ "$(uci -q get "$UCI_CONFIG.$LUCI_SECTION")" = luci \]; then$/,/^fi$/p' \

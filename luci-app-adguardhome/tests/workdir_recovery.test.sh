@@ -12,6 +12,7 @@ mkdir -p "$work_dir/data/filters"
 printf 'dns:\n  port: 5353\n' >"$config_file"
 cp "$config_file" "$base/saved"
 log_error() { :; }
+querylog_guard() { :; }
 validate_work_dir_mount_dependency() { :; }
 fake_official() { [ "$1" = start ] && echo start >>"$base/calls"; }
 OFFICIAL_SERVICE=fake_official

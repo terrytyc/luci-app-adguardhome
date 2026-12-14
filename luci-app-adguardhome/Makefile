@@ -7,7 +7,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/run-bounded.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.5.2
+PKG_VERSION:=3.5.3
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -226,6 +226,54 @@ stop_adguardhome_processes() {
 	return 1
 }
 
+# Both old coordinator attempts and DNS withdrawal share one monotonic
+# deadline. Never restart the 180-second timeout after a blocked write-back.
+coordinator_budget() {
+	local now rest
+	read -r now rest </proc/uptime || return 1
+	now="$${now%%.*}"
+	case "$$now" in ''|*[!0-9]*) return 1 ;; esac
+	[ -n "$$coordinator_start" ] || coordinator_start="$$now"
+	coordinator_left=$$((180 - (now - coordinator_start)))
+	[ "$$coordinator_left" -gt 0 ] && [ "$$coordinator_left" -le 180 ]
+}
+
+stop_coordinator() {
+	local details rc=0
+	stop_reason=unknown
+	coordinator_budget || { stop_reason=timeout; return 1; }
+	# The installed script may predate structured cleanup diagnostics.
+	# Drain stderr but keep at most 4 KiB in memory, never echo its contents.
+	details="$$(
+		set -o pipefail
+		export LC_ALL=C
+		if [ "$$coordinator_left" = 180 ]; then
+			run_bounded 180 5 /etc/init.d/AdGuardHome stop
+		else
+			run_bounded "$$coordinator_left" 5 /etc/init.d/AdGuardHome stop
+		fi 2>&1 >/dev/null | { dd bs=512 count=8 2>/dev/null; cat >/dev/null; }
+	)" || rc=$$?
+	[ "$$rc" != 0 ] || return 0
+	case "$$rc:$$details" in
+		124:*) stop_reason=timeout ;;
+		*"mount busy after retries"*) stop_reason=busy ;;
+		*umount:*busy*) stop_reason=legacy-busy ;;
+		*"AdGuard Home RAM stop:"*) stop_reason=ram ;;
+	esac
+	return 1
+}
+
+cleanup_incomplete() {
+	echo "Unable to finish coordinator cleanup; recovery data was kept." >&2
+	case "$$stop_reason" in
+		busy|legacy-busy) echo "RAM mount busy. Leave data directories and close files held there." >&2 ;;
+		timeout) echo "AdGuard Home coordinator cleanup timed out." >&2 ;;
+		*) echo "Check logread for AdGuard Home stop, write-back, sync and mount errors." >&2 ;;
+	esac
+	echo "Keep the router running. After resolving the cause, run: apk fix luci-app-adguardhome" >&2
+	exit 1
+}
+
 program_files="/etc/init.d/AdGuardHome /etc/uci-defaults/40_luci-AdGuardHome /etc/hotplug.d/acme/95-AdGuardHome"
 for file in $$program_files; do
 	for target in "$$file" "$$file.apk-new"; do
@@ -242,22 +290,26 @@ services="$$(ubus -t 5 -S call service list | adguardhome_inventory services)" |
 	exit 1
 }
 coordinator_retry=0
+coordinator_start=
+cd / || exit 1
 if [ -e /etc/init.d/AdGuardHome ] || [ -L /etc/init.d/AdGuardHome ]; then
 	if [ -f /etc/init.d/AdGuardHome ] && [ ! -L /etc/init.d/AdGuardHome ] &&
 	   [ -x /etc/init.d/AdGuardHome ]; then
-		run_bounded 180 5 /etc/init.d/AdGuardHome stop >/dev/null 2>&1 || {
+		stop_coordinator || {
+			[ "$$stop_reason" != timeout ] || cleanup_incomplete
 			if grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome; then
 				# A failed stop can mean a resolver still points at the live
 				# core. The old coordinator must finish DNS withdrawal before
 				# deleting any procd instance or sweeping foreign processes.
 				if grep -q '^clear_recorded_integration_locked()' /etc/init.d/AdGuardHome &&
-				   ! run_bounded 180 5 /etc/init.d/AdGuardHome do_redirect 0 >/dev/null 2>&1; then
+				   ! { coordinator_budget &&
+				       run_bounded "$$coordinator_left" 5 /etc/init.d/AdGuardHome do_redirect 0 >/dev/null 2>&1; }; then
 					echo "Unable to withdraw DNS takeover; retaining the supervised AdGuard Home service." >&2
 					exit 1
 				fi
 				coordinator_retry=1
 			fi
-			echo "Old AdGuard Home stop failed; clearing remaining core processes." >&2
+			echo "AdGuard Home stop incomplete; checking for remaining core processes." >&2
 		}
 	fi
 fi
@@ -307,13 +359,25 @@ done
 # A leftover core under the same uid can make the first stop fail. Retry the
 # coordinator now, and never discard a failed RAM write-back or DNS restore.
 if [ "$$coordinator_retry" = 1 ]; then
-	run_bounded 180 5 /etc/init.d/AdGuardHome stop >/dev/null 2>&1 || {
-		echo "Unable to finish coordinator cleanup; recovery data was kept." >&2
-		exit 1
-	}
+	# Older releases retry neither mount and can fail silently. Give transient
+	# readers time to exit without repeatedly copying the whole RAM tree.
+	if [ -f /tmp/luci-app-adguardhome-memory/state ]; then
+		case "$$stop_reason" in
+			busy) cleanup_incomplete ;;
+			legacy-busy|unknown)
+				coordinator_budget && [ "$$coordinator_left" -gt 3 ] ||
+					{ stop_reason=timeout; cleanup_incomplete; }
+				echo "Waiting for AdGuard Home RAM data to be released before retrying cleanup." >&2
+				sleep 3 || cleanup_incomplete
+				;;
+		esac
+	fi
+	stop_coordinator || cleanup_incomplete
 fi
 if [ -e /tmp/luci-app-adguardhome-memory/state ] ||
-   [ -L /tmp/luci-app-adguardhome-memory/state ]; then
+   [ -L /tmp/luci-app-adguardhome-memory/state ] ||
+   [ -e /tmp/luci-app-adguardhome-memory/state.retired ] ||
+   [ -L /tmp/luci-app-adguardhome-memory/state.retired ]; then
 	echo "AdGuard Home RAM write-back is incomplete; memory data was kept." >&2
 	exit 1
 fi

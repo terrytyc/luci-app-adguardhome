@@ -14,6 +14,8 @@ const VERSION_COMMAND = '/usr/bin/AdGuardHome --version 2>/dev/null';
 const MAX_VERSION_LENGTH = 256;
 const MAX_CONFIG_LENGTH = 512 * 1024;
 const MAX_LOG_LENGTH = 512 * 1024;
+const active_reads = {};
+const MAX_READ_WAITERS = 16;
 const YAML_UPDATE_COMMAND = '/etc/init.d/AdGuardHome';
 const YAML_JOB_DIRECTORY = '/var/run/luci-app-adguardhome-yaml';
 const YAML_JOB_LOCK = `${YAML_JOB_DIRECTORY}/update.lock`;
@@ -589,10 +591,22 @@ function read_log(value, requested_source) {
 		// the line count has already been reduced to one of three decimal
 		// literals.  Filter before tailing because logread applies its own -l
 		// limit before -e.  `[[]` is the ERE-safe literal opening bracket.
-		let command = source == 'plugin'
-			? `set -o pipefail; /sbin/logread -e '^AdGuardHome:' | /usr/bin/tail -n ${requested}`
-			: `set -o pipefail; /sbin/logread -e '^AdGuardHome[[]' | /usr/bin/tail -n ${requested}`;
-		pipe = popen(`${command} | /usr/bin/tail -c ${MAX_LOG_LENGTH + 1}`, 'r');
+		let pattern = source == 'plugin' ? '^AdGuardHome:' : '^AdGuardHome[[]';
+		// The outer uloop deadline can kill only the ucode worker. Run the
+		// whole pipeline in its own session, with a shorter deadline on its
+		// exit status. FD 9 carries only the original bounded log output.
+		pipe = popen(`exec /usr/bin/setsid /bin/sh -c '
+			set -o pipefail
+			exec 9>&1
+			{
+				/sbin/logread -e "${pattern}" | /usr/bin/tail -n ${requested} | /usr/bin/tail -c ${MAX_LOG_LENGTH + 1} >&9
+				echo $?
+			} | {
+				if read -t 2 status; then exit "$status"; fi
+				kill -KILL "-$$"
+				exit 1
+			}
+		'`, 'r');
 		if (!pipe)
 			return { error: 'Unable to open the system log reader', source };
 
@@ -1479,7 +1493,7 @@ function yaml_scalar(value) {
 }
 
 function yaml_simple_scalar(value) {
-	value = trim(replace(value, /[ \t]+#.*$/, ''));
+	value = trim(index(value, '#') >= 0 ? replace(value, /[ \t]+#.*$/, '') : value);
 	if (!length(value))
 		return null;
 
@@ -1489,7 +1503,7 @@ function yaml_simple_scalar(value) {
 			return null;
 		return substr(value, 1, length(value) - 2);
 	}
-	if (match(value, /[ \t]/) || first == '|' || first == '>' ||
+	if (index(value, ' ') >= 0 || index(value, '\t') >= 0 || first == '|' || first == '>' ||
 	    first == '&' || first == '*' || first == '!' || first == '[' ||
 	    first == '{')
 		return null;
@@ -1497,16 +1511,21 @@ function yaml_simple_scalar(value) {
 	return value;
 }
 
+// Compile once and check lengths separately. Recompiling counted repeats
+// for every account can stall the synchronous write preflight on musl.
+const ACCOUNT_HASH_PATTERN = /^\$2[aby]\$[0-9][0-9]\$[./A-Za-z0-9]+$/;
+const ACCOUNT_NAME_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._@+-]*$/;
+
 function supported_password_scalar(value) {
 	let scalar = yaml_simple_scalar(value);
-	return type(scalar) == 'string' &&
-		match(scalar, /^\$2[aby]\$[0-9]{2}\$[./A-Za-z0-9]{53}$/);
+	return type(scalar) == 'string' && length(scalar) == 60 &&
+		match(scalar, ACCOUNT_HASH_PATTERN);
 }
 
 function supported_username_scalar(value) {
 	let scalar = yaml_simple_scalar(value);
-	return type(scalar) == 'string' &&
-		match(scalar, /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$/)
+	return type(scalar) == 'string' && length(scalar) <= 64 &&
+		match(scalar, ACCOUNT_NAME_PATTERN)
 		? scalar
 		: null;
 }
@@ -1544,29 +1563,42 @@ function credential_record(content) {
 	let current_password_prefix = '';
 	let current_name_line = -1;
 	let current_name_prefix = '';
-	let records = [];
+	let target = null, count = 0;
+	let sequence_pattern = /^( +)-[ \t]*(.*)$/;
+	let inline_pattern = /^([^:]+):[ \t]*(.*)$/;
+	let field_pattern = /^( +)([^:]+):[ \t]*(.*)$/;
+
+	// Validate every entry but retain only the single account or the unique
+	// admin. No second array of account objects is needed for long lists.
+	function complete_entry() {
+		if (current_name_count != 1 || current_name == null || current_name_line < 0 ||
+		    current_password_count != 1 || current_password_line < 0)
+			return false;
+		count++;
+		if (count > 1 && current_name != 'admin')
+			return true;
+		if (target?.username == 'admin')
+			return false;
+		target = {
+			username: current_name,
+			name_line: current_name_line,
+			name_prefix: current_name_prefix,
+			password_line: current_password_line,
+			password_prefix: current_password_prefix,
+		};
+		return true;
+	}
 
 	for (let i = 0; i < length(lines); i++) {
 		let line = substr(lines[i][0], 1);
-		let sequence = match(line, /^( +)-[ \t]*(.*)$/);
+		let sequence = match(line, sequence_pattern);
 		if (sequence) {
 			let indent = length(sequence[1]);
 			if (!list_indent)
 				list_indent = indent;
 			if (indent == list_indent) {
-				if (have_entry) {
-					if (current_name_count != 1 || current_name == null ||
-					    current_name_line < 0 || current_password_count != 1 ||
-					    current_password_line < 0)
-						return null;
-					push(records, {
-						username: current_name,
-						name_line: current_name_line,
-						name_prefix: current_name_prefix,
-						password_line: current_password_line,
-						password_prefix: current_password_prefix,
-					});
-				}
+				if (have_entry && !complete_entry())
+					return null;
 
 				have_entry = true;
 				current_name = null;
@@ -1578,7 +1610,7 @@ function credential_record(content) {
 				current_password_prefix = '';
 
 				if (length(trim(sequence[2]))) {
-					let inline_field = match(sequence[2], /^([^:]+):[ \t]*(.*)$/);
+					let inline_field = match(sequence[2], inline_pattern);
 					if (!inline_field)
 						return null;
 					let key = trim(inline_field[1]);
@@ -1604,7 +1636,7 @@ function credential_record(content) {
 
 		if (!have_entry || !list_indent)
 			return null;
-		let field = match(line, /^( +)([^:]+):[ \t]*(.*)$/);
+		let field = match(line, field_pattern);
 		if (!field || length(field[1]) != list_indent + 2)
 			continue;
 
@@ -1626,41 +1658,13 @@ function credential_record(content) {
 		}
 	}
 
-	if (have_entry) {
-		if (current_name_count != 1 || current_name == null || current_name_line < 0 ||
-		    current_password_count != 1 || current_password_line < 0)
-			return null;
-		push(records, {
-			username: current_name,
-			name_line: current_name_line,
-			name_prefix: current_name_prefix,
-			password_line: current_password_line,
-			password_prefix: current_password_prefix,
-		});
-	}
-
-	if (!length(records))
-		return null;
-
-	let target = null;
-	if (length(records) == 1)
-		target = records[0];
-	else {
-		for (let record in records) {
-			if (record.username != 'admin')
-				continue;
-			if (target)
-				return null;
-			target = record;
-		}
-	}
-	if (!target)
+	if (!have_entry || !complete_entry() || (count > 1 && target.username != 'admin'))
 		return null;
 
 	target.start = start;
 	target.section = section;
 	target.fields = fields;
-	target.record_count = length(records);
+	target.record_count = count;
 	return target;
 }
 
@@ -1703,7 +1707,7 @@ function update_credentials(username, password_hash, expected_hash) {
 	    !match(username, /^[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}$/))
 		return { error: 'Invalid username' };
 	if (change_password && (length(password_hash) != 60 ||
-	    !match(password_hash, /^\$2[aby]\$10\$[./A-Za-z0-9]{53}$/)))
+	    !match(password_hash, /^\$2[aby]\$10\$[./A-Za-z0-9]+$/)))
 		return { error: 'Invalid BCrypt password hash' };
 	if (type(expected_hash) != 'string' ||
 	    !match(expected_hash, /^[0-9a-f]{64}$/))
@@ -1767,14 +1771,22 @@ function yaml_config_values(content) {
 		if (!header || trim(replace(header[0], /[ \t]+#.*$/, '')) != name + ':')
 			continue;
 
-		for (let row in match(block[2], /[\r\n]( +)([^ \t#\r\n][^\r\n]*)/g)) {
+		// Preserve the first child's depth even for an unsupported top-level
+		// sequence. Its nested port/address must not become a direct field.
+		let first = match(block[2], /[\r\n]( +)[^ \t#\r\n]/);
+		if (!first)
+			continue;
+		current.depth = length(first[1]);
+		// Exclude sequence entries before allocating capture arrays. A DNS
+		// list can contain tens of thousands of these within the byte limit.
+		for (let row in match(block[2], /[\r\n]( +)([^- \t#\r\n][^\r\n]*)/g)) {
 			let depth = length(row[1]);
-			if (!current.depth || depth < current.depth) {
+			if (depth < current.depth) {
 				current.depth = depth;
 				current.values = {};
 				current.counts = {};
 			}
-			if (depth != current.depth || substr(row[2], 0, 1) == '-')
+			if (depth != current.depth)
 				continue;
 
 			let item = match(row[2], /^([^:]+):[ \t]*(.*)$/);
@@ -2078,10 +2090,21 @@ function worker_read(read, snapshot) {
 
 // Run slow probes outside rpcd's event loop. rpcd starts its own response
 // timer only after we return a deferred handle. Bound the child as well.
-function deferred_read(request, read, overview) {
+function deferred_read(request, read, key) {
 	if (!request?.reply)
 		return read();
+	// Coalesce only identical live reads. Each caller needs a separate
+	// rpcd deferred handle, but none needs a separate fork or YAML copy.
+	let waiting = active_reads[key];
+	if (waiting && length(waiting) >= MAX_READ_WAITERS)
+		return { error: 'AdGuard Home status is temporarily unavailable' };
 	let replied = false, timer = null, child = null, pending = null, connection = null;
+	function reply(result) {
+		if (connection)
+			connection.disconnect();
+		request.reply(result || { error: 'AdGuard Home status is temporarily unavailable' });
+	}
+	let replies = [ reply ];
 	// OpenWrt 25.12 uloop closes the output pipe in task_clear() only
 	// when an input callback was registered. Workers never request input.
 	function no_input() { return null; }
@@ -2091,11 +2114,14 @@ function deferred_read(request, read, overview) {
 		replied = true;
 		if (timer)
 			timer.cancel();
-		if (connection)
-			connection.disconnect();
-		request.reply(result || { error: 'AdGuard Home status is temporarily unavailable' });
+		delete active_reads[key];
+		for (let send in replies) {
+			// One caller may have disconnected while the probe ran.
+			try { send(result); }
+			catch (error) { }
+		}
 	}
-	if (overview) {
+	if (!waiting && key == 'overview') {
 		// procd may be busy. Yield to rpcd even before the service lookup,
 		// then reuse its result in the worker rather than querying twice.
 		connection = connect();
@@ -2116,7 +2142,7 @@ function deferred_read(request, read, overview) {
 			connection = connect();
 			pending = connection?.defer('session', 'access', {}, function() {});
 		}
-		if (pending)
+		if (pending && !waiting)
 			child = uloop.task(() => worker_read(read), finish, no_input);
 	}
 	if (!pending) {
@@ -2124,6 +2150,11 @@ function deferred_read(request, read, overview) {
 			connection.disconnect();
 		return { error: 'Unable to schedule AdGuard Home status' };
 	}
+	if (waiting) {
+		push(waiting, reply);
+		return pending;
+	}
+	active_reads[key] = replies;
 	timer = uloop.timer(3000, function() {
 		if (child && !child.finished())
 			child.kill();
@@ -2135,7 +2166,7 @@ function deferred_read(request, read, overview) {
 const methods = {
 	get_overview: {
 		call: function(request) {
-			return deferred_read(request, (snapshot) => overview_info(snapshot), true);
+			return deferred_read(request, (snapshot) => overview_info(snapshot), 'overview');
 		},
 	},
 	get_version: {
@@ -2143,7 +2174,7 @@ const methods = {
 			return deferred_read(request, function() {
 				return { version: core_version(),
 					plugin_version: trim(readfile(`${TEMPLATE_DIRECTORY}/version`) || '') || null };
-			});
+			}, 'version');
 		},
 	},
 	get_settings: {
@@ -2156,9 +2187,11 @@ const methods = {
 	get_log: {
 		args: { source: 'core', lines: 100 },
 		call: function(request) {
+			let lines = requested_log_lines(request.args.lines);
+			let source = requested_log_source(request.args.source);
 			return deferred_read(request, function() {
-				return read_log(request.args.lines, request.args.source);
-			});
+				return read_log(lines, source);
+			}, `log:${source}:${lines}`);
 		},
 	},
 	get_yaml: {
@@ -2184,7 +2217,7 @@ const methods = {
 	},
 	get_credentials: {
 		call: function(request) {
-			return deferred_read(request, () => credentials_info());
+			return deferred_read(request, () => credentials_info(), 'credentials');
 		},
 	},
 	set_credentials: {

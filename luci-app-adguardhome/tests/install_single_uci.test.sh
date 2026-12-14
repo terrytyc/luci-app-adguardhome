@@ -31,7 +31,8 @@ require_text "$makefile" 'managed-adguardhome.config'
 reject_text "$makefile" '/etc/init.d/AdGuardHome memory_cleanup'
 # Only a failed managed stop may retry DNS withdrawal. The coordinator remains
 # the sole owner of DNS mutations and the package cannot ignore that failure.
-require_text "$makefile" '! run_bounded 180 5 /etc/init.d/AdGuardHome do_redirect 0'
+require_text "$makefile" '! { coordinator_budget &&'
+require_text "$makefile" 'run_bounded "$$coordinator_left" 5 /etc/init.d/AdGuardHome do_redirect 0'
 require_text "$makefile" 'Unable to withdraw DNS takeover'
 reject_text "$makefile" '$(AdGuardHome/OriginalSnapshot)'
 require_text "$defaults" 'capture_install_config'

@@ -15,6 +15,7 @@ const extractFunction = require('./lib/source').extractFunction.bind(null, sourc
 const functions = [
 	'configured_boolean', 'configuration_state', 'service_running', 'service_status',
 	'same_inode', 'read_yaml', 'credentials_info', 'credential_content', 'update_credentials', 'reset_yaml',
+	'requested_log_lines', 'requested_log_source',
 	'yaml_scalar', 'yaml_config_values', 'yaml_section_value',
 	'valid_port', 'yaml_bool', 'valid_dns_name', 'http_port', 'yaml_material_value',
 	'tls_material_complete', 'config_info', 'probe_overview', 'overview_generation', 'overview_info', 'worker_read', 'deferred_read',
@@ -51,6 +52,7 @@ const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const template = 'users:\n  - name: admin\n    password: template-hash\ndns:\n  port: 53335\n';
 
 const sandbox = {
+	active_reads: {}, MAX_READ_WAITERS: 16,
 	CONFIG_NAME: 'adguardhome', CONFIG_SECTION: 'config', LUCI_SECTION: 'luci',
 	CONFIG_FILENAME: 'AdGuardHome.yaml', SERVICE_NAME: 'adguardhome',
 	INSTANCE_NAME: 'adguardhome', YAML_UPDATE_COMMAND: '/etc/init.d/AdGuardHome',
@@ -250,15 +252,60 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 // A real rpcd request has reply(). The caller must get the deferred
 // handle without even opening the YAML file in the parent process.
 {
-	const handle = {};
-	let work = null;
+	const work = [], timers = [], answers = [];
+	const request = id => ({
+		defer: () => id,
+		reply: result => answers.push([ id, result ]),
+	});
 	sandbox.uloop = {
-		task(fn) { work = fn; return {}; },
-		timer() { return {}; },
+		task(fn, finish) {
+			const child = { fn, finish, finished: () => false, kill() { this.killed = true; } };
+			work.push(child);
+			return child;
+		},
+		timer(limit, expire) {
+			assert.equal(limit, 3000);
+			timers.push(expire);
+			return { cancel() {} };
+		},
 	};
-	assert.equal(sandbox.rpc.get_credentials.call({ defer: () => handle, reply() {} }), handle);
-	assert.equal(typeof work, 'function');
+	for (let i = 1; i <= 16; i++)
+		assert.equal(sandbox.rpc.get_credentials.call(request(i)), i);
+	assert.match(sandbox.rpc.get_credentials.call(request(17)).error, /temporarily unavailable/);
+	assert.equal(work.length, 1);
 	assert.equal(fixture.reads, 0);
+	const result = { available: true, username: 'admin' };
+	work[0].finish(result);
+	assert.deepEqual(answers, Array.from({ length: 16 }, (_, i) => [ i + 1, result ]));
+	assert.equal(sandbox.rpc.get_credentials.call(request(18)), 18);
+	assert.equal(work.length, 2, 'only in-flight reads may share a result');
+	timers[1]();
+	assert.ok(work[1].killed);
+	assert.match(answers[16][1].error, /temporarily unavailable/);
+	const disconnected = { ...request(19), reply() { throw new Error('disconnected'); } };
+	assert.equal(sandbox.rpc.get_credentials.call(disconnected), 19);
+	work[1].finish(result);
+	assert.equal(sandbox.rpc.get_credentials.call(request(20)), 20);
+	assert.equal(work.length, 3, 'a late reply must not release a newer group');
+	work[2].finish(result);
+	assert.deepEqual(answers[17], [ 20, result ], 'a disconnected client must not drop its peers');
+	assert.equal(answers.length, 18);
+	assert.deepEqual(Object.keys(sandbox.active_reads), []);
+	const logs = (id, source, lines) => sandbox.rpc.get_log.call({
+		...request(id), args: { source, lines },
+	});
+	assert.equal(logs(21, 'plugin', 100), 21);
+	assert.equal(logs(22, 'core', 100), 22);
+	assert.equal(logs(23, 'plugin', 99), 23);
+	assert.equal(logs(24, 'plugin', 500), 24);
+	assert.equal(work.length, 6, 'only matching sources and normalized counts may share a pipeline');
+	work[4].finish('core');
+	work[5].finish('longer plugin log');
+	work[3].finish('plugin');
+	assert.deepEqual(answers.slice(18), [
+		[ 22, 'core' ], [ 24, 'longer plugin log' ], [ 21, 'plugin' ], [ 23, 'plugin' ],
+	]);
+	assert.deepEqual(Object.keys(sandbox.active_reads), []);
 	delete sandbox.uloop;
 }
 
@@ -550,7 +597,7 @@ assert.equal((source.match(/read_yaml\([^)]*, false\)/g) ?? []).length, 1,
 const acl = JSON.parse(fs.readFileSync(path.join(packageRoot,
 	'root/usr/share/rpcd/acl.d/luci-app-adguardhome.json'), 'utf8'));
 assert.ok(acl['luci-app-adguardhome'].read.ubus['luci.adguardhome'].includes('get_overview'));
-assert.match(source, /get_overview:\s*\{\s*call: function\(request\) \{\s*return deferred_read\(request, \(snapshot\) => overview_info\(snapshot\), true\);/);
+assert.match(source, /get_overview:\s*\{\s*call: function\(request\) \{\s*return deferred_read\(request, \(snapshot\) => overview_info\(snapshot\), 'overview'\);/);
 for (const unused of [ 'get_status', 'get_config_info' ]) {
 	assert.equal(sandbox.rpc[unused], undefined);
 	assert.ok(!acl['luci-app-adguardhome'].read.ubus['luci.adguardhome'].includes(unused));

@@ -5,6 +5,7 @@ set -eu
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
 test_tmp="$(mktemp -d)"
+querylog_guard() { :; }
 trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 
 # shellcheck disable=SC1090

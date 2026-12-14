@@ -63,6 +63,10 @@ run_bounded() {
 	shift 3
 	if [ "$operation" = AGHMemorySave ]; then
 		case " $* " in *" --fsync "*) ;; *) return 1 ;; esac
+		printf '%s\n' "$@" >"$temporary/last-rsync"
+		if [ "${REPLACE_CONFIG:-0}" = 1 ]; then
+			printf 'filters:\n  - id: 100\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
+		fi
 		[ "${FAIL_TRANSFER:-0}" != 1 ] || return 1
 		[ "$executable" = /usr/bin/rsync ] || return 1
 		LC_ALL=C "$executable" --stats "$@" >"$temporary/stats"
@@ -247,6 +251,17 @@ if memory_copy_live_data_locked 0; then exit 1; fi
 [ "$(cat "$target/other/querylog.json.1")" = rotated ]
 rm "$MEMORY_RUNTIME_DIR/mount-mismatch"
 (
+	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" querylog_before_writeback)"
+	querylog_guard() { [ "$1" = save ] && echo 'nested dir 1'; }
+	printf 'current\n' >"$source/nested dir/querylog.json"
+	printf 'rotated\n' >"$source/nested dir/querylog.json.1"
+	printf 'ordinary\n' >"$source/nested dir/stats.db"
+	memory_copy_live_data_locked 0
+	[ ! -e "$target/nested dir/querylog.json.1" ]
+	cmp "$source/nested dir/querylog.json" "$target/nested dir/querylog.json"
+	cmp "$source/nested dir/stats.db" "$target/nested dir/stats.db"
+)
+(
 	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" stop_wrapper_locked)"
 	load_settings() { :; }
 	clear_recorded_integration_locked() { :; }
@@ -281,10 +296,26 @@ printf 'current\n' >"$source/filters/300.txt"
 cp "$source/filters/.123.txt456" "$target/filters/.123.txt456"
 memory_copy_live_data_locked
 [ -f "$source/filters/100.txt.old" ] && [ -f "$target/filters/100.txt.old" ]
+if grep -Fqx -- '--exclude=/filters/100.txt.old' "$temporary/last-rsync"; then exit 1; fi
+printf 'ordinary\n' >"$source/filters/100 101.txt.old"
+printf 'second\n' >"$source/filters/101.txt.old"
+printf 'will be needed\n' >"$source/filters/100.txt.old"
 FAIL_TRANSFER=1
 if memory_copy_stopped_data_locked; then exit 1; fi
+grep -Fqx -- '--exclude=/filters/100.txt.old' "$temporary/last-rsync"
+grep -Fqx -- '--exclude=/filters/101.txt.old' "$temporary/last-rsync"
 [ -f "$source/filters/100.txt.old" ] && [ -f "$target/filters/100.txt.old" ]
 FAIL_TRANSFER=0
+# If an external edit references an omitted backup during rsync, do not
+# prune it or authorize the caller to discard the RAM copy.
+REPLACE_CONFIG=1
+if memory_copy_stopped_data_locked; then exit 1; fi
+REPLACE_CONFIG=0
+[ "$(cat "$source/filters/100.txt.old")" = 'will be needed' ]
+[ "$(cat "$target/filters/100.txt.old")" = old ]
+[ ! -e "$target/filters/101.txt.old" ]
+cmp "$source/filters/100 101.txt.old" "$target/filters/100 101.txt.old"
+printf 'filters:\n  - id: 200\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 official_running() { return 0; }
 if memory_prune_stopped_data_locked; then exit 1; fi
 [ -f "$source/filters/100.txt.old" ]

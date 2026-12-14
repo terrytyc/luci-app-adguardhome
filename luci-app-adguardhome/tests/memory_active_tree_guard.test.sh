@@ -110,6 +110,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 	[ "$(memory_source_size_kib)" = 65536 ]
 	eval "$(function_body "$init_file" memory_capacity_available |
 		sed "s@/proc/mounts@$test_tmp/mounts@g;s@/proc/meminfo@$test_tmp/meminfo@g")"
+	eval "$(function_body "$init_file" querylog_tmp_ready)"
 	printf 'tmpfs /tmp tmpfs rw 0 0\n' >"$test_tmp/mounts"
 	printf 'MemAvailable: 1048576 kB\n' >"$test_tmp/meminfo"
 	MEMORY_MIN_TMP_RESERVE_KIB=16384 MEMORY_MIN_SYSTEM_RESERVE_KIB=32768

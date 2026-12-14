@@ -2,12 +2,17 @@
 // Run as the core account, including in emergencies when /tmp cannot
 // accommodate a snapshot, watchdog marker or a second copy of the log.
 'use strict';
-import { lstat, open, readfile, stat, popen, stdin, unlink } from 'fs';
+import { error, lstat, mkstemp, open, readfile, stat, popen, stdin, unlink } from 'fs';
 
 const FILES = [ 'querylog.json.1', 'querylog.json' ];
 
+function safe_path(path) {
+	return path && !!match(path, /^\/[A-Za-z0-9_.+@%:,=\/ -]+$/) &&
+		!match(path + '/', /\/\/|\/\.\.?\/| \/$/);
+}
+
 function directory(path) {
-	if (!match(path, /^\/[A-Za-z0-9_.+@%:,=\/-]+$/))
+	if (!safe_path(path))
 		return false;
 	let prefix = '';
 	for (let name in split(substr(path, 1), '/')) {
@@ -28,8 +33,8 @@ function same_entry(path, original) {
 
 // Only trust the canonical, unambiguous scalar emitted by the core. An
 // unrecognized custom path must never redirect cleanup to the default path.
-function log_directory(work, live) {
-	let path = work + '/AdGuardHome.yaml', st = lstat(path);
+function log_directory(work, live, snapshot) {
+	let path = snapshot || work + '/AdGuardHome.yaml', st = lstat(path);
 	if (st?.type != 'file' || st.nlink != 1 || st.size > 524288)
 		return null;
 	let yaml = readfile(path, 524289);
@@ -80,10 +85,12 @@ function log_directory(work, live) {
 				continue;
 			if (!match(item, /^(dir_path|"dir_path"|'dir_path')\s*:/))
 				continue;
-			let value = match(line, /^ +dir_path:\s*("([^"]*)"|'([^']*)'|(\/[^[:space:]]*))\s*(#.*)?$/);
+			// The core writes plain absolute paths with interior spaces.
+			// Only whitespace followed by '#' introduces an inline comment.
+			let value = match(line, /^ +dir_path:\s*("([^"]*)"|'([^']*)'|(\/[^#\r\n]*))(\s+#.*)?\s*$/);
 			if (!value || dir != null || padding != indent)
 				return null;
-			dir = value[2] || value[3] || value[4] || '';
+			dir = value[2] || value[3] || rtrim(value[4] || '');
 		}
 	}
 	if (!seen || dir == null)
@@ -127,6 +134,27 @@ function memory_volume(dir) {
 		if (split(line, ' ')[2] == id)
 			return !!match(line, / - (tmpfs|ramfs) /);
 	}
+	return false;
+}
+
+function on_tmp_volume(path) {
+	let a = lstat(path)?.dev, b = lstat('/tmp')?.dev;
+	return a && b && a.major == b.major && a.minor == b.minor;
+}
+
+// Target BusyBox lacks df -i and stat. fs.mkstemp immediately unlinks its
+// empty file, so closing the descriptor returns the inode without a marker.
+// A permission, quota or read-only error never authorizes log deletion.
+function inode_pressure() {
+	let f = mkstemp('/tmp/.agh-inode.XXXXXX');
+	if (f) {
+		f.close();
+		return false;
+	}
+	let reason = error();
+	if (reason == 'No space left on device')
+		return true;
+	warn('Cannot check /tmp inode allocation: ' + reason + '\n');
 	return false;
 }
 
@@ -308,7 +336,7 @@ function report_cleanup(file) {
 	warn(message);
 }
 
-function protect(dir, memory, from, fallback, required, block, live) {
+function protect(dir, memory, from, fallback, required, block, live, check_inodes) {
 	let volume = dir;
 	if (!directory(dir)) {
 		// A missing destination has no files of its own to unlink. Estimate
@@ -328,7 +356,8 @@ function protect(dir, memory, from, fallback, required, block, live) {
 		let ram = memory ? memory_headroom() : null;
 		if (disk == null)
 			die('Unable to check query log filesystem\n');
-		if (disk >= required + growth(from, dir, i, block) && (ram == null || ram >= 0))
+		if (disk >= required + growth(from, dir, i, block) && (ram == null || ram >= 0) &&
+		    !(check_inodes && on_tmp_volume(volume) && inode_pressure()))
 			break;
 		// Never refill the volume from RAM in this same pass, even if
 		// freeing the rotated copy was sufficient.
@@ -338,7 +367,7 @@ function protect(dir, memory, from, fallback, required, block, live) {
 			if (live) {
 				// Only root can compare the final path with the jailed process's
 				// view. Ask for that comparison only when an unlink is needed.
-				let proof = dir + ' ' + identity(original) + ' ' +
+				let proof = dir + '|' + identity(original) + ' ' +
 					identity(live.process) + ' ' + identity(live.yaml);
 				if (!live.proof) {
 					print(proof + '\n');
@@ -392,14 +421,38 @@ function main(mode, work, backing, arg) {
 		if (!live.process || !live.yaml)
 			return;
 	}
-	let path = log_directory(work, live);
+	let path = log_directory(work, live, mode == 'inspect' ? backing : null);
 	let data = work + '/data';
+	if (mode == 'inspect') {
+		if (!safe_path(path))
+			exit(3);
+		print(path + '\n');
+		return;
+	}
+	let signature = null;
+	if (directory(path) && directory(data))
+		signature = identity(lstat(work)) + '|' + identity(lstat(data)) +
+			'|' + identity(lstat(path)) + '|' + path;
+	if (mode == 'bind') {
+		if (!signature)
+			exit(3);
+		print(signature + '\n');
+		return;
+	}
+	// A pending SSH edit may describe a directory the running instance has
+	// never used. Unconfirmed files still count towards ordinary growth.
+	let bound = getenv('AGH_QUERYLOG_BINDING');
+	if (!signature || signature != bound) {
+		if (live)
+			exit(3);
+		path = null;
+	}
 	let internal = path && (path == data || index(path, data + '/') == 0) && directory(path);
 	if (mode == 'stopped') {
 		// No process root is available for external directories. The caller
 		// authenticated the RAM bind pair before entering this mode.
 		if (internal)
-			protect(path, true, null, null, 0, 0);
+			protect(path, true, null, null, 0, 0, null, true);
 		return;
 	}
 	// For ambiguous or external log paths, budget every file under data
@@ -436,7 +489,7 @@ function main(mode, work, backing, arg) {
 	}
 	else if (mode != 'backing' && path && directory(path) &&
 	         (lstat(path + '/' + FILES[0]) || lstat(path + '/' + FILES[1])))
-		protect(path, (mode == 'ram' && internal) || memory_volume(path), null, null, 0, 0, live);
+		protect(path, (mode == 'ram' && internal) || memory_volume(path), null, null, 0, 0, live, !!live);
 	if (mode == 'disk' || mode == 'live' || !internal)
 		return;
 	let target = backing + substr(path, length(data));

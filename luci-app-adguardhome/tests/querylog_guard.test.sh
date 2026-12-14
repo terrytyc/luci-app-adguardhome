@@ -45,9 +45,9 @@ case "$PROBE" in
 	live)
 		[ "$1" = live ]
 		if [ "$#" = 3 ]; then
-			printf '%s/work proof\n' "$fixture"
+			printf '%s/work|proof\n' "$fixture"
 		else
-			[ "$4" = "$fixture/work proof" ]
+			[ "$4" = "$fixture/work|proof" ]
 			printf 'verified\n' >"$fixture/authorized"
 		fi
 		;;
@@ -131,6 +131,73 @@ PROBE=success
 [ "$(run_locked querylog_guard save /work /backing)" = '. 2' ]
 assert_released
 exec 187>&-
+# A stopped write-back needs two simultaneously open markers. Only a real
+# ENOSPC on the second one can consume the spare. Preserve other files.
+(
+	NORMALIZER_RUNTIME_DIR="$fixture/normalizer"
+	mkdir -m 0700 "$NORMALIZER_RUNTIME_DIR"
+	slot="$NORMALIZER_RUNTIME_DIR/querylog-spare"
+	if [ "$(id -u)" = 0 ]; then
+		querylog_reserve_slot
+		root_private_file "$slot" && [ ! -s "$slot" ]
+		querylog_reserve_slot
+		mktemp() {
+			if [ ! -e "$fixture/first" ]; then
+				: >"$fixture/first"
+				echo "$fixture/first"
+			elif [ -e "$slot" ]; then
+				echo "$failure" >&2
+				return 1
+			else
+				: >"$fixture/second"
+				echo "$fixture/second"
+			fi
+		}
+		failure='Permission denied'
+		if querylog_tmp_ready pair; then exit 1; fi
+		[ -f "$slot" ] && [ ! -e "$fixture/first" ]
+		failure='No space left on device'
+		querylog_tmp_ready pair
+		[ ! -e "$slot" ] && [ ! -e "$fixture/first" ] && [ ! -e "$fixture/second" ]
+		querylog_reserve_slot
+		printf 'foreign\n' >"$slot"
+		if querylog_release_slot; then exit 1; fi
+		[ "$(cat "$slot")" = foreign ]
+		rm "$slot"
+		ln -s "$fixture/work" "$slot"
+		if querylog_reserve_slot || querylog_release_slot; then exit 1; fi
+		[ -L "$slot" ]
+		rm "$slot"
+		querylog_reserve_slot
+		querylog_release_slot
+		[ ! -e "$slot" ]
+	fi
+)
+# No full scan or stop until the running instance has had an opportunity
+# to reclaim its log. A failed allocation must preserve the active core.
+(
+	MEMORY_STATE_FILE="$fixture/state"
+	: >"$MEMORY_STATE_FILE"
+	events="$fixture/stop-events"
+	querylog_check_running() { echo "$1" >>"$events"; }
+	querylog_recover_stopped() { echo "stopped-$1" >>"$events"; }
+	querylog_tmp_ready() { echo "allocation-${1:-first}" >>"$events"; [ "$full" = 0 ]; }
+	load_settings() { echo settings >>"$events"; MEMORY_ACTIVE=1; }
+	clear_recorded_integration_locked() { :; }
+	memory_verify_running_mount() { :; }
+	OFFICIAL_SERVICE=stop_fixture_core
+	stop_fixture_core() { echo "$1" >>"$events"; }
+	wait_for_core_stopped() { :; }
+	memory_deactivate_locked() { echo saved >>"$events"; }
+	querylog_release_slot() { echo released >>"$events"; }
+	full=1
+	if stop_wrapper_locked 1; then exit 1; fi
+	[ "$(cat "$events")" = "$(printf 'live\nstopped-emergency\nallocation-first')" ]
+	: >"$events"
+	full=0
+	stop_wrapper_locked 1
+	[ "$(cat "$events")" = "$(printf 'live\nstopped-emergency\nallocation-first\nsettings\nstop\nstopped-emergency\nallocation-pair\nsaved\nreleased')" ]
+)
 # Even with the integration lock held indefinitely, pressure relief must
 # reach the running service and close its own inherited rc.common lock.
 (

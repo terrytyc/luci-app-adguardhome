@@ -1295,29 +1295,61 @@ memory_activate_data_bindings() {
 	MEMORY_MOUNTS_SUSPENDED=0
 }
 
+memory_stop_error() {
+	# Only fixed stage names reach package hooks or syslog, never command
+	# output, user paths, YAML or process arguments.
+	log_error "AdGuard Home RAM stop: $1"
+	printf 'AdGuard Home RAM stop: %s\n' "$1" >&2
+	return 1
+}
+
 memory_suspend_data_bindings() {
-	local backing="${1%/}" target
+	local backing="${1%/}" target stage message delay=1
 	[ -n "$backing" ] || return 1
 	target="${backing}/data"
-	memory_bindings_valid "$backing" || return 1
-	if ! /bin/umount "$target" || [ -L "$target" ] ||
-	   path_is_exact_mountpoint "$target"; then
-		memory_restore_data_bindings_after_suspend_failure "$backing" ||
-			log_error "Unable to restore AdGuard Home data bindings after overlay suspend failed"
-		return 1
-	fi
-	if ! /bin/umount "$MEMORY_BACKING_DATA_MOUNT" ||
-	   path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT"; then
-		memory_restore_data_bindings_after_suspend_failure "$backing" ||
-			log_error "Unable to restore AdGuard Home data bindings after backing suspend failed"
-		return 1
-	fi
-	if ! rmdir "$MEMORY_BACKING_DATA_MOUNT"; then
-		memory_restore_data_bindings_after_suspend_failure "$backing" ||
-			log_error "Unable to restore AdGuard Home data bindings after backing cleanup failed"
-		return 1
-	fi
-	MEMORY_MOUNTS_SUSPENDED=1
+	while :; do
+		memory_bindings_valid "$backing" || {
+			memory_stop_error "mount verification failed"
+			return 1
+		}
+		if ! message="$(LC_ALL=C /bin/umount "$target" 2>&1)" ||
+		   [ -L "$target" ] || ! tree_is_mount_free "$target"; then
+			stage=overlay
+		elif ! message="$(LC_ALL=C /bin/umount "$MEMORY_BACKING_DATA_MOUNT" 2>&1)" ||
+		     ! tree_is_mount_free "$MEMORY_BACKING_DATA_MOUNT"; then
+			stage=backing
+		elif ! rmdir "$MEMORY_BACKING_DATA_MOUNT" 2>/dev/null; then
+			stage=directory
+			message=""
+		else
+			MEMORY_MOUNTS_SUSPENDED=1
+			return 0
+		fi
+		# Never wait with disk data exposed through the normal RAM path.
+		# Restore the authenticated pair first, including on a failed retry.
+		memory_restore_data_bindings_after_suspend_failure "$backing" || {
+			memory_stop_error "$stage cleanup failed and mounts could not be restored"
+			return 1
+		}
+		case "$message" in
+			*"Resource busy"*|*"resource busy"*|*"target is busy"*) ;;
+			*) memory_stop_error "$stage cleanup failed"; return 1 ;;
+		esac
+		if [ "$delay" -gt 4 ]; then
+			memory_stop_error "$stage mount busy after retries"
+			return 1
+		fi
+		log_error "AdGuard Home RAM stop: $stage mount busy, retrying in ${delay}s"
+		sleep "$delay" || return 1
+		delay=$((delay * 2))
+		# The integration lock remains held. Recheck external writers and
+		# mount identities before retrying only the failed teardown.
+		if official_running || adguard_uid_process_exists ||
+		   ! memory_private_state_file "$MEMORY_STATE_FILE"; then
+			memory_stop_error "unsafe to retry mount cleanup"
+			return 1
+		fi
+	done
 }
 
 # Reconstruct the exact authenticated active pair after any ordered-suspend
@@ -1510,7 +1542,7 @@ root_held_tree_is_plain() {
 }
 
 memory_source_size_kib() (
-	local data_dir="${persistent_work_dir}/data" data_size=0 data_fd logical page
+	local data_dir="${persistent_work_dir}/data" data_size=0 data_fd logical page sizes ignored
 	if [ -e "$data_dir" ] || [ -L "$data_dir" ]; then
 		[ -d "$data_dir" ] && [ ! -L "$data_dir" ] || return 1
 		exec 8<"$data_dir" || return 1
@@ -1522,22 +1554,31 @@ memory_source_size_kib() (
 			/proc/self/smaps 2>/dev/null)" || page=""
 		case "$page" in 4|8|16|32|64) ;; *) page=64 ;; esac
 		# shellcheck disable=SC2016
-		logical="$(run_bounded 30 2 /bin/sh -c '
+		# Subtract only allocated blocks of exact, top-level rule downloads
+		# from du. A sparse temporary must not hide the cost of other files.
+		sizes="$(run_bounded 30 2 /bin/sh -c '
 			set -o pipefail
-			export LC_ALL=C
+			export LC_ALL=C BLOCK_SIZE=1024
 			/usr/bin/find "$1" -xdev -type f -print0 |
-				xargs -0 -r -n 128 ls -ldnQ |
+				xargs -0 -r -n 128 ls -ldnsQ |
 				awk -v page="$2" "$3"
 		' sh "${data_fd}/." "$page" '
-			$1 !~ /^-/ || $5 !~ /^[0-9]+$/ { exit 1 }
-			{ total += int(($5 + 1024 * page - 1) / (1024 * page)) * page }
-			END { printf "%.0f\n", total + 0 }
+			$1 !~ /^[0-9]+$/ || $2 !~ /^-/ || $6 !~ /^[0-9]+$/ { exit 1 }
+			$NF ~ /^"\/proc\/self\/fd\/8\/\.\/filters\/\.[0-9]+\.txt[0-9]+"$/ {
+				ignored += $1; next
+			}
+			{ total += int(($6 + 1024 * page - 1) / (1024 * page)) * page }
+			END { printf "%.0f %.0f\n", total + 0, ignored + 0 }
 		')" || return 1
+		logical="${sizes%% *}"
+		ignored="${sizes#* }"
 		case "$logical" in ""|*[!0-9]*) return 1 ;; esac
+		case "$ignored" in ""|*[!0-9]*) return 1 ;; esac
 		data_size="$(run_bounded 30 2 \
 			/usr/bin/du -sk "${data_fd}/." 2>/dev/null)" || return 1
 		data_size="${data_size%%[[:space:]]*}"
 		case "$data_size" in ""|*[!0-9]*) return 1 ;; esac
+		data_size=$((data_size - ignored))
 		[ "$data_size" -ge "$logical" ] || data_size="$logical"
 		root_held_tree_is_plain "$data_fd" "$data_dir" || return 1
 	fi
@@ -1553,12 +1594,17 @@ memory_copy_data_to_runtime() {
 	chown "${ADGUARD_UID}:${ADGUARD_GID}" "$target" || return 1
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
-		-n AGHMemoryCopy -x /bin/cp -- -pR "${source}/." "$target/" || return 1
+		-n AGHMemoryCopy -x /usr/bin/rsync -- -rtp \
+		--include='/filters/*/' \
+		--include='/filters/.*[!0-9]*.txt*' \
+		--include='/filters/.*.txt*[!0-9]*' \
+		--exclude='/filters/.[0-9]*.txt[0-9]*' -- "$source/" "$target/" || return 1
 	chown "${ADGUARD_UID}:${ADGUARD_GID}" "$target" && chmod 0700 "$target" || return 1
 }
 
 memory_capacity_available() {
 	local source_size reserve required tmp_available memory_available
+	querylog_tmp_ready || return 1
 	awk '$2 == "/tmp" && $3 == "tmpfs" { found = 1 } END { exit !found }' \
 		/proc/mounts 2>/dev/null || {
 		log_error "Memory mode requires /tmp to be a tmpfs"
@@ -1735,8 +1781,10 @@ memory_prepare_runtime_locked() {
 }
 
 memory_durability_barrier() {
-	[ -x /bin/sync ] || return 1
-	run_bounded 30 2 /bin/sync >/dev/null 2>&1
+	[ -x /bin/sync ] && run_bounded 30 2 /bin/sync >/dev/null 2>&1 || {
+		log_error "AdGuard Home persistent storage sync failed or timed out"
+		return 1
+	}
 }
 
 memory_backing_identity() {
@@ -1854,6 +1902,9 @@ memory_verify_running_mount() (
 # Consume the validated paths from the existing source walk. The plan has
 # constant size regardless of the number of files and cannot remove files.
 memory_writeback_plan() {
+	local AGH_QUERYLOG_BINDING
+	querylog_load_binding || AGH_QUERYLOG_BINDING=unverified
+	export AGH_QUERYLOG_BINDING
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHDataPlan -x /usr/bin/ucode -- \
@@ -1862,6 +1913,7 @@ memory_writeback_plan() {
 
 memory_copy_live_data_locked() (
 	local source="${MEMORY_WORK_DIR}/data" target="$MEMORY_BACKING_DATA_MOUNT"
+	local AGH_OLD_IDS="" id
 	local backing_fd=/proc/self/fd/9
 	local backing_device backing_inode core_pid="" require_live="${1:-1}"
 	local QUERYLOG_SKIP_RELATIVE="" QUERYLOG_SKIP_CURRENT=0 skip_dir plan phase=online
@@ -1889,6 +1941,10 @@ memory_copy_live_data_locked() (
 			official_running && exit 1
 			adguard_uid_process_exists && exit 1
 			memory_verify_running_mount || exit 1
+			# Only stopped copies can omit proven obsolete rule backups.
+			# The walker and rsync must use precisely the same set.
+			AGH_OLD_IDS="${2:-}"
+			case "$AGH_OLD_IDS" in *[!0-9\ ]*) exit 1 ;; esac
 			phase=stopped
 			;;
 		*) exit 1 ;;
@@ -1897,6 +1953,7 @@ memory_copy_live_data_locked() (
 	# Incremental write-back only overwrites changed paths and deliberately retains
 	# extra persistent files.  Never clear or replace the persistent data root.
 	uid853_mounted_tree_is_writable "$target" || exit 1
+	export AGH_OLD_IDS
 	# shellcheck disable=SC2016
 	set -o pipefail
 	set --
@@ -1911,6 +1968,15 @@ memory_copy_live_data_locked() (
 					[ ! -L "$path" ] || exit 1
 					[ -f "$path" ] || [ -d "$path" ] || exit 1
 					case "$relative" in
+						filters/[0-9]*.txt.old)
+							id="${relative#filters/}"; id="${id%.txt.old}"
+							case "$id" in
+								*[!0-9]*) ;;
+								*) case " $AGH_OLD_IDS " in
+									*" $id "*) [ -f "$path" ] && continue ;;
+								esac ;;
+							esac
+							;;
 						filters/.[0-9]*.txt[0-9]*)
 							name="${relative#filters/.}"
 							id="${name%%.txt*}"; suffix="${name#*.txt}"
@@ -1978,6 +2044,9 @@ memory_copy_live_data_locked() (
 			set -- "$@" "--exclude=/${skip_dir}querylog.json"
 	fi
 	# Exact anchored names only, no wildcard or option syntax from file names.
+	for id in $AGH_OLD_IDS; do
+		set -- "$@" "--exclude=/filters/$id.txt.old"
+	done
 	for relative in $unchanged; do
 		set -- "$@" "--exclude=/$relative"
 	done
@@ -2067,17 +2136,20 @@ memory_quarantine_stopped_conflicts_locked() (
 )
 
 memory_copy_stopped_data_locked() {
-	local copy_rc=0 quarantine_rc=0
-	memory_copy_live_data_locked 0 || copy_rc=$?
+	local copy_rc=0 quarantine_rc=0 old_ids=""
+	if [ -n "${MEMORY_WORK_DIR:-}" ] && [ -d "$MEMORY_WORK_DIR/data/filters" ]; then
+		old_ids="$(memory_collect_old_rules "$MEMORY_WORK_DIR/data" "$MEMORY_BACKING_WORK_DIR" plan)" || return 1
+	fi
+	memory_copy_live_data_locked 0 "$old_ids" || copy_rc=$?
 	if [ "$copy_rc" != 0 ]; then
 		# Only a failed source/target preflight can indicate a type conflict.
 		# Never move old files after an I/O, fsync or mount verification failure.
 		[ "$copy_rc" = 3 ] || return "$copy_rc"
 		memory_quarantine_stopped_conflicts_locked || quarantine_rc=$?
 		[ "$quarantine_rc" = 0 ] || return 1
-		memory_copy_live_data_locked 0 || return 1
+		memory_copy_live_data_locked 0 "$old_ids" || return 1
 	fi
-	memory_prune_stopped_data_locked || return 1
+	memory_prune_stopped_data_locked "$old_ids" || return 1
 	# Successful callers may immediately unmount and remove the RAM tree.
 	memory_durability_barrier
 }
@@ -2087,7 +2159,7 @@ memory_copy_stopped_data_locked() {
 # intact. Keep IDs as strings, including values larger than awk's exact ints.
 memory_collect_old_rules() {
 	local filters="$1/filters" config="$2/AdGuardHome.yaml"
-	[ -d "$filters" ] && [ ! -L "$filters" ] || return 0
+	[ -d "$filters" ] && [ ! -L "$filters" ] || { [ -z "${4:-}" ]; return; }
 	# shellcheck disable=SC2016
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
@@ -2095,17 +2167,38 @@ memory_collect_old_rules() {
 			set -o pipefail
 			export LC_ALL=C
 			cd "$1" || exit 1
-			[ -f "$2" ] && [ ! -L "$2" ] && [ -r "$2" ] || exit 0
-			ids="$(dd if="$2" bs=4096 count=129 2>/dev/null | awk "$3")" || exit 0
-			[ -n "$ids" ] || exit 0
-			for path in [0-9]*.txt.old; do
-				id="${path%.txt.old}"
-				case "$id" in ""|*[!0-9]*) continue ;; esac
-				case "$ids" in *" $id "*) continue ;; esac
-				[ ! -e "$id.txt" ] && [ ! -L "$id.txt" ] || continue
-				[ ! -L "$path" ] && [ -f "$path" ] || exit 1
-				printf "%s\0" "$path" || exit 1
-			done | xargs -0 -r -n 128 rm -f
+			# An ambiguous config always retains the files. If an earlier
+			# plan omitted any of them, retain the RAM generation as well.
+			[ -f "$2" ] && [ ! -L "$2" ] && [ -r "$2" ] &&
+				ids="$(dd if="$2" bs=4096 count=129 2>/dev/null | awk "$3")" &&
+				[ -n "$ids" ] || { [ -z "$5" ]; exit; }
+			candidates() {
+				list="" count=0
+				for path in [1-9]*.txt.old; do
+					id="${path%.txt.old}"
+					case "$id" in ""|*[!0-9]*) continue ;; esac
+					case "$ids" in *" $id "*) continue ;; esac
+					[ ! -e "$id.txt" ] && [ ! -L "$id.txt" ] || continue
+					[ ! -L "$path" ] && [ -f "$path" ] || continue
+					if [ "$1" = remove ]; then
+						printf "%s\0" "$path" || exit 1
+					else
+						# Keep exec arguments bounded. Very large sets follow
+						# the ordinary copy-then-prune path.
+						count=$((count + 1))
+						[ "$count" -le 256 ] && [ "${#list}" -le 8192 ] || return 0
+						list="${list:+$list }$id"
+					fi
+				done
+				[ "$1" = remove ] || printf "%s" "$list"
+			}
+			if [ "$4" = plan ]; then candidates plan; exit; fi
+			if [ -n "$5" ]; then
+				[ "$(candidates plan)" = "$5" ] || exit 1
+				for id in $5; do printf "%s\0" "$id.txt.old"; done
+			else
+				candidates remove
+			fi | xargs -0 -r -n 128 rm -f
 		' sh "$filters" "$config" '
 			function fail() { invalid=1; exit 1 }
 			function finish() { if (item && !have_id) fail(); item=have_id=0 }
@@ -2139,7 +2232,7 @@ memory_collect_old_rules() {
 				if (invalid || !found || (item && !have_id)) exit 1
 				printf " ."
 			}
-		'
+		' "${3:-prune}" "${4:-}"
 }
 
 # Once the stopped copy has succeeded, remove only persistent entries that no
@@ -2157,7 +2250,7 @@ memory_prune_stopped_data_locked() (
 	[ "$state_rc" = 0 ] || exit 1
 	[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	uid853_mounted_tree_is_writable "$target" || exit 1
-	memory_collect_old_rules "$source" "$MEMORY_BACKING_WORK_DIR" || exit 1
+	memory_collect_old_rules "$source" "$MEMORY_BACKING_WORK_DIR" prune "${1:-}" || exit 1
 	# shellcheck disable=SC2016
 	memory_walk_data AGHDataPrune "$target" "$source" '
 			target="$1"
@@ -2350,13 +2443,17 @@ check_core_config_file() {
 	elif [ "$rc" != 0 ]; then
 		rc=1
 	fi
-	rm -rf "$validation_dir" || return 1
 	# Publish the port only for a successful activation check. The core, TLS
 	# policy and DNS selector consumed the same held snapshot. Readiness still
 	# verifies the live (possibly canonicalized) YAML and listener below.
 	if [ "$rc" = 0 ] && [ "$repair_tls" = 1 ] && [ "$candidate" = "${config_file:-}" ]; then
 		dns_port="$validated_dns"
+		# The persistent YAML can still be root-only before the official
+		# service starts. Inspect the same readable snapshot as --check-config.
+		QUERYLOG_START_PATH="$(querylog_guard inspect "${candidate%/*}" "$validation")" ||
+			QUERYLOG_START_PATH=unverified
 	fi
+	rm -rf "$validation_dir" || return 1
 	return "$rc"
 }
 
@@ -4424,6 +4521,10 @@ overview_status() (
 start_official_core() {
 	validate_work_dir_mount_dependency "$work_dir" || return 1
 	validate_dedicated_work_dir "$work_dir" recover || return 1
+	# Bind the candidate only after this particular startup reaches readiness.
+	if [ -z "${QUERYLOG_START_PATH:-}" ]; then
+		QUERYLOG_START_PATH="$(querylog_guard inspect "$work_dir")" || QUERYLOG_START_PATH=unverified
+	fi
 	"$OFFICIAL_SERVICE" start >/dev/null 2>&1
 }
 
@@ -5430,19 +5531,29 @@ memory_deactivate_locked() {
 	# The core is stopped but both authenticated mounts remain present.  Copy
 	# RAM data through the backing alias, then prune stale entries only after a
 	# complete copy; never replace the data root.
-	memory_copy_stopped_data_locked || return 1
-	memory_runtime_dir_valid || return 1
-	memory_private_state_file "$MEMORY_STATE_FILE" || return 1
-	[ ! -e "$MEMORY_STATE_FILE.retired" ] && [ ! -L "$MEMORY_STATE_FILE.retired" ] || return 1
+	memory_copy_stopped_data_locked || {
+		memory_stop_error "write-back, pruning or sync failed"
+		return 1
+	}
+	if ! memory_runtime_dir_valid || ! memory_private_state_file "$MEMORY_STATE_FILE" ||
+	   [ -e "$MEMORY_STATE_FILE.retired" ] || [ -L "$MEMORY_STATE_FILE.retired" ]; then
+		memory_stop_error "state verification failed"
+		return 1
+	fi
 	memory_suspend_data_bindings "$old_backing" || return 1
 	# Same-directory rename needs no new tmpfs data block. A failed final
 	# scan can be resumed without replaying rsync over the durable copy.
 	if ! memory_restore_official_persistent_paths ||
 	   ! mv "$MEMORY_STATE_FILE" "$MEMORY_STATE_FILE.retired"; then
-		memory_reactivate_after_deactivation_failure "$old_backing" >/dev/null 2>&1 || true
+		memory_stop_error "persistent path restore or state retirement failed"
+		memory_reactivate_after_deactivation_failure "$old_backing" >/dev/null 2>&1 ||
+			memory_stop_error "mount restoration failed"
 		return 1
 	fi
-	memory_remove_active_tree || return 1
+	memory_remove_active_tree || {
+		memory_stop_error "retired directory cleanup failed"
+		return 1
+	}
 	MEMORY_STATE_VALIDATED=0
 	MEMORY_ACTIVE=0
 	MEMORY_BACKING_WORK_DIR=""
@@ -5532,6 +5643,78 @@ memory_prepare_locked_command() {
 	sync_official_uci
 }
 
+querylog_process_identity() {
+	local line
+	case "$1" in ""|0*|*[!0-9]*) return 1 ;; esac
+	IFS= read -r line <"/proc/$1/stat" || return 1
+	# Strip the parenthesized comm before counting fields. starttime is #22.
+	line="${line##*) }"
+	set -- "$1" $line
+	case "${21:-}" in ""|*[!0-9]*) return 1 ;; esac
+	QUERYLOG_PROCESS="$1:${21}"
+}
+
+querylog_load_binding() {
+	local record="$NORMALIZER_RUNTIME_DIR/querylog-runtime" process QUERYLOG_PROCESS
+	root_private_directory "$NORMALIZER_RUNTIME_DIR" && root_private_file "$record" || return 1
+	IFS='|' read -r process AGH_QUERYLOG_BINDING <"$record" || return 1
+	[ -n "$AGH_QUERYLOG_BINDING" ] || return 1
+	[ -z "${1:-}" ] || {
+		querylog_process_identity "$1" && [ "$process" = "$QUERYLOG_PROCESS" ]
+	}
+}
+
+querylog_bind_runtime() (
+	local record="$NORMALIZER_RUNTIME_DIR/querylog-runtime" process pid supervisor signature temporary
+	local QUERYLOG_PROCESS OFFICIAL_SOCKET_PIDS=""
+	[ "$QUERYLOG_START_PATH" != unverified ] || exit 1
+	supervisor="$(official_pid)" && official_core_pids "$supervisor" || exit 1
+	set -- $OFFICIAL_SOCKET_PIDS
+	[ "$#" = 1 ] || exit 1
+	pid="$1"
+	querylog_process_identity "$pid" || exit 1
+	process="$QUERYLOG_PROCESS"
+	signature="$(querylog_guard bind "$work_dir")" || exit 1
+	[ "${signature##*|}" = "$QUERYLOG_START_PATH" ] &&
+		[ "$work_dir" -ef "/proc/$pid/root$work_dir" ] &&
+		[ "$work_dir/data" -ef "/proc/$pid/root$work_dir/data" ] &&
+		[ "$work_dir/AdGuardHome.yaml" -ef "/proc/$pid/root$work_dir/AdGuardHome.yaml" ] &&
+		[ "$QUERYLOG_START_PATH" -ef "/proc/$pid/root$QUERYLOG_START_PATH" ] || exit 1
+	querylog_process_identity "$pid" && [ "$process" = "$QUERYLOG_PROCESS" ] &&
+		[ "$(official_pid)" = "$supervisor" ] || exit 1
+	root_private_directory "$NORMALIZER_RUNTIME_DIR" || exit 1
+	[ ! -e "$record" ] && [ ! -L "$record" ] || root_private_file "$record" || exit 1
+	temporary="$(mktemp "$NORMALIZER_RUNTIME_DIR/.querylog-runtime.XXXXXX")" || exit 1
+	if ! printf '%s|%s\n' "$process" "$signature" >"$temporary" ||
+	   ! chmod 0600 "$temporary" || ! mv -f "$temporary" "$record"; then
+		rm -f "$temporary"
+		exit 1
+	fi
+	# The final scan and its plan run concurrently. Keep one spare inode
+	# beside the root-owned record for the second marker after log cleanup.
+	if [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
+		querylog_reserve_slot || log_error "RAM write-back has no spare /tmp inode"
+	else
+		querylog_release_slot || true
+	fi
+)
+
+querylog_reserve_slot() {
+	local slot="$NORMALIZER_RUNTIME_DIR/querylog-spare"
+	root_private_directory "$NORMALIZER_RUNTIME_DIR" || return 1
+	if [ ! -e "$slot" ] && [ ! -L "$slot" ]; then
+		(umask 077; set -C; : >"$slot") || return 1
+	fi
+	root_private_file "$slot" && [ ! -s "$slot" ]
+}
+
+querylog_release_slot() {
+	local slot="$NORMALIZER_RUNTIME_DIR/querylog-spare"
+	[ -e "$slot" ] || [ -L "$slot" ] || return 0
+	root_private_directory "$NORMALIZER_RUNTIME_DIR" && root_private_file "$slot" &&
+		[ ! -s "$slot" ] && rm -f "$slot"
+}
+
 querylog_kill_group() {
 	[ -n "$1" ] || return 0
 	# The positive PID covers cancellation before setsid created the group.
@@ -5540,6 +5723,12 @@ querylog_kill_group() {
 
 querylog_guard() (
 	local child="" watchdog="" rc=0 close_fds
+	local AGH_QUERYLOG_BINDING
+	case "$1" in
+		live) querylog_load_binding "$3" || AGH_QUERYLOG_BINDING=unverified ;;
+		save|backing|stopped|ram|disk) querylog_load_binding || AGH_QUERYLOG_BINDING=unverified ;;
+	esac
+	export AGH_QUERYLOG_BINDING
 	# Close inherited locks only in fresh sh -c processes. The calling ash
 	# may have saved its own redirections on high descriptors for restoration.
 	# shellcheck disable=SC2016
@@ -5562,9 +5751,9 @@ querylog_guard() (
 		if [ "$mode" = live ] && [ -n "$decision" ]; then
 			# The jailed process can retain an old mount when a custom
 			# log directory changes on the host. Never act on that path.
-			dir="${decision%% *}"
+			dir="${decision%%|*}"
 			case "$pid" in ""|0*|*[!0-9]*) exit 1 ;; esac
-			case "$dir/" in *[!A-Za-z0-9_./+@%:,=-]*|*//*|*/./*|*/../*) exit 1 ;; /*) ;; *) exit 1 ;; esac
+			case "$dir/" in *[!A-Za-z0-9_./+@%:,=\ -]*|*//*|*/./*|*/../*) exit 1 ;; /*) ;; *) exit 1 ;; esac
 			[ -d "$dir" ] && [ "$dir" -ef "/proc/$pid/root$dir" ] || exit 1
 			decision="$("$@" "$decision")" || exit "$?"
 			[ -z "$decision" ] || exit 1
@@ -5591,6 +5780,53 @@ querylog_guard() (
 	exit "$rc"
 )
 
+querylog_tmp_ready() (
+	# BusyBox on the target has neither df -i nor stat. A zero-byte file
+	# confirms that /tmp can allocate the bounded command's marker.
+	local report filesystem total used available rest probe second
+	report="$(df -Pk /tmp 2>/dev/null)" || exit 1
+	read -r filesystem total used available rest <<-EOF
+	${report##*$'\n'}
+	EOF
+	case "$available" in
+		0) log_error "No free blocks on /tmp; RAM data is not yet saved"; exit 1 ;;
+		""|*[!0-9]*) exit 1 ;;
+	esac
+	if ! probe="$(LC_ALL=C mktemp /tmp/.agh-check.XXXXXX 2>&1)"; then
+		case "$probe" in
+			*"No space left on device"*) log_error "No free inodes on /tmp; RAM data is not yet saved" ;;
+			*) log_error "Unable to create /tmp marker; check mount permissions and read-only state" ;;
+		esac
+		exit 1
+	fi
+	if [ "${1:-}" = pair ]; then
+		if ! second="$(LC_ALL=C mktemp /tmp/.agh-check.XXXXXX 2>&1)"; then
+			case "$second" in
+				*"No space left on device"*)
+					querylog_release_slot || true
+					if ! second="$(LC_ALL=C mktemp /tmp/.agh-check.XXXXXX 2>&1)"; then
+						rm -f "$probe"
+						log_error "Insufficient /tmp inodes for concurrent RAM write-back checks"
+						exit 1
+					fi ;;
+				*) rm -f "$probe"; log_error "Unable to allocate second /tmp marker"; exit 1 ;;
+			esac
+		fi
+		rm -f "$second" || exit 1
+	fi
+	rm -f "$probe"
+)
+
+querylog_prepare_stop() {
+	# The last burst may have filled /tmp since the independent monitor ran.
+	# Free only verified logs before settings validation or the core's DB flush.
+	querylog_check_running live ||
+		log_error "Live query log cleanup not authorized or failed before stop"
+	querylog_recover_stopped emergency ||
+		log_error "Unable to check stopped RAM query log space"
+	querylog_tmp_ready
+}
+
 querylog_recover_stopped() (
 	# Called under the writer lock before any walker requiring a /tmp marker.
 	# The init script and its monitor also match pidof AdGuardHome. Require
@@ -5606,7 +5842,7 @@ querylog_recover_stopped() (
 	${report##*$'\n'}
 	EOF
 	case "$available" in ""|*[!0-9]*) exit 0 ;; esac
-	[ "$available" -lt "$MEMORY_MIN_TMP_RESERVE_KIB" ] || exit 0
+	[ "${1:-}" = emergency ] || [ "$available" -lt "$MEMORY_MIN_TMP_RESERVE_KIB" ] || exit 0
 	listing="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null)" || exit 0
 	case "$listing" in
 		'{}'|'{ }') ;;
@@ -5672,10 +5908,13 @@ querylog_before_writeback() {
 	decision="$(querylog_guard save "$MEMORY_BACKING_WORK_DIR" "$2" "$3" "${4:-}")" || return 1
 	[ -n "$decision" ] || return 0
 	[ "$decision" != verify-sparse ] || return 3
-	read -r QUERYLOG_SKIP_RELATIVE count <<-EOF
-	$decision
-	EOF
-	case "$QUERYLOG_SKIP_RELATIVE" in ""|/*|*[!A-Za-z0-9_./+@%:,=-]*) return 1 ;; esac
+	QUERYLOG_SKIP_RELATIVE="${decision% *}"
+	count="${decision##* }"
+	case "$QUERYLOG_SKIP_RELATIVE" in
+		.) ;;
+		""|/*|*[!A-Za-z0-9_./+@%:,=\ -]*) return 1 ;;
+		*) case "/$QUERYLOG_SKIP_RELATIVE/" in *//*|*/./*|*/../*) return 1 ;; esac ;;
+	esac
 	case "$count" in 1) ;; 2) QUERYLOG_SKIP_CURRENT=1 ;; *) return 1 ;; esac
 	log_error "Continuing RAM write-back without refilling reclaimed query logs"
 }
@@ -6313,15 +6552,22 @@ monitor_terminate() {
 querylog_monitor() {
 	# A separate procd instance must never wait on rc.common, the integration
 	# lock, DNS reconciliation or rsync. Only inspect the live core's logs.
-	local failed=0
+	local failed=0 rc
 	exec 1000>&-
 	trap monitor_terminate TERM INT
 	while :; do
 		if querylog_check_running live; then
 			failed=0
-		elif [ "$failed" = 0 ]; then
-			log_error "Unable to check live query log space"
-			failed=1
+		else
+			rc=$?
+			if [ "$failed" != "$rc" ]; then
+				if [ "$rc" = 3 ]; then
+					log_error "Query log path or process is unverified; reload AdGuard Home to restore space protection"
+				else
+					log_error "Unable to check live query log space"
+				fi
+				failed="$rc"
+			fi
 		fi
 		sleep 15 &
 		wait $!
@@ -6535,10 +6781,7 @@ stop_wrapper_locked() {
 		[ "${LUCI_ADGUARDHOME_PRERM_PHASE:-}" = bounded ] || return 0
 	fi
 	[ "$shutdown_mode" = 1 ] && RELOAD_SERVICES=0
-	# A previous core exit may have filled /tmp before the live check.
-	# Full settings validation itself needs room for a bounded-walk marker.
-	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped ||
-		log_error "Unable to check stopped RAM query log space"
+	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_prepare_stop || return 1
 	load_settings || settings_rc=$?
 	clear_recorded_integration_locked || return 1
 	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1
@@ -6549,7 +6792,12 @@ stop_wrapper_locked() {
 	"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 	wait_for_core_stopped || return 1
 	if [ "$MEMORY_ACTIVE" = 1 ]; then
+		# The shutdown flush can itself consume the last available space.
+		[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped emergency ||
+			log_error "Unable to check RAM query log space after core shutdown"
+		[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_tmp_ready pair || return 1
 		memory_deactivate_locked || return 1
+		[ -z "${NORMALIZER_RUNTIME_DIR:-}" ] || querylog_release_slot || true
 	fi
 	return 0
 }

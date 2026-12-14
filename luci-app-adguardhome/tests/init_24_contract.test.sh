@@ -296,7 +296,7 @@ if printf '%s\n' "$deactivate_body" | grep -Eq 'checkpoint|\$\{?1'; then
 	printf 'RAM deactivation must always write back, without a bypass parameter\n' >&2
 	exit 1
 fi
-copy_line="$(printf '%s\n' "$deactivate_body" | grep -n 'memory_copy_stopped_data_locked || return 1' | cut -d: -f1)"
+copy_line="$(printf '%s\n' "$deactivate_body" | grep -n 'memory_copy_stopped_data_locked || {' | cut -d: -f1)"
 suspend_line="$(printf '%s\n' "$deactivate_body" | grep -n 'memory_suspend_data_bindings "$old_backing" || return 1' | cut -d: -f1)"
 [ -n "$copy_line" ] && [ -n "$suspend_line" ] && [ "$copy_line" -lt "$suspend_line" ] || {
 	printf 'deactivation does not direct-copy before suspending binds\n' >&2

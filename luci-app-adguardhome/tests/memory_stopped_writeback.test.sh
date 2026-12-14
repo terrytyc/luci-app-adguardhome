@@ -39,6 +39,8 @@ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 	eval "$copy_body"
 	eval "$stopped_body"
 	eval "$deactivate_body"
+	eval "$(function_body "$init_file" memory_stop_error)"
+	log_error() { :; }
 	events="$temporary/cli-events"
 	MEMORY_ACTIVE=1
 	MEMORY_WORK_DIR="$temporary/cli-memory"

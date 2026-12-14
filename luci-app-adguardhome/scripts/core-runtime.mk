@@ -80,6 +80,11 @@ remember_core_runtime() {
 record_ready_core_runtime() {
 	remember_core_runtime "$$1" ||
 		log_error "Runtime baseline unavailable; the next settings Apply will recheck and restart the core"
+	if [ -n "$${QUERYLOG_START_PATH:-}" ]; then
+		querylog_bind_runtime ||
+			log_error "Query log directory was not verified at startup; automatic log cleanup suspended"
+		QUERYLOG_START_PATH=""
+	fi
 	return 0
 }
 endef

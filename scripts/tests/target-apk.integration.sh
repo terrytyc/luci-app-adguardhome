@@ -210,12 +210,19 @@ wrong_method get_yaml_update "$token"
 wrong_method get_memory_writeback "$token"
 
 # Exercise the exact target tools and dependency versions with RAM enabled.
+filters=/etc/AdGuardHome/data/filters
+mkdir -p "$filters"
+echo stale >"$filters/.1234.txt5678"
+echo keep >"$filters/.1234.txt5678-alt"
+chown -R 853:853 /etc/AdGuardHome/data
 uci set adguardhome.config.enabled=1
 uci set adguardhome.luci.run_from_memory=1
 uci set adguardhome.luci.memory_writeback_interval=0
 uci commit adguardhome
 /etc/init.d/AdGuardHome start || fail 'RAM startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'RAM service verification failed'
+[ ! -e "$filters/.1234.txt5678" ] && [ "$(cat "$filters/.1234.txt5678-alt")" = keep ] ||
+	fail 'RAM seed must exclude only exact download names'
 # procd starts the monitor asynchronously. Its first exclusive check may
 # overlap the first nonblocking status probe after install_check returns.
 status=$(ubus -t 5 call luci.adguardhome get_overview)
@@ -349,7 +356,11 @@ chown 853:853 "$file"
 /etc/init.d/AdGuardHome memory_writeback || fail 'Target live write-back failed'
 [ "$(cat "$disk")" = live ] || fail 'Target live write-back lost content'
 echo stopped >"$file"
+echo obsolete >"$filters/987654321.txt.old"
+chown 853:853 "$filters/987654321.txt.old"
 /etc/init.d/AdGuardHome stop || fail 'Target stopped write-back failed'
+[ ! -e "$filters/987654321.txt.old" ] && [ ! -e "$filters/.1234.txt5678" ] &&
+	[ "$(cat "$filters/.1234.txt5678-alt")" = keep ] || fail 'Unexpected rule cleanup'
 [ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = stopped ] ||
 	fail 'RAM data was not persisted and unmounted'
 
@@ -397,6 +408,19 @@ dd if=/dev/zero of="$log" bs=4096 count=8200 2>/dev/null || :
 /etc/init.d/AdGuardHome stop || fail 'Could not recover from full tmpfs with no writer'
 [ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = recover ] ||
 	fail 'Full tmpfs stop did not persist ordinary data and unmount'
+# Also hit the interval before the live monitor runs, with the writer still
+# active. shutdown must create room for final database writes and the copy.
+/etc/init.d/AdGuardHome start || fail 'Live shutdown fixture startup failed'
+/etc/init.d/AdGuardHome install_check || fail 'Live shutdown fixture not ready'
+echo shutdown >"$file"
+: >"$log.1"
+chown 853:853 "$log.1"
+dd if=/dev/zero of="$log.1" bs=4096 count=8200 2>/dev/null || :
+[ "$(df -Pk /tmp | awk 'NR == 2 { print $4 }')" = 0 ] || fail 'Live tmpfs did not fill'
+/etc/init.d/AdGuardHome shutdown || fail 'Shutdown failed after live tmpfs burst'
+[ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = shutdown ] ||
+	fail 'Live full tmpfs shutdown did not persist ordinary data and unmount'
+echo 'ok - active shutdown after full tmpfs, ordinary files committed'
 echo 'TARGET_APK_OK install=real acl=guest,reader,writer rpcd=deferred ram=live,stopped,timer,full'
 DRIVER
 

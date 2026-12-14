@@ -211,6 +211,13 @@ if (supported_username_scalar('"root user"') != null ||
 		supported_username_scalar('root#admin') != null)
 	fail('safe username validation', 'an unsafe username was accepted');
 print('ok - safe username validation\n');
+let longest_name = '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef';
+if (supported_username_scalar(longest_name) != longest_name ||
+    supported_username_scalar(longest_name + 'x') != null ||
+    !supported_password_scalar(OLD_HASH) || supported_password_scalar(OLD_HASH + 'x') ||
+    supported_password_scalar(substr(OLD_HASH, 0, 59)) ||
+    supported_password_scalar(substr(OLD_HASH, 0, 59) + '!'))
+	fail('account boundaries', 'name or BCrypt character and length validation changed');
 
 function expect_update(name, content, username, password_hash, expected_content) {
 	mock_yaml = { content, sha256: REVISION, path: '/mnt/adguardhome/AdGuardHome.yaml' };
@@ -235,6 +242,15 @@ expect_update(
 	NEW_HASH,
 	`users:\n  - name: admin\n    password: ${NEW_HASH}\n`
 );
+let guest_entries = [];
+for (let i = 0; i < 700; i++)
+	push(guest_entries, `  - name: guest${i}\n    password: ${OLD_HASH}\n`);
+let many = 'users:\n' + join('', guest_entries);
+let admin = `  - name: admin\n    password: ${OLD_HASH}\n`;
+expect_update('choose the last unique admin in a large account list',
+	many + admin, '', NEW_HASH, many + `  - name: admin\n    password: ${NEW_HASH}\n`);
+expect_rejected('duplicate admin after many users', many + admin + admin);
+expect_rejected('malformed last record after many users', many + admin + '  - name: missing\n');
 expect_update(
 	'RPC admin username-only update',
 	`users:\n  - name: admin\n    password: ${OLD_HASH}\n`,
@@ -460,6 +476,13 @@ expect_config('nested values cannot override direct keys',
 expect_config('later shallower mapping rejects earlier nested key',
 	HTTP + 'dns:\n    port: 5353\n  nested: value\n',
 	[ 3000 ], null, 'http', null, 3000);
+expect_config('a top-level sequence cannot expose nested DNS or HTTP fields',
+	'dns:\n  # comment\n  - enabled: true\n    port: 53\n' +
+	'http:\n  - enabled: true\n    address: 0.0.0.0:3000\n',
+	[ 3000 ], null, null, null, null);
+expect_config('indentless DNS lists leave direct mapping fields visible',
+	'dns:\n  allowed_clients:\n  - 192.0.2.1\n  - 192.0.2.2\n  port: 53335\n',
+	[], 53335, null, null, null);
 expect_config('comments and quoted scalars preserve mapping depth',
 	'http: # endpoint\n # explanation\n  address: "0.0.0.0:3000" # bind\n' +
 	'dns: # DNS\n  # ignored: 53\n  port: "53335" # port\n',
@@ -470,6 +493,12 @@ expect_config('invalid TLS boolean hides ambiguous endpoint', HTTP + DNS + 'tls:
 	[ 3000 ], 53335, null, null, null);
 
 let duplicate_tls = yaml_config_values(TLS + TLS_PATHS + TLS + TLS_PATHS);
+let addresses = '    - 192.0.2.1\n';
+for (let i = 0; i < 14; i++)
+	addresses += addresses;
+expect_config('DNS lists do not mask subsequent fields or expose nested ports',
+	`dns:\n  bogus_nxdomain:\n${addresses}  nested:\n    port: 53\n  port: 53335\nhttp:\n  address: 0.0.0.0:3000\n`,
+	[ 3000 ], 53335, 'http', null, 3000);
 expect_config('large comment blocks and unrelated mappings',
 	`user_rules:\n  - "sample"\ndns:\n${comments}  port: 53335\nother:\n  port: 22\nhttp:\n${comments}  address: 0.0.0.0:3000\n`,
 	[ 3000 ], 53335, 'http', null, 3000);

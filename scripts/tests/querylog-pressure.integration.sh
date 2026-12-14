@@ -49,6 +49,8 @@ write() {
 }
 config() {
 	printf 'querylog:\n  dir_path: "%s"\n  enabled: true\n  file_enabled: true\n' "$1" >"$work/AdGuardHome.yaml"
+	AGH_QUERYLOG_BINDING=$(probe bind) || AGH_QUERYLOG_BINDING=unverified
+	export AGH_QUERYLOG_BINDING
 }
 config ''
 current=querylog.json
@@ -233,7 +235,18 @@ awk -v helper_dir="$pkg/scripts" -f "$pkg/scripts/expand-helpers.awk" "$pkg/root
 	awk -f "$pkg/scripts/querylog-monitor.awk" |
 	sed -e '/^\. \/lib\/functions.sh$/d' -e '$d' -e 's@/usr/bin/setsid /bin/sh@/usr/bin/setsid busybox ash@g' \
 		-e "s@/sbin/start-stop-daemon@$base/live-probe@g" >"$base/live"
-echo 'querylog_guard live "$@"' >>"$base/live"
+mkdir -m 0700 "$base/runtime"
+cat >>"$base/live" <<'SH'
+NORMALIZER_RUNTIME_DIR="$base/runtime"
+if [ "$1" = bind ]; then
+	querylog_process_identity "$3" || exit 1
+	signature="$(querylog_guard bind "$2")" || exit 1
+	umask 077
+	printf '%s|%s\n' "$QUERYLOG_PROCESS" "$signature" >"$NORMALIZER_RUNTIME_DIR/querylog-runtime"
+	exit
+fi
+querylog_guard live "$@"
+SH
 unlink "$base/external/$old"
 write "$base/external/fill" 6750
 write "$base/external/$old" 512
@@ -252,18 +265,22 @@ unshare --mount bash -ec '
 jail=$!
 for i in {1..100}; do [[ ! -e $base/ready ]] || break; sleep .02; done
 [[ -e $base/ready && ! $base/external -ef /proc/$jail/root$base/external ]]
+busybox ash "$base/live" bind "$work" "$jail"
 if busybox ash "$base/live" "$work" "$jail"; then echo 'wrong mount accepted' >&2; exit 1; fi
 [[ -s /proc/$jail/root$base/external/$old && -s $base/external/$old ]]
 kill "$jail"
 wait "$jail" || true
 # Even if a pathname stays the same, replacement of the YAML between the
 # two passes must invalidate the first decision.
+if env -u AGH_QUERYLOG_BINDING "$base/live-probe" {1..9} live "$work" "$$"; then exit 1; else [[ $? = 3 ]]; fi
 proof=$("$base/live-probe" {1..9} live "$work" "$$")
-[[ $proof == "$base/external "* ]]
+[[ $proof == "$base/external|"* ]]
 cp "$work/AdGuardHome.yaml" "$work/new"
 mv "$work/new" "$work/AdGuardHome.yaml"
 if "$base/live-probe" {1..9} live "$work" "$$" "$proof" 2>/dev/null; then exit 1; fi
 [[ -s $base/external/$old ]]
+if busybox ash "$base/live" "$work" "$$"; then echo 'old process accepted' >&2; exit 1; fi
+busybox ash "$base/live" bind "$work" "$$"
 busybox ash "$base/live" "$work" "$$"
 [[ ! -e $base/external/$old && -s $base/external/$current ]]
 echo 'ok - live recovery compares the final directory inside the process root and rechecks the YAML'
@@ -274,7 +291,7 @@ for malformed in \
 	$'querylog:\n  "dir_path": ""\n  dir_path: '; do
 	printf '%s%s\n' "$malformed" "$base/external" >"$work/AdGuardHome.yaml"
 	write "$base/external/$old" 512
-	busybox ash "$base/live" "$work" "$$"
+	if busybox ash "$base/live" "$work" "$$"; then exit 1; else [[ $? = 3 ]]; fi
 	[[ -s $base/external/$old ]]
 done
 for sample in comments blanks rules boundary; do
@@ -292,6 +309,24 @@ for sample in comments blanks rules boundary; do
 	[[ ! -e $base/external/$old && -s $base/external/$current ]]
 done
 echo 'ok - bounded dense YAML, split keys, CRLF, duplicate and nested query log keys'
+# A pending SSH edit must not authorize cleanup in a different directory.
+mkdir "$base/external/query logs"
+chown 853:853 "$base/external/query logs"
+write "$base/external/query logs/$old" 512
+printf 'querylog:\n  dir_path: %s/query logs\n' "$base/external" >"$work/AdGuardHome.yaml"
+if busybox ash "$base/live" "$work" "$$"; then exit 1; else [[ $? = 3 ]]; fi
+[[ -s "$base/external/query logs/$old" ]]
+config "$base/external"
+write "$base/external/fill" 0
+busybox ash "$base/live" "$work" "$$"
+[[ -s "$base/external/query logs/$old" ]]
+config "$base/external/query logs"
+busybox ash "$base/live" bind "$work" "$$"
+write "$base/external/fill" 6750
+printf 'querylog:\n  dir_path: %s/query logs\n' "$base/external" >"$work/AdGuardHome.yaml"
+busybox ash "$base/live" "$work" "$$"
+[[ ! -e "$base/external/query logs/$old" && -s $base/external/$current ]]
+echo 'ok - pending log directory edits retained until verified reload, including paths with spaces'
 # Reclaim memory even if the tmpfs has room. Fake meminfo only within
 # this private mount namespace, leaving the actual host under no pressure.
 config ''
@@ -306,4 +341,39 @@ write "$data/$current" 1024
 write "$data/fill" 6016
 guard ram
 [[ ! -e $data/$old && -s $data/$current && -s $data/stats.db ]]
+# A second private tmpfs lets us exhaust inodes without touching the host
+# /tmp. Pin the loader and fixtures by cwd before overlaying the pathname.
+(
+	cd "$base"
+	mount -t tmpfs -o mode=1777,size=8m,nr_inodes=48 tmpfs /tmp
+	mkdir "$base"
+	mount --no-canonicalize --bind . "$base"
+	work=/tmp/agh-inode
+	data="$work/data"
+	mkdir -p "$data" /tmp/other /tmp/fill
+	chown 853:853 "$data"
+	mount -t tmpfs -o size=8m,uid=853,gid=853,mode=700 tmpfs /tmp/other
+	write "$data/$old" 32
+	write "$data/$current" 32
+	write "/tmp/other/$old" 32
+	config ''
+	busybox ash "$base/live" bind "$work" "$$"
+	# Permission failures are not evidence of inode pressure.
+	chmod 0755 /tmp
+	busybox ash "$base/live" "$work" "$$" 2>/dev/null
+	[[ -s $data/$old && -s $data/$current ]]
+	chmod 1777 /tmp
+	for i in {1..60}; do touch "/tmp/fill/$i" 2>/dev/null || break; done
+	[[ ! -e /tmp/fill/60 ]]
+	config /tmp/other
+	busybox ash "$base/live" bind "$work" "$$"
+	busybox ash "$base/live" "$work" "$$"
+	[[ -s /tmp/other/$old ]]
+	config ''
+	busybox ash "$base/live" bind "$work" "$$"
+	busybox ash "$base/live" "$work" "$$"
+	[[ ! -e $data/$old && -s $data/$current ]]
+	touch /tmp/fill/recovered
+)
+echo 'ok - verified inode pressure only releases logs on the affected tmpfs, rotated first'
 echo 'QUERYLOG_SPACE_OK'

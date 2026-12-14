@@ -65,7 +65,7 @@ printf '%s\n' "$reconcile_body" |
 	exit 1
 }
 copy_line="$(printf '%s\n' "$deactivate_body" |
-	grep -n 'memory_copy_stopped_data_locked || return 1' | cut -d: -f1)"
+	grep -n 'memory_copy_stopped_data_locked || {' | cut -d: -f1)"
 suspend_line="$(printf '%s\n' "$deactivate_body" |
 	grep -n 'memory_suspend_data_bindings "$old_backing" || return 1' | cut -d: -f1)"
 [ -n "$copy_line" ] && [ -n "$suspend_line" ] &&
@@ -74,12 +74,13 @@ suspend_line="$(printf '%s\n' "$deactivate_body" |
 	exit 1
 }
 
-# Every failure after the first ordered unmount attempt must use the same
-# identity-authenticated compensation path.  That helper restores the backing
-# alias before exposing the RAM overlay again.
-[ "$(printf '%s\n' "$suspend_body" |
-	grep -c 'memory_restore_data_bindings_after_suspend_failure "$backing"')" = 3 ] || {
-	printf 'not every bind-suspend failure path invokes compensation\n' >&2
+# All ordered unmount failures now converge on one compensation path. Never
+# leave disk data visible through the RAM overlay while waiting for a retry.
+restore_line="$(printf '%s\n' "$suspend_body" |
+	grep -n 'memory_restore_data_bindings_after_suspend_failure "$backing" ||' | cut -d: -f1)"
+wait_line="$(printf '%s\n' "$suspend_body" | grep -n 'sleep "$delay"' | cut -d: -f1)"
+[ -n "$restore_line" ] && [ -n "$wait_line" ] && [ "$restore_line" -lt "$wait_line" ] || {
+	printf 'bind-suspend retries must first restore both mounts\n' >&2
 	exit 1
 }
 alias_bind_line="$(printf '%s\n' "$restore_body" |
