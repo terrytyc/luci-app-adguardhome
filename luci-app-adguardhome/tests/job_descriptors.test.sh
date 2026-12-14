@@ -19,7 +19,7 @@ awk -v helper_dir="$script_dir/../scripts" \
 	-f "$script_dir/../scripts/expand-helpers.awk" "$init_file" >"$test_tmp/init.expanded"
 for name in entry_metadata root_private_directory root_private_file run_bounded \
 	yaml_job_lock_file_is_private yaml_job_lock_fd_valid \
-	prepare_job_descriptors open_integration_lock_descriptor run_locked \
+	prepare_job_descriptors open_integration_lock_descriptor run_locked run_locked_body \
 	settings_update; do
 	eval "$(function_body "$test_tmp/init.expanded" "$name")"
 done

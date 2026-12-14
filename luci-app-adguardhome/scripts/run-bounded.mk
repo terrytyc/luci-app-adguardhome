@@ -56,12 +56,19 @@ run_bounded() (
 	# shellcheck disable=SC2016
 	/usr/bin/setsid /bin/sh -c '
 		child="$$1" marker="$$2" limit="$$3" grace="$$4"
+		# The monitor is waiting for this command. Its idle timer FIFO
+		# lets ash enforce the deadline without a second sleep process.
+		if [ "$$5" = 1 ] && [ -p /proc/self/fd/185 ]; then exec 0<&185; fi
 		for path in /proc/self/fd/[0-9]*; do
 			fd="$${path##*/}"
 			case "$$fd" in 0|1|2|*[!0-9]*) continue ;; esac
 			eval "exec $${fd}>&-"
 		done
-		sleep "$$limit" || :
+		if [ -p /proc/self/fd/0 ] && [ "$$limit" -gt 0 ]; then
+			IFS= read -r -t "$$limit" ignored || :
+		else
+			sleep "$$limit" || :
+		fi
 		kill -0 "-$$child" || kill -0 "$$child" || exit 1
 		# Even an ENOSPC after truncation must not cancel escalation.
 		printf "1\n" >"$$marker" 2>/dev/null || {
@@ -71,7 +78,7 @@ run_bounded() (
 		kill -TERM "-$$child" || kill -TERM "$$child" || exit 0
 		sleep "$$grace"
 		kill -KILL "-$$child" || :
-	' AGHDeadline "$$child" "$$marker" "$$limit" "$$grace" </dev/null >/dev/null 2>&1 &
+	' AGHDeadline "$$child" "$$marker" "$$limit" "$$grace" "$${MONITOR_TIMER_READY:-0}" </dev/null >/dev/null 2>&1 &
 	watchdog=$$!
 	wait "$$child" 2>/dev/null || rc=$$?
 	read -r expired <"$$marker" 2>/dev/null || expired=1

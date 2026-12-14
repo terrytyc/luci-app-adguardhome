@@ -339,8 +339,15 @@ redirect_mode=dnsmasq-upstream
 if load_runtime_dns_port; then exit 1; fi
 printf 'dns:\n  port: 53335\nhttp:\n  address: 0.0.0.0:3000\n' >"$yaml"
 : >"$calls"
-load_runtime_dns_port
-[ "$dns_port" = 53335 ]
+(
+	# The streaming pipeline execs awk, bypassing the above shell function.
+	printf '#!/bin/sh\necho awk >>"%s"\nexec busybox awk "$@"\n' "$calls" >"$test_tmp/awk"
+	chmod +x "$test_tmp/awk"
+	eval "$(function_body "$init_file" yaml_runtime_ports | sed "s@set -- awk @set -- $test_tmp/awk @")"
+	: >"$calls"
+	load_runtime_dns_port
+	[ "$dns_port" = 53335 ]
+)
 [ "$(grep -c '^awk$' "$calls")" = 1 ]
 ! grep -q '^hash$' "$calls" || exit 1
 

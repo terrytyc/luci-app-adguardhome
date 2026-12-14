@@ -237,6 +237,13 @@ open_integration_lock_descriptor() {
 }
 
 run_locked() (
+	run_locked_body "$@"
+)
+
+# The generated monitor already has a fresh command-substitution process
+# per transaction. It can own the descriptor directly until that process
+# exits. All other callers go through the isolating wrapper above.
+run_locked_body() {
 	local lock_fd="" candidate
 	[ -d "${INTEGRATION_LOCK%/*}" ] || mkdir -p "${INTEGRATION_LOCK%/*}" || exit 1
 	# Pick an unused descriptor instead of clobbering a read-only staged YAML or
@@ -251,7 +258,7 @@ run_locked() (
 	[ -n "$lock_fd" ] || exit 1
 	/usr/bin/flock -x "$lock_fd" || exit 1
 	"$@"
-)
+}
 
 close_integration_lock_descriptor() {
 	case "$1" in
@@ -840,7 +847,8 @@ load_runtime_dns_port() {
 # Read the same restricted block syntax on validation and during monitoring.
 # A zero-prefixed YAML integer can be octal to the core and decimal to awk.
 yaml_runtime_ports() {
-	LC_ALL=C awk -v expected="${2:-0}" -v mode="${redirect_mode:-none}" '
+	local input="$1"
+	set -- awk -v expected="${2:-0}" -v mode="${redirect_mode:-none}" '
 		# In streaming mode a successful read of invalid YAML must remain
 		# distinct from any nonzero producer/parser status under pipefail.
 		function invalid() {
@@ -954,43 +962,56 @@ yaml_runtime_ports() {
 			blocked = (!unknown["allow"] && (count["allow"] ? !loopback["allow"] : loopback["deny"]))
 			printf "%d %d%s\n", port, web, (blocked ? " blocked" : "")
 		}' "$1"
+	# The streaming reader always owns the right side of a pipeline.
+	# Reuse its process instead of leaving ash waiting for awk.
+	if [ "$input" = - ]; then
+		LC_ALL=C exec "$@"
+	fi
+	LC_ALL=C "$@"
 }
 
-# Locate a key at the section's actual shallowest indentation.  This accepts
-# both two- and four-space YAML and does not mistake nested keys for children.
+# Read one or more direct scalars in a single pass. A YAML size limit does
+# not bound the cost of an awk array indexed by every line (even blank ones).
+# Multiple fields are restricted to the TLS grammar, which excludes "|".
 yaml_get_section_value() {
-	local section="$1" key="$2" file="$3"
-	awk -v section="$section" -v key="$key" '
-		function top(s) { return s ~ /^[^[:space:]#][^:]*:/ }
-		function indent(s) { match(s, /^ */); return RLENGTH }
-		{ line[++n] = $0 }
-		END {
-			for (i = 1; i <= n; i++)
-				if (line[i] ~ ("^" section ":[[:space:]]*($|#)")) { sections++; if (!first) first = i }
-			if (sections != 1) exit
-			last = n
-			for (i = first + 1; i <= n; i++)
-				if (top(line[i])) { last = i - 1; break }
-			depth = 0
-			for (i = first + 1; i <= last; i++) {
-				if (line[i] ~ /^[[:space:]]*($|#)/ || line[i] !~ /^ +/) continue
-				d = indent(line[i]); if (!depth || d < depth) depth = d
+	local section="$1" keys="$2" file="$3"
+	LC_ALL=C awk -v section="$section" -v keys="$keys" '
+		BEGIN { n=split(keys, key, " ") }
+		/^[^[:space:]#][^:]*:/ {
+			active=($0 ~ ("^" section ":[[:space:]]*($|#)"))
+			if (active) sections++
+			next
+		}
+		active && /^ +/ && !/^[[:space:]]*($|#)/ {
+			match($0, /^ */); d=RLENGTH
+			if (!depth || d<depth) {
+				depth=d
+				for (i=1; i<=n; i++) { count[i]=0; result[i]="" }
 			}
-			if (!depth) depth = 2
-			for (i = first + 1; i <= last; i++) {
-				if (indent(line[i]) != depth) continue
-				value = substr(line[i], depth + 1)
-				if (value !~ ("^" key ":[[:space:]]*")) continue
-				matches++
-				sub("^" key ":[[:space:]]*", "", value)
+			if (d!=depth) next
+			value=substr($0, d+1)
+			for (i=1; i<=n; i++) {
+				if (index(value, key[i] ":")!=1) continue
+				count[i]++
+				value=substr(value, length(key[i])+2)
+				sub(/^[[:space:]]*/, "", value)
 				sub(/[[:space:]]+#.*$/, "", value)
-				gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+				sub(/[[:space:]]+$/, "", value)
 				if ((substr(value,1,1)=="\"" && substr(value,length(value),1)=="\"") ||
 				    (substr(value,1,1)=="\047" && substr(value,length(value),1)=="\047"))
-					value = substr(value, 2, length(value) - 2)
-				result = value
+					value=substr(value,2,length(value)-2)
+				result[i]=value
+				break
 			}
-			if (matches == 1) print result
+		}
+		END {
+			if (sections>1 && n>1) exit 1
+			for (i=1; i<=n; i++) {
+				if (n>1 && (count[i]>1 || index(result[i],"|"))) exit 1
+				if (i>1) printf "|"
+				if (sections==1 && count[i]==1) printf "%s", result[i]
+			}
+			print ""
 		}' "$file"
 }
 
@@ -1025,50 +1046,38 @@ yaml_replace_section_list_item() {
 	local section="$1" key="$2" old_value="$3" new_value="$4" file="$5" tmp rc
 	[ -n "$old_value" ] || return 3
 	tmp="$(mktemp "${file}.tmp.XXXXXX")" || return 1
-	awk -v section="$section" -v key="$key" -v old="$old_value" -v replacement="$new_value" '
-		function top(s) { return s ~ /^[^[:space:]#][^:]*:/ }
-		function indent(s) { match(s, /^ */); return RLENGTH }
-		function pad(count, s, i) { s=""; for(i=0;i<count;i++)s=s " "; return s }
-		{ line[++n]=$0 }
-		END {
-			for(i=1;i<=n;i++)
-				if(line[i] ~ ("^" section ":[[:space:]]*($|#)")){first=i;break}
-			if(!first){for(i=1;i<=n;i++)print line[i]; exit 3}
-			last=n
-			for(i=first+1;i<=n;i++)if(top(line[i])){last=i-1;break}
-			depth=0
-			for(i=first+1;i<=last;i++){
-				if(line[i] ~ /^[[:space:]]*($|#)/ || line[i] !~ /^ +/)continue
-				d=indent(line[i]); if(!depth || d<depth)depth=d
-			}
-			if(!depth)depth=2
-			for(i=first+1;i<=last;i++){
-				if(indent(line[i])!=depth)continue
-				candidate=substr(line[i],depth+1)
-				if(candidate ~ ("^" key ":[[:space:]]*")){key_line=i;break}
-			}
-			if(!key_line){for(i=1;i<=n;i++)print line[i]; exit 3}
-			block_last=last
-			for(i=key_line+1;i<=last;i++){
-				if(line[i] ~ /^[[:space:]]*($|#)/)continue
-				if(indent(line[i])<=depth){block_last=i-1;break}
-			}
-			for(i=key_line+1;i<=block_last;i++){
-				if(indent(line[i])<=depth)continue
-				value=substr(line[i],indent(line[i])+1)
-				if(value !~ /^-[[:space:]]*/)continue
-				sub(/^-[[:space:]]*/, "", value)
-				gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
-				if((substr(value,1,1)=="\"" && substr(value,length(value),1)=="\"") ||
-				   (substr(value,1,1)=="\047" && substr(value,length(value),1)=="\047"))
-					value=substr(value,2,length(value)-2)
-				if(value==old){
-					line[i]=pad(indent(line[i])) "- " replacement
+	# A block mapping starts at its first non-comment child. A valid
+	# sequence may start at the same indentation as its key. Only edit
+	# immediate list entries and discard the temp file on ambiguity.
+	LC_ALL=C awk -v section="$section" -v key="$key" -v old="$old_value" -v replacement="$new_value" '
+		/^[^[:space:]#][^:]*:/ {
+			active=($0 ~ ("^" section ":[[:space:]]*($|#)"))
+			if (active) sections++
+			in_list=0
+		}
+		active && /^ +/ && !/^[[:space:]]*($|#)/ {
+			match($0,/^ */); d=RLENGTH
+			if (!depth) depth=d
+			if (d<depth) ambiguous=1
+			item=substr($0,d+1)
+			if (d==depth && item !~ /^-[[:space:]]/) {
+				in_list=(index(item,key ":")==1)
+				if (in_list) matches++
+			} else if (in_list && item ~ /^-[[:space:]]+/) {
+				if (!list_depth) list_depth=d
+				if (d!=list_depth) { print; next }
+				sub(/^-[[:space:]]+/, "", item)
+				sub(/[[:space:]]+$/, "", item)
+				if (item==old || item=="\"" old "\"" || item=="\047" old "\047") {
+					$0=substr($0,1,d) "- " replacement
 					changed=1
 				}
 			}
-			for(i=1;i<=n;i++)print line[i]
-			if(!changed)exit 3
+		}
+		{ print }
+		END {
+			if (!changed) exit 3
+			if (ambiguous || sections!=1 || matches!=1) exit 1
 		}' "$file" >"$tmp"
 	rc=$?
 	case "$rc" in
@@ -2682,7 +2691,7 @@ normalize_installer_config() (
 	local candidate="$1" source_fd original_hash
 	local validation_dir validation_config_dir validation_work validation
 	local normalized normalized_verify source_verify config_dir_fd output_fd
-	local original_certificate_path original_private_key_path tls_paths_rewritten=0
+	local TLS_INPUT_CERT TLS_INPUT_KEY tls_paths_rewritten=0
 	local normalized_hash replacement replacement_fd metadata mode links
 	local owner group size remainder rc=0 pattern_rc=0
 	local account_groups
@@ -2729,8 +2738,6 @@ normalize_installer_config() (
 	mkdir "$validation_config_dir" "$validation_work" || exit 1
 	snapshot_config_file "$candidate" "$validation" "" 8 || exit 1
 	original_hash="$SNAPSHOT_CONFIG_HASH"
-	original_certificate_path="$(yaml_get_section_value tls certificate_path "$validation")"
-	original_private_key_path="$(yaml_get_section_value tls private_key_path "$validation")"
 	prepare_tls_validation_files "$validation" "$validation_dir" || exit 1
 	[ -z "$TLS_CERT_REAL" ] || tls_paths_rewritten=1
 	if [ "$tls_paths_rewritten" = 1 ]; then
@@ -2802,10 +2809,7 @@ normalize_installer_config() (
 		"$normalized_hash" 9 || exit 1
 	chown 0:0 "$normalized" && chmod 0600 "$normalized" || exit 1
 	if [ "$tls_paths_rewritten" = 1 ]; then
-		yaml_replace_tls_scalar tls certificate_path \
-			"$original_certificate_path" "$normalized" || exit 1
-		yaml_replace_tls_scalar tls private_key_path \
-			"$original_private_key_path" "$normalized" || exit 1
+		yaml_replace_tls_paths "$TLS_INPUT_CERT" "$TLS_INPUT_KEY" "$normalized" || exit 1
 	fi
 	yaml_replace_section_list_item filtering safe_fs_patterns \
 		"${validation_work}/data/userfilters/*" \
@@ -3210,7 +3214,14 @@ runtime_yaml_stream() {
 	trap 'querylog_kill_group "$watchdog"; [ -z "$child" ] || kill -KILL "$child" 2>/dev/null; exit 1' HUP INT QUIT TERM
 	/bin/dd if=/proc/self/fd/8 bs=4096 count=129 </dev/null 2>/dev/null &
 	child=$!
-	/usr/bin/setsid /bin/sh -c 'sleep 5; kill -KILL "$1"' AGHYamlDeadline "$child" \
+	/usr/bin/setsid /bin/sh -c '
+		if [ "$2" = 1 ] && [ -p /proc/self/fd/185 ]; then
+			IFS= read -r -t 5 ignored <&185 || :
+		else
+			sleep 5
+		fi
+		kill -KILL "$1"
+	' AGHYamlDeadline "$child" "${MONITOR_TIMER_READY:-0}" \
 		8<&- </dev/null >/dev/null 2>&1 &
 	watchdog=$!
 	wait "$child" 2>/dev/null || rc=$?
@@ -3223,40 +3234,42 @@ runtime_yaml_stream() {
 
 capture_root_file_bytes() {
 	local source="$1" target="$2" blocks="$3"
+	local fd_metadata fd_mode fd_links fd_owner fd_group fd_size fd_remainder
 	trusted_root_file_source "$source" || return 1
-	(
-		exec 8<"$source" || exit 1
-		[ -f /proc/self/fd/8 ] || exit 1
-		fd_metadata="$(LC_ALL=C ls -ldnL /proc/self/fd/8 2>/dev/null)" || exit 1
+	# A scoped redirect restores any inherited descriptor on every return.
+	# The streaming branch already runs inside load_runtime_dns_port's $().
+	{
+		[ -f /proc/self/fd/8 ] || return 1
+		fd_metadata="$(LC_ALL=C ls -ldnL /proc/self/fd/8 2>/dev/null)" || return 1
 		read -r fd_mode fd_links fd_owner fd_group fd_size fd_remainder <<-EOF
 		$fd_metadata
 		EOF
-		case "$fd_mode" in -*) ;; *) exit 1 ;; esac
+		case "$fd_mode" in -*) ;; *) return 1 ;; esac
 		if [ "$source" != "$config_file" ] ||
 		   [ "${source%/*}" != "$work_dir" ]; then
-			[ "$fd_owner" = 0 ] || exit 1
+			[ "$fd_owner" = 0 ] || return 1
 		fi
-		[ ! -L "$source" ] && [ /proc/self/fd/8 -ef "$source" ] || exit 1
+		[ ! -L "$source" ] && [ /proc/self/fd/8 -ef "$source" ] || return 1
 		if [ "$target" = - ]; then
 			# Only the active YAML reader may use the pipe. Keep its byte
 			# bound and both identity checks without a second YAML in /tmp.
-			[ "$source" = "$config_file" ] && [ "$blocks" = 129 ] || exit 1
-			case "$fd_size" in ''|*[!0-9]*) exit 1 ;; esac
+			[ "$source" = "$config_file" ] && [ "$blocks" = 129 ] || return 1
+			case "$fd_size" in ''|*[!0-9]*) return 1 ;; esac
 			if [ "$fd_size" -gt 0 ] && [ "$fd_size" -le "$MAX_YAML_SIZE" ]; then
 				# An extra LF makes awk count the exact bytes even without
 				# a final newline. Reject short reads and concurrent growth.
 				set -o pipefail
-				runtime_yaml_stream | yaml_runtime_ports - "$fd_size" || exit 1
+				runtime_yaml_stream | yaml_runtime_ports - "$fd_size" || return 1
 			else
 				printf 'invalid\n'
 			fi
 		else
 			run_bounded 5 1 /bin/dd if=/proc/self/fd/8 \
-				bs=4096 count="$blocks" of="$target" 2>/dev/null || exit 1
+				bs=4096 count="$blocks" of="$target" 2>/dev/null || return 1
 		fi
-		[ ! -L "$source" ] && [ /proc/self/fd/8 -ef "$source" ] || exit 1
+		[ ! -L "$source" ] && [ /proc/self/fd/8 -ef "$source" ] || return 1
 		trusted_root_file_source "$source"
-	)
+	} 8<"$source"
 }
 
 # Copy one TLS file into a root-private regular file with a strict byte and time
@@ -3347,7 +3360,7 @@ tls_file_hash() {
 
 load_tls_access() {
 	local tls_config_file="${1:-$config_file}"
-	local enabled certificate_path private_key_path certificate_hash key_hash key_external
+	local fields enabled certificate_hash key_hash key_external
 	TLS_DESIRED_MOUNTS=""
 	TLS_CERT_REAL=""
 	TLS_KEY_REAL=""
@@ -3356,22 +3369,23 @@ load_tls_access() {
 	TLS_USES_ACME=0
 	TLS_FINGERPRINT=""
 
-	enabled="$(yaml_get_section_value tls enabled "$tls_config_file")"
+	fields="$(yaml_get_section_value tls 'enabled certificate_path private_key_path' "$tls_config_file")" || return 1
+	IFS='|' read -r enabled TLS_INPUT_CERT TLS_INPUT_KEY <<-EOF
+	$fields
+	EOF
 	case "$enabled" in
 		1|on|true|TRUE|True|yes|YES|Yes) ;;
 		0|off|false|FALSE|False|no|NO|No|"") return 0 ;;
 		*) return 1 ;;
 	esac
-	certificate_path="$(yaml_get_section_value tls certificate_path "$tls_config_file")"
-	private_key_path="$(yaml_get_section_value tls private_key_path "$tls_config_file")"
 	# Inline certificate_chain/private_key needs no host filesystem access.
-	[ -n "$certificate_path" ] || [ -n "$private_key_path" ] || return 0
-	[ -n "$certificate_path" ] && [ -n "$private_key_path" ] || return 1
+	[ -n "$TLS_INPUT_CERT" ] || [ -n "$TLS_INPUT_KEY" ] || return 0
+	[ -n "$TLS_INPUT_CERT" ] && [ -n "$TLS_INPUT_KEY" ] || return 1
 
-	resolve_tls_path "$certificate_path" || return 1
+	resolve_tls_path "$TLS_INPUT_CERT" || return 1
 	TLS_CERT_REAL="$RESOLVED_TLS_PATH"
 	TLS_CERT_EXTERNAL="$RESOLVED_TLS_EXTERNAL"
-	resolve_tls_path "$private_key_path" || return 1
+	resolve_tls_path "$TLS_INPUT_KEY" || return 1
 	TLS_KEY_REAL="$RESOLVED_TLS_PATH"
 	TLS_KEY_EXTERNAL="$RESOLVED_TLS_EXTERNAL"
 	key_external="$RESOLVED_TLS_EXTERNAL"
@@ -3404,40 +3418,34 @@ load_tls_access() {
 	fi
 }
 
-yaml_replace_tls_scalar() {
-	local section="$1" key="$2" replacement="$3" file="$4" tmp rc
+# Replace the validated pair together, so an ambiguous or missing key
+# cannot leave a half-rewritten config. Never retain the input as a line array.
+yaml_replace_tls_paths() {
+	local cert="$1" key="$2" file="$3" tmp
 	tmp="$(mktemp "${file}.tls.XXXXXX")" || return 1
-	awk -v section="$section" -v key="$key" -v replacement="$replacement" '
-		function top(s) { return s ~ /^[^[:space:]#][^:]*:/ }
-		function indent(s) { match(s, /^ */); return RLENGTH }
-		function pad(n, s, i) { s=""; for (i=0; i<n; i++) s=s " "; return s }
-		{ line[++n]=$0 }
-		END {
-			for (i=1; i<=n; i++)
-				if (line[i] ~ ("^" section ":[[:space:]]*($|#)")) { sections++; first=i }
-			if (sections != 1) exit 1
-			last=n
-			for (i=first+1; i<=n; i++) if (top(line[i])) { last=i-1; break }
-			depth=0
-			for (i=first+1; i<=last; i++) {
-				if (line[i] ~ /^[[:space:]]*($|#)/ || line[i] !~ /^ +/) continue
-				d=indent(line[i]); if (!depth || d<depth) depth=d
+	if ! LC_ALL=C awk -v cert="$cert" -v key="$key" '
+		/^[^[:space:]#][^:]*:/ {
+			active=($0 ~ /^tls:[[:space:]]*($|#)/)
+			if (active) sections++
+		}
+		active && /^ +/ && !/^[[:space:]]*($|#)/ {
+			match($0,/^ */); d=RLENGTH
+			if (!depth) depth=d
+			if (d<depth) invalid=1
+			if (d==depth) {
+				field=substr($0,d+1)
+				if (field ~ /^certificate_path:/) {
+					certs++
+					$0=substr($0,1,d) "certificate_path: \"" cert "\""
+				} else if (field ~ /^private_key_path:/) {
+					keys++
+					$0=substr($0,1,d) "private_key_path: \"" key "\""
+				}
 			}
-			if (!depth) depth=2
-			for (i=first+1; i<=last; i++) {
-				if (indent(line[i]) != depth) continue
-				value=substr(line[i], depth+1)
-				if (value ~ ("^" key ":[[:space:]]*")) { matches++; found=i }
-			}
-			if (matches != 1) exit 1
-			# TLS paths have already passed the restricted path grammar, which
-			# excludes quotes and backslashes.  Quote the scalar so a permitted
-			# trailing colon cannot change YAML syntax during normalization.
-			line[found]=pad(depth) key ": \"" replacement "\""
-			for (i=1; i<=n; i++) print line[i]
-		}' "$file" >"$tmp"
-	rc=$?
-	if [ "$rc" != 0 ] || ! mv "$tmp" "$file"; then
+		}
+		{ print }
+		END { if (invalid || sections!=1 || certs!=1 || keys!=1) exit 1 }
+	' "$file" >"$tmp" || ! mv "$tmp" "$file"; then
 		rm -f "$tmp"
 		return 1
 	fi
@@ -3458,8 +3466,7 @@ prepare_tls_validation_files() {
 	snapshot_tls_file "$TLS_KEY_REAL" "$key_copy" "$key_access" || return 1
 	chown "0:${ADGUARD_GID}" "$cert_copy" "$key_copy" || return 1
 	chmod 0640 "$cert_copy" "$key_copy" || return 1
-	yaml_replace_tls_scalar tls certificate_path "$cert_copy" "$yaml" || return 1
-	yaml_replace_tls_scalar tls private_key_path "$key_copy" "$yaml"
+	yaml_replace_tls_paths "$cert_copy" "$key_copy" "$yaml"
 }
 
 load_active_tls_access() {
@@ -4046,11 +4053,13 @@ settings_current_revision() {
 reload_service_if_present() {
 	local service="$1" action="$2" previous="" services pid
 	[ "${RELOAD_SERVICES:-1}" = 0 ] && return 0
+	# Never discard the disabled ownership record until the runtime
+	# rules have actually been reloaded. A missing script cannot do so.
+	[ -x "$service" ] || {
+		log_error "Cannot apply managed DNS changes without an executable $service"
+		return 1
+	}
 	if [ "$service" = /etc/init.d/dnsmasq ]; then
-		[ -x "$service" ] || {
-			log_error "Cannot change the managed resolver without an executable $service"
-			return 1
-		}
 		# rc.common restart replaces the supervised instances. A successful
 		# no-op leaves the stale route live even though its sockets look ready.
 		services="$(ubus -t 2 -S call service list '{"name":"dnsmasq"}' 2>/dev/null)" || return 1
@@ -4061,8 +4070,6 @@ reload_service_if_present() {
 			'{}'|*'"dnsmasq"'*) ;;
 			*) return 1 ;;
 		esac
-	else
-		[ -x "$service" ] || return 0
 	fi
 	"$service" "$action" >/dev/null 2>&1 || return 1
 	for pid in $previous; do
@@ -5010,17 +5017,22 @@ start_official_core() {
 }
 
 official_running() {
-	[ -x "$OFFICIAL_SERVICE" ] && "$OFFICIAL_SERVICE" running >/dev/null 2>&1
+	# Query procd directly. Entering rc.common for a read also sources
+	# the complete service and spawns another JSON encoder.
+	local running
+	running="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
+		jsonfilter -l 1 -e '@.adguardhome.instances[@.running=true].running' 2>/dev/null)" || return 1
+	[ "$running" = true ]
 }
 
 official_pid() {
-	ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
-		jsonfilter -e '@.adguardhome.instances[@.running=true].pid' 2>/dev/null |
-		{
-			local pid="" remainder
-			read -r pid remainder || true
-			case "$pid" in ""|*[!0-9]*) ;; *) printf '%s\n' "$pid" ;; esac
-		}
+	# Do not select an arbitrary writer when more than one is running.
+	# Keep ubus and jsonfilter sequential so their exit codes are independent.
+	local listing pid
+	listing="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null)" || return 1
+	pid="$(jsonfilter -s "$listing" -e '@.adguardhome.instances[@.running=true].pid' 2>/dev/null)" || return 1
+	case "$pid" in ""|0*|*[!0-9]*) return 1 ;; esac
+	printf '%s\n' "$pid"
 }
 
 official_memory_data_mount_visible() {
@@ -5936,47 +5948,91 @@ yaml_update_job() {
 	exit 1
 }
 
-restore_tls_fingerprint() {
+replace_tls_fingerprint() {
 	local value="$1" option="${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_TLS_FINGERPRINT}"
+	[ "$(dns_uci get "$option")" = "$2" ] || return 1
 	if [ -n "$value" ]; then
-		uci -q set "${option}=${value}" || return 1
+		dns_uci set "${option}=${value}"
 	else
-		uci -q delete "$option" 2>/dev/null || true
+		dns_uci delete "$option"
 	fi
-	uci -q commit "$PLUGIN_CONFIG" || return 1
-	refresh_managed_config_snapshot
+}
+
+restore_tls_fingerprint() {
+	local revision
+	# A CLI edit can arrive while the new core is waiting for its sockets.
+	# Use the same private-copy compare and rename as DNS recovery, and only
+	# replace the fingerprint originally published by this renewal.
+	if [ "$1" != "$2" ] && revision="$(dns_config_revision "$PLUGIN_CONFIG")" &&
+	   dns_edit_config "$PLUGIN_CONFIG" "$revision" replace_tls_fingerprint "$1" "$2" &&
+	   refresh_managed_config_snapshot; then
+		return 0
+	fi
+	# A pending edit prevents rollback. Keep a retry hint for this specific
+	# certificate without touching the user's delta or authorizing a start.
+	dnsmasq_record acme-retry "$2" ||
+		log_error "Unable to preserve the ACME retry fingerprint; reload AdGuard Home after resolving UCI changes"
 }
 
 tls_refresh_locked() {
 	local old_fingerprint new_fingerprint was_running=0 runtime_fingerprint=""
+	local active=0 retry="" retry_file option published
 	load_settings || return 1
 	validate_work_dir_mount_dependency "${config_file%/*}" || return 1
 	[ -f "$config_file" ] && [ ! -L "$config_file" ] || return 0
-	old_fingerprint="$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_TLS_FINGERPRINT}")"
 	load_active_tls_access || return 1
 	# A system-wide ACME event must have no effect on installations whose YAML
 	# does not consume file-by-file /etc/ssl/acme material.
 	[ "$TLS_USES_ACME" = 1 ] || return 0
+	# Only a confirmed manual stop may skip the restart. An unavailable
+	# service registry must leave the old fingerprint intact for the next hook.
+	if [ "$service_enabled" = 1 ]; then
+		if coordinator_present; then
+			active=1
+		elif [ "$?" != 1 ]; then
+			return 1
+		fi
+	fi
+	retry_file="$NORMALIZER_RUNTIME_DIR/acme-retry"
+	option="$UCI_CONFIG_DIRECTORY/$PLUGIN_CONFIG.$PLUGIN_SECTION.$MANAGED_TLS_FINGERPRINT"
+	old_fingerprint="$(uci -q get "$option")" || old_fingerprint=""
+	new_fingerprint="$TLS_FINGERPRINT"
 	check_core_config || return 1
-	sync_tls_access || return 1
-	new_fingerprint="$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_TLS_FINGERPRINT}")"
-	[ "$old_fingerprint" != "$new_fingerprint" ] || return 0
-	# A manual coordinator stop removes its procd object, but retains enabled=1.
-	# An active coordinator may still retry a previous failed certificate restart.
-	[ "$service_enabled" = 1 ] && coordinator_present || return 0
+	if ! sync_tls_access; then
+		# Snapshot publication can fail after the UCI change has committed.
+		if [ "$active" = 1 ] && [ "$old_fingerprint" != "$new_fingerprint" ]; then
+			restore_tls_fingerprint "$old_fingerprint" "$new_fingerprint"
+		fi
+		return 1
+	fi
+	[ "$active" = 1 ] || return 0
+	# A second renewal may have replaced the material while validation ran.
+	# Never use a different writer's value as authority for a later rollback.
+	published="$(uci -q get "$option")" || published=""
+	if [ "$published" != "$new_fingerprint" ]; then
+		dnsmasq_record acme-retry "${published:-$new_fingerprint}" ||
+			log_error "Unable to preserve the ACME retry fingerprint after a concurrent change"
+		return 1
+	fi
+	if [ "$old_fingerprint" = "$new_fingerprint" ]; then
+		[ -e "$retry_file" ] || return 0
+		root_private_directory "$NORMALIZER_RUNTIME_DIR" && bounded_private_file "$retry_file" &&
+			IFS= read -r retry <"$retry_file" || return 1
+		[ "$retry" = "$new_fingerprint" ] || return 0
+	fi
 	official_running && was_running=1
 
 	# Recovery also syncs TLS access; restore the retry fingerprint afterwards.
 	if ! clear_recorded_integration_locked; then
 		resume_yaml_runtime "$was_running" >/dev/null 2>&1 || true
-		restore_tls_fingerprint "$old_fingerprint" >/dev/null 2>&1 || true
+		restore_tls_fingerprint "$old_fingerprint" "$new_fingerprint"
 		return 1
 	fi
 	if official_running; then
 		if { [ "${MEMORY_ACTIVE:-0}" = 1 ] && ! memory_verify_running_mount; } ||
 		   ! "$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || ! wait_for_core_stopped; then
 			resume_yaml_runtime "$was_running" >/dev/null 2>&1 || true
-			restore_tls_fingerprint "$old_fingerprint" >/dev/null 2>&1 || true
+			restore_tls_fingerprint "$old_fingerprint" "$new_fingerprint"
 			return 1
 		fi
 	fi
@@ -5987,12 +6043,12 @@ tls_refresh_locked() {
 	   ! apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir"; then
 		clear_recorded_integration_locked >/dev/null 2>&1 || true
 		resume_yaml_runtime "$was_running" >/dev/null 2>&1 || true
-		restore_tls_fingerprint "$old_fingerprint" >/dev/null 2>&1 ||
-			log_error "Unable to restore the previous ACME retry fingerprint"
+		restore_tls_fingerprint "$old_fingerprint" "$new_fingerprint"
 		log_error "Unable to restart AdGuard Home after ACME renewal"
 		return 1
 	fi
-	record_ready_core_runtime "$runtime_fingerprint"
+	record_ready_core_runtime "$runtime_fingerprint" || return 1
+	[ ! -e "$retry_file" ] || { root_private_directory "$NORMALIZER_RUNTIME_DIR" && rm -f "$retry_file"; }
 }
 
 tls_refresh() {
@@ -6376,6 +6432,9 @@ querylog_guard() (
 	/usr/bin/setsid /bin/sh -c "$close_fds"'
 		mode="$1" pid="$2"
 		shift 2
+		# No output protocol for status-only checks. Keep the session
+		# deadline but replace the wrapper and suppress stray output.
+		case "$mode" in ram|disk|stopped|backing) exec "$@" >/dev/null ;; esac
 		decision="$("$@")" || exit "$?"
 		if [ "$mode" = live ] && [ -n "$decision" ]; then
 			# The jailed process can retain an old mount when a custom
@@ -6394,11 +6453,19 @@ querylog_guard() (
 	child=$!
 	# A single hard deadline covers ucode and all its df children. A
 	# blocked descendant cannot hold open the monitor's result pipe.
+	# Only the watchdog uses the idle monitor FIFO. Duplicate it before
+	# closing inherited descriptors, including both control locks.
 	# shellcheck disable=SC2016
-	/usr/bin/setsid /bin/sh -c "$close_fds"'
-		sleep 8
+	/usr/bin/setsid /bin/sh -c '
+		if [ "$2" = 1 ] && [ -p /proc/self/fd/185 ]; then exec 0<&185; fi
+	'"$close_fds"'
+		if [ -p /proc/self/fd/0 ]; then
+			IFS= read -r -t 8 ignored || :
+		else
+			sleep 8
+		fi
 		kill -KILL "-$1" || kill -KILL "$1"
-	' AGHQueryLogDeadline "$child" </dev/null >/dev/null 2>&1 &
+	' AGHQueryLogDeadline "$child" "${MONITOR_TIMER_READY:-0}" </dev/null >/dev/null 2>&1 &
 	watchdog=$!
 	wait "$child" 2>/dev/null || rc=$?
 	child=""
@@ -6495,15 +6562,41 @@ querylog_recover_stopped() (
 querylog_check_running() {
 	# A committed edit may still be waiting for reload, or its reload may
 	# have failed. Bind cleanup to one running instance and its actual jail.
-	local instance work="" supervisor command argument pid root OFFICIAL_SOCKET_PIDS="" record=""
-	instance="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
-		jsonfilter -e '@.adguardhome.instances[@.running=true].pid' \
-			-e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null)" || {
-		# During startup the monitor can precede the first procd instance.
-		[ ! -e "${NORMALIZER_RUNTIME_DIR:-}/querylog-runtime" ] && return 0
-		return 1
-	}
-	[ -n "$instance" ] || return 0
+	local listing instance="" flags work="" supervisor command argument pid root OFFICIAL_SOCKET_PIDS="" record=""
+	QUERYLOG_CHECK_STAGE="procd lookup"
+	listing="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null)" || return 1
+	QUERYLOG_CHECK_STAGE="procd response"
+	case "$listing" in
+		'{}'|'{ }'|'{"adguardhome":{}}'|'{"adguardhome":{"instances":{}}}') ;;
+		*)
+			# jsonfilter also returns 1 for a valid, stopped instance.
+			# Inspect the same snapshot only on a miss, never query twice.
+			if ! instance="$(jsonfilter -e '@.adguardhome.instances[@.running=true].pid' \
+				-e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null <<-EOF
+				$listing
+				EOF
+			)" || [ -z "$instance" ]; then
+				flags="$(jsonfilter -e '@.adguardhome.instances[*].running' 2>/dev/null <<-EOF
+					$listing
+					EOF
+				)" || return 1
+				[ "$flags" = false ] || return 1
+				instance=""
+			fi ;;
+	esac
+	if [ -z "$instance" ]; then
+		# procd starts this monitor before service_started() launches the
+		# core. The old binding must survive for stopped RAM recovery.
+		# An idle tick proves neither a healthy probe nor a new binding.
+		if [ "${QUERYLOG_MONITOR_TICK:-}" = 1 ]; then
+			querylog_writer_current && return 3
+			QUERYLOG_TICK_IDLE=1
+			return 0
+		fi
+		[ ! -e "${NORMALIZER_RUNTIME_DIR:-}/querylog-runtime" ] || return 1
+		return 0
+	fi
+	QUERYLOG_CHECK_STAGE="core command"
 	# jsonfilter emits all PIDs first, then one argument per line. A second
 	# running instance cannot pass the executable check on line two.
 	{
@@ -6518,24 +6611,27 @@ querylog_check_running() {
 	$instance
 	EOF
 	[ -n "$work" ] || return 1
+	QUERYLOG_CHECK_STAGE="work directory"
 	validate_managed_work_dir_namespace "$work" || return 1
 	if [ "${QUERYLOG_MONITOR_TICK:-}" != 1 ] || [ -e /etc/config/fstab ] || [ -L /etc/config/fstab ]; then
+		QUERYLOG_CHECK_STAGE="work directory mount"
 		validate_work_dir_mount_dependency "$work" || return 1
 	fi
 	if [ "${QUERYLOG_MONITOR_TICK:-}" = 1 ]; then
 		record="$(querylog_live_record)" || return 3
-		QUERYLOG_TICK_RECORD="$record"
 		pid="${record%%:*}"
 		[ -d "/proc/$pid/fd" ] && pid_is_supervised_descendant "$pid" "$supervisor" || return 3
 		OFFICIAL_SOCKET_PIDS="$pid"
 	else
 		official_core_pids "$supervisor" || return 1
 	fi
+	QUERYLOG_CHECK_STAGE="core mount identity"
 	for pid in $OFFICIAL_SOCKET_PIDS; do
 		root="/proc/$pid/root$work"
 		[ "$root" -ef "$work" ] && [ "$root/data" -ef "$work/data" ] &&
 			[ "$root/AdGuardHome.yaml" -ef "$work/AdGuardHome.yaml" ] || return 1
 	done
+	QUERYLOG_CHECK_STAGE="space probe"
 	if [ -n "$record" ]; then
 		querylog_guard live "$work" "$pid" "$record"
 	elif [ "${1:-}" = live ]; then
@@ -6994,9 +7090,10 @@ orchestrate_core_locked() {
 		clear_recorded_integration_locked >/dev/null 2>&1 || true
 		return 1
 	fi
-	sync_monitor_instance || return 1
+	# A forced Apply recreates both monitors. Publish the ready writer
+	# first so the new guard cannot mistake the old binding for this core.
 	record_ready_core_runtime "$runtime_fingerprint"
-	return 0
+	sync_monitor_instance
 }
 
 reconcile_core_locked() {
@@ -7030,11 +7127,11 @@ reconcile_core_locked() {
 	fi
 	if [ "$service_enabled" != 1 ]; then
 		clear_recorded_integration_locked || return 1
-		if official_running; then
-			[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
-			"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
-			wait_for_core_stopped || return 1
-		fi
+		# procd retains a registration between respawns. Retire it even
+		# when there is no PID at this instant, before removing monitors.
+		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
+		"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
+		wait_for_core_stopped || return 1
 		if [ "$MEMORY_ACTIVE" = 1 ]; then
 			memory_deactivate_locked || return 1
 		fi
@@ -7295,8 +7392,16 @@ apk_commit() {
 }
 
 coordinator_present() {
-	ubus -S call service list '{"name":"AdGuardHome"}' 2>/dev/null |
-		jsonfilter -e '@.AdGuardHome' 2>/dev/null | grep -q .
+	local services coordinator
+	services="$(ubus -S call service list '{"name":"AdGuardHome"}' 2>/dev/null)" || return 2
+	coordinator="$(jsonfilter -e '@.AdGuardHome' 2>/dev/null <<-EOF
+	$services
+	EOF
+	)" || coordinator=""
+	case "$coordinator" in '{'*'}') return 0 ;; esac
+	# A failed query or malformed response is distinct from a manual stop.
+	[ "$services" = '{}' ] || return 2
+	return 1
 }
 
 monitors_running() {
@@ -7379,38 +7484,50 @@ querylog_monitor() {
 	# A separate procd instance must never wait on rc.common, the integration
 	# lock, DNS reconciliation or rsync. Only inspect the live core's logs.
 	local failed=0 rc MONITOR_TIMER_READY=0 MONITOR_SLEEP_PID=""
-	local QUERYLOG_MONITOR_TICK=1 QUERYLOG_TICK_RECORD current
+	local QUERYLOG_MONITOR_TICK=1 QUERYLOG_TICK_IDLE QUERYLOG_CHECK_STAGE before current
 	local paused="$NORMALIZER_RUNTIME_DIR/querylog-paused"
+	local binding="$NORMALIZER_RUNTIME_DIR/querylog-runtime"
 	local tick="$NORMALIZER_RUNTIME_DIR/querylog-tick" now rest ready=0
 	umask 077
 	exec 1000>&-
 	trap monitor_terminate TERM INT
 	monitor_timer_open || true
 	while :; do
-		QUERYLOG_TICK_RECORD=""
-		if querylog_check_running live; then
-			[ ! -e "$paused" ] || { root_private_directory "$NORMALIZER_RUNTIME_DIR" && rm -f "$paused"; }
+		before="" QUERYLOG_TICK_IDLE=0 QUERYLOG_CHECK_STAGE="live check"
+		# Even a failure before PID discovery belongs to a specific binding.
+		# Keep this snapshot independent of the later live record: procd
+		# and the coordinator can both advance between those two reads.
+		if [ -f "$binding" ] && [ ! -L "$binding" ]; then
+			IFS= read -r -n 8192 before <"$binding" || before=""
+		fi
+		rc=0
+		querylog_check_running live || rc=$?
+		if [ "$QUERYLOG_TICK_IDLE" = 1 ] || { [ "$rc" = 0 ] && [ ! -e "$paused" ]; }; then
 			failed=0
 		else
-			rc=$?
-			# Presence alone is sufficient. A zero-length marker works even
-			# with no data blocks left. Only write on a status transition.
-			if [ ! -e "$paused" ] && root_private_directory "$NORMALIZER_RUNTIME_DIR"; then
-				current=""
-				[ ! -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ] ||
-					IFS= read -r current <"$NORMALIZER_RUNTIME_DIR/querylog-runtime" || current=""
-				# Avoid overwriting a newer writer's successful rebind.
-				if [ "$QUERYLOG_TICK_RECORD" = "$current" ] || [ -z "$QUERYLOG_TICK_RECORD" ]; then
+			current=""
+			if [ -f "$binding" ] && [ ! -L "$binding" ]; then
+				IFS= read -r -n 8192 current <"$binding" || current=""
+			fi
+			if [ "$before" != "$current" ]; then
+				# The coordinator replaced the binding during this check.
+				failed=0
+			elif [ "$rc" = 0 ]; then
+				root_private_directory "$NORMALIZER_RUNTIME_DIR" && rm -f "$paused"
+				failed=0
+			else
+				if [ ! -e "$paused" ] && root_private_directory "$NORMALIZER_RUNTIME_DIR"; then
+					# A zero-length marker works even with no data blocks left.
 					(umask 077; set -C; : >"$paused") 2>/dev/null || true
 				fi
-			fi
-			if [ "$failed" != "$rc" ]; then
-				if [ "$rc" = 3 ]; then
-					log_error "Query log path or process is unverified; reload AdGuard Home to restore space protection"
-				else
-					log_error "Unable to check live query log space"
+				if [ "$failed" != "$rc:$QUERYLOG_CHECK_STAGE" ]; then
+					case "$rc" in
+						3) log_error "Query log path or process is unverified; reload AdGuard Home to restore space protection" ;;
+						124) log_error "Live query log space check timed out or was killed (8 second limit)" ;;
+						*) log_error "Unable to check live query log space ($QUERYLOG_CHECK_STAGE, exit $rc)" ;;
+					esac
+					failed="$rc:$QUERYLOG_CHECK_STAGE"
 				fi
-				failed="$rc"
 			fi
 		fi
 		# Liveness and authorization are separate. The first check may

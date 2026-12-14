@@ -308,6 +308,7 @@ printf 'ok - failed DNS withdrawal preserves the real core and both monitors, th
 
 # Enable the existing installation, then upgrade with actual pre/post scripts.
 # The old core is stopped, replaced by the real coordinator and verified once.
+first_start_line=$(( $(wc -l < "$root/tmp/system.log") + 1 ))
 run /sbin/uci set adguardhome.config.enabled=1
 run /sbin/uci set adguardhome.luci.redirect=none
 run /sbin/uci set adguardhome.luci.run_from_memory=1
@@ -404,6 +405,12 @@ monitor_after=$(monitor_pid)
 [[ ! -e $root/etc/AdGuardHome/data/filters/9876543210987.txt.old && ! -e $root/tmp/luci-app-adguardhome-memory/backing-data/filters/9876543210987.txt.old ]] || fail 'stopped write-back retained an unreferenced old rule'
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'force apply changed user YAML'
 run /etc/init.d/AdGuardHome install_check || fail 'force apply failed service verification'
+# A successful rebind clears querylog-paused. Check the intervening syslog
+# too, so a spurious first tick cannot disappear behind final readiness.
+tail -n +"$first_start_line" "$root/tmp/system.log" > "$temporary/monitor-start.log"
+if grep -E 'AdGuardHome: (Unable to check live query log space|Query log path or process is unverified|Live query log space check timed out)' "$temporary/monitor-start.log"; then
+	fail 'query log guard reported a failure on startup, upgrade or force apply'
+fi
 printf 'ok - native forced RPC apply replaces core and monitor, writes RAM data back and preserves YAML\n'
 
 run /etc/init.d/AdGuardHome stop > "$temporary/stop.log" 2>&1 || fail 'fixture did not stop'

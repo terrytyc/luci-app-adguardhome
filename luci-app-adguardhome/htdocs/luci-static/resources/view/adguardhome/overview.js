@@ -539,6 +539,7 @@ return view.extend({
 			poll.remove(this.statusPollCallback);
 
 		let statusRequestId = 0;
+		let statusPending = false;
 		const removeStatusPoll = () => {
 			poll.remove(statusPollCallback);
 			if (this.statusPollCallback === statusPollCallback)
@@ -551,8 +552,13 @@ return view.extend({
 			}
 			if (document.hidden || this.settingsSubmission || this.memoryWritebackBusy || this.credentialsPreparing)
 				return;
+			// A completion refresh can supersede an earlier poll. A timer
+			// tick must never supersede that fresh, uncached measurement.
+			if (statusPending && force !== true)
+				return;
 
 			const requestId = ++statusRequestId;
+			statusPending = true;
 			let current = null;
 			try {
 				current = await getOverview(pageScope, force !== true);
@@ -562,6 +568,9 @@ return view.extend({
 					return;
 				}
 				throw error;
+			} finally {
+				if (requestId === statusRequestId)
+					statusPending = false;
 			}
 			if (!operation.isPageActive(pageScope)) {
 				removeStatusPoll();

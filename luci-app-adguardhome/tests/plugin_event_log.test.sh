@@ -189,6 +189,8 @@ ACTION=issued CERT_FULLCHAIN_PATH=/etc/acme/example/fullchain.cer \
 PLUGIN_CONFIG=adguardhome
 PLUGIN_SECTION=luci
 MANAGED_TLS_FINGERPRINT=managed_tls_fingerprint
+NORMALIZER_RUNTIME_DIR="$test_tmp"
+UCI_CONFIG_DIRECTORY="$test_tmp"
 config_file="$test_tmp/AdGuardHome.yaml"
 printf 'dns:\n  port: 53335\n' >"$config_file"
 OFFICIAL_SERVICE="$test_tmp/official-service"
@@ -205,7 +207,7 @@ uci() {
 }
 load_settings() { service_enabled=1; work_dir=/etc/AdGuardHome; redirect_mode=none; }
 validate_work_dir_mount_dependency() { return 0; }
-load_active_tls_access() { TLS_USES_ACME=1; TLS_FINGERPRINT=loaded; }
+load_active_tls_access() { TLS_USES_ACME=1; TLS_FINGERPRINT="$SYNC_FINGERPRINT"; }
 check_core_config() { TLS_FINGERPRINT=; }
 sync_tls_access() { UCI_FINGERPRINT="$SYNC_FINGERPRINT"; }
 CORE_RUNNING=0
@@ -231,6 +233,34 @@ for CORE_RUNNING in 0 1; do
 	[ ! -s "$official_log" ] && [ "$DNS_CHANGES" = 0 ]
 done
 
+# An unavailable registry must not be treated as a deliberate stop or
+# consume the renewal. A confirmed stop still synchronizes access.
+(
+	eval "$(function_body "$init_file" coordinator_present)"
+	ubus() {
+		case "$registry" in
+			timeout) return 1 ;;
+			empty) return 0 ;;
+			malformed) printf '{broken\n' ;;
+			stopped) printf '{}\n' ;;
+			active) printf '{"AdGuardHome":{}}\n' ;;
+		esac
+	}
+	jsonfilter() { sed -n 's/^{"AdGuardHome":{}}$/{}/p'; }
+	UCI_FINGERPRINT=old SYNC_FINGERPRINT=new CORE_RUNNING=0
+	for registry in timeout empty malformed; do
+		if tls_refresh_locked; then exit 1; fi
+		[ "$UCI_FINGERPRINT" = old ] && [ ! -s "$official_log" ] && [ "$DNS_CHANGES" = 0 ]
+	done
+	registry=active
+	tls_refresh_locked
+	[ "$UCI_FINGERPRINT" = new ] && [ "$(cat "$official_log")" = start ]
+	: >"$official_log"
+	registry=stopped SYNC_FINGERPRINT=another
+	tls_refresh_locked
+	[ "$UCI_FINGERPRINT" = another ] && [ ! -s "$official_log" ]
+)
+
 # Keep the actual recovery chain: resume_yaml_runtime syncs TLS access, which
 # republishes the new fingerprint even when it cannot restart the old core.
 # Every failure branch must restore the retry marker after that attempt.
@@ -239,13 +269,14 @@ done
 	eval "$(function_body "$init_file" resume_core_and_dns)"
 	eval "$(function_body "$init_file" resume_yaml_runtime)"
 	eval "$(function_body "$init_file" restore_tls_fingerprint)"
-	uci() {
-		[ "$1" = -q ] && shift
+	eval "$(function_body "$init_file" replace_tls_fingerprint)"
+	dns_config_revision() { printf 'fixture\n'; }
+	dns_edit_config() { shift 2; "$@"; }
+	dns_uci() {
 		case "$1" in
 			get) printf '%s\n' "$UCI_FINGERPRINT" ;;
 			set) UCI_FINGERPRINT="${2#*=}" ;;
 			delete) UCI_FINGERPRINT='' ;;
-			commit) return 0 ;;
 			*) return 1 ;;
 		esac
 	}

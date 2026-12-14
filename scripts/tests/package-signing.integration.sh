@@ -13,7 +13,7 @@ main=("$packages"/luci-app-adguardhome-*.apk)
 version=${main[0]##*/luci-app-adguardhome-}
 version=${version%.apk}
 # Check the upgrade boundary and numeric sorting with the real APK tool.
-for pair in '3.5.0-r1 3.5.1' '3.5.9 3.5.10' '3.5.10 3.6.0' '3.6.0 3.6.1' '3.6.1 4.0.0'; do
+for pair in '3.5.0-r1 3.5.1' '3.5.9 3.5.10' '3.5.10 3.6.0' '3.6.0 3.6.1' '3.6.1 3.6.2' '3.6.2 4.0.0'; do
 	read -r old new <<<"$pair"
 	[[ $("$apk" version -t "$old" "$new") == '<' ]]
 done

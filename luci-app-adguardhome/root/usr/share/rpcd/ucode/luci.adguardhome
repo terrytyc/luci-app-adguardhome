@@ -1597,7 +1597,6 @@ function credential_record(content) {
 	// Only number non-comment lines. Reuse exactly this pattern on update
 	// so untouched lines and line endings remain byte-for-byte identical.
 	let fields = /\n[ \t]*[^ \t#\r\n][^\r\n]*/g;
-	let lines = match(section, fields);
 
 	let list_indent = 0;
 	let have_entry = false;
@@ -1634,8 +1633,7 @@ function credential_record(content) {
 		return true;
 	}
 
-	for (let i = 0; i < length(lines); i++) {
-		let line = substr(lines[i][0], 1);
+	function consume_field(line, i) {
 		let sequence = match(line, sequence_pattern);
 		if (sequence) {
 			let indent = length(sequence[1]);
@@ -1675,7 +1673,7 @@ function credential_record(content) {
 						current_password_prefix = `${sequence[1]}- password: `;
 					}
 				}
-				continue;
+				return true;
 			}
 		}
 
@@ -1683,7 +1681,7 @@ function credential_record(content) {
 			return null;
 		let field = match(line, field_pattern);
 		if (!field || length(field[1]) != list_indent + 2)
-			continue;
+			return true;
 
 		let key = trim(field[2]);
 		if (key == 'name') {
@@ -1701,9 +1699,18 @@ function credential_record(content) {
 			current_password_line = i;
 			current_password_prefix = `${field[1]}password: `;
 		}
+		return true;
 	}
 
-	if (!have_entry || !complete_entry() || (count > 1 && target.username != 'admin'))
+	// A global match allocates a capture array for every row before we
+	// can reject even the first one. Visit the same fields as the writer.
+	let valid = true, i = 0;
+	replace(section, fields, function(row) {
+		if (valid)
+			valid = consume_field(substr(row, 1), i++);
+		return '';
+	});
+	if (!valid || !have_entry || !complete_entry() || (count > 1 && target.username != 'admin'))
 		return null;
 
 	target.start = start;
@@ -1800,48 +1807,49 @@ function reset_yaml(expected_hash) {
 
 function yaml_config_values(content) {
 	let sections = {};
-	// Select complete top-level blocks in one native pass. In particular,
-	// user_rules, filter lists and unrelated comments need no line objects.
-	let blocks = match(content,
-		/(^|[\r\n])((dns|http|tls):[^\r\n]*([\r\n]+[ \t#][^\r\n]*)*)/g);
-	for (let block in blocks) {
-		let name = block[3];
+	// Use replacement callbacks as iterators. Global match() would retain
+	// a capture array for every block and row, even for ignored fields.
+	let blocks = /(^|[\r\n])((dns|http|tls):[^\r\n]*([\r\n]+[ \t#][^\r\n]*)*)/g;
+	let rows = /[\r\n]( +)([^- \t#\r\n][^\r\n]*)/g;
+	replace(content, blocks, function(full, newline, block, name) {
 		if (sections[name]) {
 			sections[name].count++;
-			continue;
+			return '';
 		}
 		let current = { count: 1, depth: 0, values: {}, counts: {} };
 		sections[name] = current;
-		let header = match(block[2], /^[^\r\n]*/);
+		let header = match(block, /^[^\r\n]*/);
 		if (!header || trim(replace(header[0], /[ \t]+#.*$/, '')) != name + ':')
-			continue;
+			return '';
 
 		// Preserve the first child's depth even for an unsupported top-level
 		// sequence. Its nested port/address must not become a direct field.
-		let first = match(block[2], /[\r\n]( +)[^ \t#\r\n]/);
+		let first = match(block, /[\r\n]( +)[^ \t#\r\n]/);
 		if (!first)
-			continue;
+			return '';
 		current.depth = length(first[1]);
 		// Exclude sequence entries before allocating capture arrays. A DNS
 		// list can contain tens of thousands of these within the byte limit.
-		for (let row in match(block[2], /[\r\n]( +)([^- \t#\r\n][^\r\n]*)/g)) {
-			let depth = length(row[1]);
+		replace(block, rows, function(full, indent, row) {
+			let depth = length(indent);
 			if (depth < current.depth) {
 				current.depth = depth;
 				current.values = {};
 				current.counts = {};
 			}
 			if (depth != current.depth)
-				continue;
+				return '';
 
-			let item = match(row[2], /^([^:]+):[ \t]*(.*)$/);
+			let item = match(row, /^([^:]+):[ \t]*(.*)$/);
 			let key = item ? trim(item[1]) : null;
 			if (!key || !match(key, /^(port|address|enabled|server_name|port_https|force_https|certificate_path|private_key_path|certificate_chain|private_key)$/))
-				continue;
+				return '';
 			current.values[key] = yaml_scalar(item[2]);
 			current.counts[key] = (current.counts[key] || 0) + 1;
-		}
-	}
+			return '';
+		});
+		return '';
+	});
 
 	return sections;
 }
@@ -2063,8 +2071,11 @@ function overview_key(snapshot, generation, config, status, content) {
 	if (!match(tick, /^[0-9]+$/) || !match(uptime, /^[0-9]+$/) ||
 	    int(tick) > int(uptime) || int(uptime) - int(tick) > 35)
 		return null;
+	let hash = sha256(content);
+	if (!hash)
+		return null;
 	let inputs = [ snapshot.pid, generation, config.path, config.redirect,
-		status.memory_requested, status.memory_active, sha256(content) ];
+		status.memory_requested, status.memory_active, hash ];
 	for (let path in [ '/etc/config/adguardhome', '/etc/config/firewall', '/etc/config/dhcp',
 		'/tmp/.uci/adguardhome', '/tmp/.uci/firewall', '/tmp/.uci/dhcp',
 		'/var/run/luci-app-adguardhome/querylog-runtime',
@@ -2099,7 +2110,7 @@ function overview_cached(key) {
 	let valid = lock.lock('sn') &&
 		same_inode(stat('/proc/self/fd/' + lock.fileno()), lstat('/var/lock/AdGuardHome-integration.lock'));
 	lock.close();
-	return valid ? overview_cache.probe : null;
+	return valid ? overview_cache : null;
 }
 
 function overview_info(snapshot) {
@@ -2117,19 +2128,28 @@ function overview_info(snapshot) {
 		let can_probe = generation != null &&
 			(result.status.running === true || configuration.redirect == 'none');
 		let content = read_yaml(configuration, false)?.content;
-		let config = config_info(content);
+		let key = null, cached = null;
+		if (can_probe) {
+			try {
+				key = overview_key(snapshot, generation, configuration, result.status, content);
+				if (snapshot?.poll)
+					cached = overview_cached(key);
+			}
+			catch (error) { key = null; }
+		}
+		// Keep only the parsed ports and endpoints alongside the healthy
+		// probe. Every hit still requires the checked file and its digest.
+		let config = cached ? cached.config : config_info(content);
 		result.config.dns_port = config.dns_port;
 		result.status.dns_integration = 'unknown';
 		if (can_probe && (config.dns_port || config.https || config.http)) {
-			let key = overview_key(snapshot, generation, configuration, result.status, content);
-			let cached = snapshot?.poll ? overview_cached(key) : null;
-			let probe = cached || probe_overview(config, configuration.redirect,
+			let probe = cached?.probe || probe_overview(config, configuration.redirect,
 				result.status.running === true, snapshot?.started);
 			// The shell separately takes its integration read lock. Discard
 			// its result if any task started or finished during the probe.
 			if (probe && overview_generation(false) == generation) {
 				if (key && !probe.paused && (probe.integration == 'ready' || probe.integration == 'none'))
-					result._poll = cached ? overview_cache : { key, at: clock(true)[0], probe };
+					result._poll = cached || { key, at: clock(true)[0], probe, config };
 				result.status.dns_integration = probe.integration;
 				if (probe.paused && result.status.running === true)
 					result.status.querylog_paused = true;
@@ -2313,15 +2333,29 @@ function deferred_read(request, read, key, project, limits) {
 		// procd may be busy. Yield to rpcd even before the service lookup,
 		// then reuse its result in the worker rather than querying twice.
 		let started = clock(true);
+		batch.poll = request.args?.poll === true;
 		connection = connect();
-		pending = connection?.defer('service', 'list', { name: SERVICE_NAME }, function(rc, state) {
+		function start_overview(rc, state) {
 			if (replied)
 				return;
 			let instance = state?.[SERVICE_NAME]?.instances?.[INSTANCE_NAME];
 			let running = rc || type(state) != 'object' ? null : instance?.running === true;
-			let snapshot = { running, pid: instance?.pid, poll: request.args?.poll === true, started };
-			child = uloop.task(() => worker_read(read, snapshot), finish, no_input);
-		});
+			let snapshot = { running, pid: instance?.pid, poll: batch.poll, started };
+			child = uloop.task(() => worker_read(read, snapshot), function(result) {
+				if (replied)
+					return;
+				// A forced refresh may have arrived after the fork. Recheck
+				// procd once, under the original deadline, without overlapping
+				// workers or returning a cached result to the fresh caller.
+				if (snapshot.poll && !batch.poll) {
+					if (connection.defer('service', 'list', { name: SERVICE_NAME }, start_overview))
+						return;
+					result = null;
+				}
+				finish(result);
+			}, no_input);
+		}
+		pending = connection?.defer('service', 'list', { name: SERVICE_NAME }, start_overview);
 	}
 	else {
 		if (request.defer)
@@ -2341,6 +2375,10 @@ function deferred_read(request, read, key, project, limits) {
 		return { error: 'Unable to schedule AdGuard Home status' };
 	}
 	if (waiting) {
+		// A page load or explicit refresh joining a pending procd lookup
+		// needs a live probe even if the first caller was a periodic poll.
+		if (key == 'overview' && request.args?.poll !== true)
+			waiting.poll = false;
 		if (limits) {
 			for (let source in [ 'plugin', 'core' ])
 				if (limits[source] > waiting.limits[source])
@@ -2358,7 +2396,14 @@ function deferred_read(request, read, key, project, limits) {
 	if (limits) {
 		// Merge bursts before forking. Larger or different requests that
 		// arrive too late share one follow-up, never a parallel logread.
+		let retries = 4;
 		batch.start = function() {
+			// Avoid starting two process groups for simultaneous page loads.
+			// A stalled procd lookup may delay logs by at most 100 ms.
+			if ((active_reads.overview || active_reads.version?.running) && retries-- > 0) {
+				timer = uloop.timer(25, batch.start);
+				return;
+			}
 			delete active_reads.logs;
 			delete batch.start;
 			running_log_batch = batch;
@@ -2373,11 +2418,12 @@ function deferred_read(request, read, key, project, limits) {
 		// and write-back work drain first, but never wait on a stuck job.
 		let retries = 8;
 		function probe_version() {
-			if ((active_write_lock || active_reads.overview || running_log_batch ||
-			     active_reads.logs) && retries-- > 0) {
+			if ((active_write_lock || active_reads.overview || active_reads.credentials ||
+			     running_log_batch || active_reads.logs) && retries-- > 0) {
 				timer = uloop.timer(25, probe_version);
 				return;
 			}
+			batch.running = true;
 			child = uloop.task(() => worker_read(read), finish, no_input);
 			timer = uloop.timer(3000, expire);
 		}

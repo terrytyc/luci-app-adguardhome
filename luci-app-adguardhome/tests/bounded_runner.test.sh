@@ -211,6 +211,19 @@ done
 
 expect_rc 124 run_bounded 1 1 /bin/sleep 10
 
+# Use the target shell for the monitor's builtin timeout, even on a
+# host with dash as /bin/sh. A bad read option must not kill a short job.
+(
+	eval "$(sed 's@/usr/bin/setsid /bin/sh@/usr/bin/setsid busybox ash@g' "${temp_dir}/init.helper")"
+	mkfifo "$temp_dir/timer"
+	exec 185<>"$temp_dir/timer"
+	rm "$temp_dir/timer"
+	MONITOR_TIMER_READY=1
+	expect_rc 0 run_bounded 5 1 /bin/sleep 1
+	expect_rc 124 run_bounded 1 1 /bin/sleep 10
+	[ -p /proc/self/fd/185 ]
+)
+
 # Simulate ENOSPC after the marker is truncated. Failure to record expiry
 # must still kill the command and report a timeout.
 (

@@ -16,7 +16,7 @@ init_source "$init" >"$fixture/init"
 awk -f "$script_dir/../scripts/querylog-monitor.awk" "$fixture/init" >"$fixture/monitor"
 busybox ash -n "$fixture/monitor"
 [ "$(wc -c <"$fixture/monitor")" -lt 32768 ]
-for name in querylog_guard querylog_check_running querylog_monitor official_core_pids; do
+for name in querylog_guard querylog_check_running querylog_monitor querylog_writer_current official_core_pids; do
 	[ "$(function_body "$fixture/monitor" "$name")" = "$(function_body "$init" "$name")" ]
 done
 if sed '/^official_core_pids() {/d' "$fixture/init" |
@@ -64,6 +64,7 @@ SH
 chmod 0700 "$fixture/probe"
 eval "$(function_body "$init" querylog_guard |
 	sed -e "s@/sbin/start-stop-daemon@$fixture/probe@g" -e 's/sleep 8$/sleep 1/' \
+		-e 's/-t 8 ignored/-t 1 ignored/' \
 		-e 's@/usr/bin/setsid /bin/sh@/usr/bin/setsid busybox ash@g')"
 mktemp() { return 1; }
 log_error() { printf '%s\n' "$*" >>"$fixture/log"; }
@@ -111,6 +112,16 @@ decision="$(run_locked querylog_guard save /work /backing)" || rc=$?
 [ "$rc" = 7 ] && [ -z "$decision" ] || exit 1
 assert_released
 PROBE=stalled
+(
+	NORMALIZER_RUNTIME_DIR="$fixture/timers"
+	mkdir -m 700 "$NORMALIZER_RUNTIME_DIR"
+	monitor_timer_open
+	rc=0
+	run_locked querylog_guard backing /work /backing || rc=$?
+	[ "$rc" = 124 ] && [ -p /proc/self/fd/185 ] || exit 1
+	assert_stopped
+	assert_released
+)
 rc=0
 decision="$(run_locked querylog_guard save /work /backing)" || rc=$?
 [ "$rc" = 124 ] && [ -z "$decision" ] || exit 1
@@ -288,5 +299,95 @@ exec 187>&-
 	if querylog_load_binding "$$"; then exit 1; fi
 	querylog_load_binding
 	[ "$AGH_QUERYLOG_STOPPED_YAML" = yaml-revision ]
+)
+# procd launches the new monitor before the new writer. Exercise an entire
+# tick, including pause and heartbeat publication, with the prior RAM record.
+(
+	NORMALIZER_RUNTIME_DIR="$fixture/restart"
+	mkdir -m 0700 "$NORMALIZER_RUNTIME_DIR"
+	umask 077
+	writer_file="$NORMALIZER_RUNTIME_DIR/querylog-runtime"
+	pause_file="$NORMALIZER_RUNTIME_DIR/querylog-paused"
+	tick_file="$NORMALIZER_RUNTIME_DIR/querylog-tick"
+	alerts="$fixture/restart-log"
+	monitor_timer_open() { return 1; }
+	monitor_wait() { [ "$1" = 15 ] || exit 90; exit 0; }
+	root_private_directory() { [ -d "$1" ]; }
+	root_private_file() { [ -f "$1" ]; }
+	log_error() { printf '%s\n' "$*" >>"$alerts"; }
+	querylog_guard() { exit 91; }
+	ubus() {
+		case "$scenario" in
+			absent) echo '{}' ;;
+			empty) echo '{"adguardhome":{"instances":{}}}' ;;
+			stopped) echo '{"adguardhome":{"instances":{"core":{"running":false}}}}' ;;
+			malformed) echo invalid ;;
+			down) echo '{}'; return 1 ;;
+			rebound) printf '100:1|new\n' >"$writer_file"; return 1 ;;
+		esac
+	}
+	uci_root="${ADGUARDHOME_TEST_UCI_ROOT:-}"
+	jsonfilter() {
+		if [ -n "$uci_root" ]; then
+			"$uci_root/lib/ld-musl-x86_64.so.1" --library-path "$uci_root/lib:$uci_root/usr/lib" \
+				"$uci_root/usr/bin/jsonfilter" "$@"
+		else
+			[ "$scenario" = stopped ] && [ "$2" = '@.adguardhome.instances[*].running' ] || return 1
+			echo false
+		fi
+	}
+	printf '99999999:1|old\nrevision|baseline\n' >"$writer_file"
+	cp "$writer_file" "$fixture/original"
+	for scenario in absent empty stopped; do
+		(querylog_monitor)
+		[ -s "$tick_file" ] && [ ! -e "$pause_file" ] && [ ! -e "$alerts" ] || exit 1
+		cmp "$writer_file" "$fixture/original"
+		# The monitor exception must never authorize a direct cleanup.
+		if querylog_check_running live; then exit 1; fi
+	done
+	: >"$pause_file"
+	(querylog_monitor)
+	[ -e "$pause_file" ] && [ ! -e "$alerts" ] || exit 1
+	rm "$pause_file"
+	scenario=rebound
+	(querylog_monitor)
+	[ ! -e "$pause_file" ] && [ ! -e "$alerts" ] || exit 1
+	# A rebind between supervisor lookup and the live record read must
+	# not attribute the old supervisor's mismatch to the new writer.
+	(
+		CORE_BINARY=/usr/bin/AdGuardHome
+		ubus() { echo snapshot; }
+		jsonfilter() { printf '101\n%s\n--work-dir\n%s\n' "$CORE_BINARY" "$fixture/work"; }
+		validate_managed_work_dir_namespace() { :; }
+		validate_work_dir_mount_dependency() { :; }
+		querylog_live_record() {
+			querylog_process_identity "$$"
+			printf '%s|replacement\n' "$QUERYLOG_PROCESS" >"$writer_file"
+			cat "$writer_file"
+		}
+		pid_is_supervised_descendant() { return 1; }
+		querylog_monitor
+	)
+	grep -q '|replacement$' "$writer_file"
+	[ ! -e "$pause_file" ] && [ ! -e "$alerts" ] || exit 1
+	querylog_process_identity "$$"
+	printf '%s|bound\n' "$QUERYLOG_PROCESS" >"$writer_file"
+	for scenario in absent down malformed; do
+		(querylog_monitor)
+		[ -e "$pause_file" ]
+		case "$scenario" in
+			absent) grep -q 'process is unverified' "$alerts" ;;
+			down) grep -q 'procd lookup' "$alerts" ;;
+			malformed) grep -q 'procd response' "$alerts" ;;
+		esac
+		rm "$pause_file" "$alerts"
+	done
+	querylog_check_running() { QUERYLOG_CHECK_STAGE="space probe"; return 124; }
+	(querylog_monitor)
+	[ -e "$pause_file" ]
+	grep -q 'timed out' "$alerts"
+	querylog_check_running() { return 0; }
+	(querylog_monitor)
+	[ ! -e "$pause_file" ]
 )
 printf 'ok - no-file query log deadline, lock isolation and monitor recovery\n'

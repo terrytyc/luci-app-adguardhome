@@ -391,8 +391,9 @@ async function testApplyRefresh() {
 				throw new Error('status rendering failed');
 			};
 		}
-		state.view.statusPollCallback = () => {
-			refreshCompletion = refreshCallback();
+		state.view.statusPollCallback = force => {
+			assert.equal(force, true, 'post-apply refresh must bypass the poll cache');
+			refreshCompletion = refreshCallback(force);
 			return refreshCompletion;
 		};
 
@@ -465,8 +466,9 @@ async function testApplyRefresh() {
 			await oldPoll;
 			assert.equal(state.updates.length, 0, 'a pre-Apply status reply must not render during the transaction');
 		}
-		state.view.statusPollCallback = () => {
-			refreshCompletion = callback();
+		state.view.statusPollCallback = force => {
+			assert.equal(force, true);
+			refreshCompletion = callback(force);
 			return refreshCompletion;
 		};
 		state.handlers.get_overview = () => ({
@@ -487,6 +489,33 @@ async function testApplyRefresh() {
 				'a pre-Apply request arriving after the final refresh must not overwrite the new state');
 		}
 	}
+}
+
+async function testOverlappingStatusRequests() {
+	const state = loadOverview();
+	await state.view.render(await state.view.load());
+	const poll = state.view.statusPollCallback;
+	const old = deferred(), fresh = deferred(), requests = [];
+	state.handlers.get_overview = cached => {
+		requests.push(cached);
+		return cached ? old.promise : fresh.promise;
+	};
+	const first = poll();
+	const duplicate = poll();
+	assert.deepEqual(requests, [ true ], 'timer ticks must not stack');
+	await duplicate;
+	const refresh = poll(true);
+	old.resolve({ status: { running: false } });
+	await first;
+	const late = poll();
+	assert.deepEqual(requests, [ true, false ], 'a late poll cannot release the newer refresh guard');
+	await late;
+	assert.equal(state.updates.length, 0);
+	fresh.resolve({ status: { running: true }, config: { dns_port: 53336 } });
+	await refresh;
+	assert.ok(state.updates.some(update => update.value === '53336'));
+	await poll();
+	assert.deepEqual(requests, [ true, false, true ]);
 }
 
 async function testSettingsResultReuse() {
@@ -776,6 +805,7 @@ async function main() {
 	assert.doesNotMatch(source, /require adguardhome\.bcrypt/,
 		'loading the overview must not load the bcrypt dependency before it is needed');
 	await testApplyRefresh();
+	await testOverlappingStatusRequests();
 	await testUnavailableStatus();
 	await testManagementURLValidation();
 	await testDnsAndWritebackAvailability();

@@ -37,26 +37,38 @@ function log_directory(work, live, snapshot) {
 	let path = snapshot || work + '/AdGuardHome.yaml', st = lstat(path);
 	if (st?.type != 'file' || st.nlink != 1 || st.size > 524288)
 		return null;
-	let yaml = readfile(path, 524289);
-	if (!yaml || length(yaml) != st.size || !same_entry(path, st))
+	let file = open(path, 'r');
+	if (!file)
 		return null;
-	if (live)
-		live.content = yaml;
+	// Only the second, authorized live pass needs exact bytes to check
+	// immediately before unlinking. Normal monitor ticks stream the YAML.
+	if (live?.proof)
+		live.content = [];
 	let section = false, seen = false, dir = null, indent = null;
-	// Keep the line array bounded even for a file containing 500k newlines.
-	// End each batch on a real newline so a split key cannot bypass checks.
-	for (let start = 0; start < length(yaml); ) {
-		let chunk = substr(yaml, start, 8192);
-		if (start + length(chunk) < length(yaml)) {
-			let end = rindex(chunk, '\n');
-			if (end == -1) {
-				chunk = substr(yaml, start);
-				end = index(chunk, '\n');
-			}
-			if (end != -1)
-				chunk = substr(chunk, 0, end + 1);
+	let carry = '';
+	for (let left = st.size; left > 0; ) {
+		let size = left < 8192 ? left : 8192;
+		let chunk = file.read(size);
+		if (length(chunk) != size)
+			return null;
+		if (live?.proof)
+			push(live.content, chunk);
+		left -= size;
+		// Preserve a split key, but never accumulate an entire long
+		// comment or a user rule outside the querylog section.
+		if (carry) {
+			let first = ord(carry);
+			if (first == 35 || (!section && (first == 32 || first == 9)))
+				carry = '#';
+			chunk = carry + chunk;
 		}
-		start += length(chunk);
+		if (left) {
+			let end = rindex(chunk, '\n') + 1;
+			carry = substr(chunk, end);
+			if (!end)
+				continue;
+			chunk = substr(chunk, 0, end);
+		}
 		for (let line in split(chunk, '\n')) {
 			if (!line)
 				continue;
@@ -93,14 +105,24 @@ function log_directory(work, live, snapshot) {
 			dir = value[2] || value[3] || rtrim(value[4] || '');
 		}
 	}
-	if (!seen || dir == null)
+	if (!seen || dir == null || file.read(1) !== '' || file.error() || !same_entry(path, st))
 		return null;
 	return dir ? replace(dir, /\/+$/, '') : work + '/data';
 }
 
+function same_live_config(live) {
+	let file = open(live.config, 'r');
+	if (!file)
+		return false;
+	for (let chunk in live.content)
+		if (file.read(length(chunk)) !== chunk)
+			return false;
+	return file.read(1) === '' && !file.error() && same_entry(live.config, live.yaml);
+}
+
 function space(path) {
 	// directory() has already validated every component, including quotes.
-	let f = popen("/bin/df -Pk '" + path + "' 2>/dev/null", 'r');
+	let f = popen("exec /bin/df -Pk '" + path + "' 2>/dev/null", 'r');
 	if (!f)
 		return null;
 	let row = split(trim(f.read(4096) || ''), '\n');
@@ -474,7 +496,7 @@ function report_cleanup(file) {
 	// A procd stderr message carries a PID and appears in the core log.
 	// Feed the path as data, never as a shell argument.
 	let message = 'Low space: removed ' + file + '\n';
-	let logger = popen('logger -t AdGuardHome', 'w');
+	let logger = popen('exec logger -t AdGuardHome', 'w');
 	if (logger) {
 		logger.write(message);
 		if (logger.close() == 0)
@@ -483,7 +505,7 @@ function report_cleanup(file) {
 	warn(message);
 }
 
-function protect(dir, memory, from, fallback, required, block, live, check_inodes, need_inode) {
+function protect(dir, memory, from, fallback, required, block, live, check_inodes, need_inode, initial_disk) {
 	let volume = dir;
 	if (!directory(dir)) {
 		// A missing destination has no files of its own to unlink. Estimate
@@ -499,7 +521,8 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 	let skip = 0, equal = [];
 	let original = lstat(volume);
 	for (let i = 0; i < length(FILES); i++) {
-		let disk = space(volume);
+		let disk = initial_disk ?? space(volume);
+		initial_disk = null;
 		let ram = memory ? memory_headroom() : null;
 		if (disk == null)
 			die('Unable to check query log filesystem\n');
@@ -554,8 +577,7 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 				}
 				if (live.proof != proof || !same_entry(live.proc, live.process) ||
 				    !directory(dir) || !same_entry(dir, original) ||
-				    readfile(live.config, 524289) != live.content ||
-				    !same_entry(live.config, live.yaml))
+				    !same_live_config(live))
 					die('Live query log identity changed\n');
 			}
 			if (!unlink(file))
@@ -595,6 +617,8 @@ function check_live_headroom(data, logs) {
 function main(mode, work, backing, arg) {
 	let saving = mode == 'save' || mode == 'plan';
 	if (!directory(work) || (saving && !directory(backing))) {
+		if (mode == 'live')
+			exit(3);
 		if (saving)
 			die('Invalid RAM write-back directory\n');
 		return;
@@ -602,11 +626,11 @@ function main(mode, work, backing, arg) {
 	let live = null;
 	if (mode == 'live') {
 		if (!match(backing || '', /^[1-9][0-9]*$/))
-			return;
+			exit(3);
 		let proc = '/proc/' + backing, config = work + '/AdGuardHome.yaml';
 		live = { proc, config, process: lstat(proc), yaml: lstat(config), proof: arg };
 		if (!live.process || !live.yaml)
-			return;
+			exit(3);
 	}
 	let before = mode == 'record' ? lstat(work + '/AdGuardHome.yaml') : null;
 	let path = log_directory(work, live, mode == 'inspect' ? backing : null);
@@ -685,7 +709,7 @@ function main(mode, work, backing, arg) {
 		plan(arg, backing, key, block, ARGV[4]);
 		return;
 	}
-	let required = 0, need_inode = false;
+	let required = 0, need_inode = false, initial_disk = null;
 	if (mode == 'save') {
 		if (index(arg || '', 'inodes ') == 0) {
 			need_inode = true;
@@ -702,9 +726,15 @@ function main(mode, work, backing, arg) {
 			if (free == null)
 				die('Unable to check RAM write-back filesystem\n');
 			let logs = internal ? growth(path, backing + substr(path, length(data)), 0, block) : 0;
-			if (need_inode || free < required + logs)
+			if (need_inode || free < required + logs) {
 				print('verify-sparse\n');
-			return;
+				return;
+			}
+			if (!internal)
+				return;
+			// A new log still needs an inode, even when every sparse
+			// file fits. Reuse this df result until the first removal.
+			initial_disk = free;
 		}
 		if (!internal) {
 			require_space(backing, required);
@@ -719,7 +749,7 @@ function main(mode, work, backing, arg) {
 	if (mode == 'disk' || mode == 'live' || !internal)
 		return;
 	let target = backing + substr(path, length(data));
-	let skip = protect(target, false, saving ? path : null, backing, required, block, null, false, need_inode);
+	let skip = protect(target, false, saving ? path : null, backing, required, block, null, false, need_inode, initial_disk);
 	// With a growing current log, the normal rsync -c sender hashes the
 	// entire source before the size difference already forces a transfer.
 	// Use a forced, verified delta for that file only. No prefix is trusted.

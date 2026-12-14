@@ -140,6 +140,25 @@ rm "$data/$current" "$target/$current"
 	rm "$data/$current" "$data/$old" "$data/ordinary"
 )
 echo 'ok - exhausted backing inodes release only the rotation, read-only targets retain both'
+# A sparse non-log pair can fit its full allocation while the new current
+# log needs the last inode. The sparse fast path must still check that inode.
+(
+	mount -t tmpfs -o size=8m,nr_inodes=3,uid=853,gid=853,mode=700 tmpfs "$target"
+	trap 'umount "$target"' EXIT
+	write "$target/$old" 32
+	write "$data/$current" 32
+	for dir in "$data" "$target"; do
+		truncate -s 128K "$dir/sparse.db"
+		chown 853:853 "$dir/sparse.db"
+	done
+	[[ $(df -Pi "$target" | awk 'END {print $4}') = 0 ]]
+	budget=$(plan stopped)
+	[[ $budget == 'sparse 128 .' && $(probe save "$budget" stopped) == '. 1' ]]
+	[[ ! -e "$target/$old" && -s "$data/$current" ]]
+	setpriv --reuid=853 --regid=853 --clear-groups cp "$data/$current" "$target/"
+	rm "$data/$current" "$data/sparse.db"
+)
+echo 'ok - a sparse ordinary file cannot bypass inode checks for newly created logs'
 # The apparent length of identical sparse logs should not force their
 # removal. Changing a byte defeats equality even across a long NUL prefix.
 for name in "$current" "$old"; do
@@ -446,6 +465,9 @@ kill "$jail"
 wait "$jail" || true
 # Even if a pathname stays the same, replacement of the YAML between the
 # two passes must invalidate the first decision.
+# A writer disappearing between the root and unprivileged checks must
+# not clear a paused monitor's status.
+if "$base/live-probe" {1..9} live "$work" 99999999; then exit 1; else [[ $? = 3 ]]; fi
 if env -u AGH_QUERYLOG_BINDING "$base/live-probe" {1..9} live "$work" "$$"; then exit 1; else [[ $? = 3 ]]; fi
 proof=$("$base/live-probe" {1..9} live "$work" "$$")
 [[ $proof == "$base/external|"* ]]
@@ -468,13 +490,14 @@ for malformed in \
 	if busybox ash "$base/live" "$work" "$$"; then exit 1; else [[ $? = 3 ]]; fi
 	[[ -s $base/external/$old ]]
 done
-for sample in comments blanks rules boundary; do
+for sample in comments blanks rules boundary long; do
 	{
 		case "$sample" in
 			comments) awk 'BEGIN { for (i=0;i<260000;i++) print "#" }' ;;
 			blanks) awk 'BEGIN { for (i=0;i<523900;i++) print "" }' ;;
 			rules) awk 'BEGIN { print "user_rules:"; for (i=0;i<82000;i++) print "  - a" }' ;;
 			boundary) printf '#%8187s\n' ' ' ;;
+			long) printf 'user_rules:\n  - %250000s\n#%250000s\n' ' ' ' ' ;;
 		esac
 		printf 'querylog:\r\n  dir_path: "%s"' "$base/external"
 	} >"$work/AdGuardHome.yaml"
@@ -482,6 +505,11 @@ for sample in comments blanks rules boundary; do
 	busybox ash "$base/live" "$work" "$$"
 	[[ ! -e $base/external/$old && -s $base/external/$current ]]
 done
+# A split dir_path must still be parsed after the complete section header.
+printf '#%8175s\nquerylog:\n  dir_path: "%s"\n' ' ' "$base/external" >"$work/AdGuardHome.yaml"
+write "$base/external/$old" 512
+busybox ash "$base/live" "$work" "$$"
+[[ ! -e $base/external/$old && -s $base/external/$current ]]
 echo 'ok - bounded dense YAML, split keys, CRLF, duplicate and nested query log keys'
 # A pending SSH edit must not authorize cleanup in a different directory.
 mkdir "$base/external/query logs"

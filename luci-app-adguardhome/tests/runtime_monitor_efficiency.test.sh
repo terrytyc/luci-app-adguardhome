@@ -71,6 +71,16 @@ TEST_BACKING=/etc/AdGuardHome
 TEST_ENABLED=0
 reconcile_core_locked
 [ "$(cat "$events")" = "$(printf 'settings\ncleanup\nservice:stop\nstopped\ndeactivate:\nmonitor-sync')" ]
+# A respawn delay leaves no running process but retains a procd registration.
+: >"$events"
+TEST_RUNNING=0 TEST_MEMORY_ACTIVE=0 TEST_MEMORY_REQUESTED=0 reconcile_core_locked
+[ "$(cat "$events")" = "$(printf 'settings\ncleanup\nservice:stop\nstopped\nmonitor-sync')" ]
+(
+	eval "$(function_body "$init_file" reload_service_if_present)"
+	log_error() { :; }
+	if reload_service_if_present "$test_tmp/missing-firewall" reload; then exit 1; fi
+	RELOAD_SERVICES=0 reload_service_if_present "$test_tmp/missing-firewall" reload
+)
 : >"$events"
 TEST_ENABLED=1
 TEST_MODE=dnsmasq-upstream

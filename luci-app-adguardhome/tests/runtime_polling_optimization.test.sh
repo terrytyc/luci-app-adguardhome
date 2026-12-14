@@ -45,17 +45,17 @@ pid_text_calls="${test_tmp}/pid-text-calls"
 	awk() { printf 'awk\n' >>"$pid_text_calls"; return 1; }
 	ubus() { printf '%b' "$PID_OUTPUT"; }
 	jsonfilter() {
-		[ "$*" = '-e @.adguardhome.instances[@.running=true].pid' ] || return 1
-		cat
+		[ "$1" = -s ] && [ "$3 $4" = '-e @.adguardhome.instances[@.running=true].pid' ] || return 1
+		printf '%s\n' "$2"
 	}
-	for PID_OUTPUT in '20\n30\n' '20' '  20 other-fields\n30\n'; do
+	for PID_OUTPUT in '20\n' '20'; do
 		[ "$(official_pid)" = 20 ]
 	done
-	PID_OUTPUT='\t00020 extra\n30\n'
-	[ "$(official_pid)" = 00020 ]
-	for PID_OUTPUT in '' '\n20\n' 'invalid\n20\n' '-1\n20\n' '20x\n' '20\r\n'; do
-		[ -z "$(official_pid)" ]
+	for PID_OUTPUT in '20\n30\n' '0' '00020' '  20 other-fields\n' '' '\n20\n' 'invalid\n20\n' '-1\n20\n' '20x\n' '20\r\n'; do
+		if official_pid; then exit 1; fi
 	done
+	ubus() { echo 20; return 1; }
+	if official_pid; then exit 1; fi
 )
 [ ! -s "$pid_text_calls" ]
 if [ -n "${JSONFILTER_BINARY:-}" ]; then
@@ -69,14 +69,19 @@ if [ -n "${JSONFILTER_BINARY:-}" ]; then
 	}
 	(
 		eval "$pid_body"
+		eval "$(function_body "$init_file" official_running)"
 		ubus() {
 			printf '%s\n' '{"adguardhome":{"instances":{"stopped":{"running":false,"pid":10},"core":{"running":true,"pid":20},"other":{"running":true,"pid":30}}}}'
 		}
+		official_running
+		if official_pid; then exit 1; fi
+		ubus() { echo '{"adguardhome":{"instances":{"core":{"running":true,"pid":20}}}}'; }
 		[ "$(official_pid)" = 20 ]
 		ubus() {
 			printf '%s\n' '{"adguardhome":{"instances":{"core":{"running":false,"pid":20}}}}'
 		}
 		[ -z "$(official_pid)" ]
+		if official_running; then exit 1; fi
 		ubus() { printf '%s\n' '{"adguardhome":{"instances":{}}}'; }
 		[ -z "$(official_pid)" ]
 	)

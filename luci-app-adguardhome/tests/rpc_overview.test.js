@@ -229,6 +229,29 @@ const methodsSource = source.slice(source.indexOf('const methods = {'),
 vm.runInContext(`${functions}\n${methodsSource}\nthis.rpc = methods; this.overview = overview_info;`,
 	sandbox, { filename: rpcPath });
 
+// Near the editor limit, no global match may retain all capture arrays.
+{
+	const parser = { ...sandbox, index: (text, part) => text.indexOf(part),
+		match(text, expression) {
+			assert.equal(expression.global, false, 'process large sections one match at a time');
+			return text.match(expression);
+		} };
+	const credentials = source.slice(source.indexOf('function yaml_simple_scalar('),
+		source.indexOf('function credentials_info('));
+	vm.runInNewContext(`${credentials}\n${extractFunction('yaml_scalar')}\n${extractFunction('yaml_config_values')}`,
+		parser);
+	const nested = '    nested: ignored\n'.repeat(25000);
+	const dns = parser.yaml_config_values('dns:\n  values:\n' + nested + '  port: 5353\n');
+	assert.equal(dns.dns.values.port, '5353');
+	const suffix = '    password: $2y$10$' + 'a'.repeat(53) + '\n';
+	const input = 'users:\n  - name: admin\n' + nested + suffix;
+	const record = parser.credential_record(input);
+	assert.equal(record.username, 'admin');
+	assert.equal(parser.credential_content(input, record, 'updated', ''),
+		input.replace('name: admin', "name: 'updated'"));
+	assert.equal(parser.credential_record(input + suffix), null, 'a late duplicate remains ambiguous');
+}
+
 // uloop workers may inherit any subset of the standard descriptors.
 for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	const reserved = [], closed = [];
@@ -346,6 +369,49 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	assert.equal(answers.at(-2)[1].version, 'core');
 	assert.equal(answers.at(-1)[1].version, 'core');
 	sandbox.active_write_lock = null;
+	const saved = { connect: sandbox.connect, worker_read: sandbox.worker_read, clock: sandbox.clock };
+	const lookups = [];
+	sandbox.clock = () => [ 1, 0 ];
+	sandbox.connect = () => ({
+		defer(_obj, _method, _args, callback) { lookups.push(callback); return 'pending'; },
+		disconnect() {},
+	});
+	sandbox.worker_read = (_read, snapshot) => snapshot;
+	const overview = (id, poll) => sandbox.rpc.get_overview.call({ ...request(id), args: { poll } });
+	assert.equal(overview(29, true), 'pending');
+	assert.equal(overview(30, false), 30);
+	lookups.shift()(0, {});
+	assert.equal(work.at(-1).fn().poll, false, 'upgrade to a fresh read before the fork');
+	assert.equal(logs(31, 'core', 100), 31);
+	timers.at(-1)();
+	assert.equal(work.length, 8, 'logread yields while the overview probe is running');
+	work.at(-1).finish({ status: {} });
+	timers.at(-1)();
+	assert.equal(work.length, 9);
+	work.at(-1).finish({ sizes: { core: 0, plugin: 0 } });
+	assert.equal(overview(32, true), 'pending');
+	lookups.shift()(0, {});
+	assert.equal(work.at(-1).fn().poll, true);
+	assert.equal(overview(33, false), 33);
+	assert.equal(overview(34, false), 34);
+	work.at(-1).finish({ cached: true });
+	assert.equal(answers.at(-1)[0], 31, 'a late explicit refresh must not receive cached data');
+	assert.equal(lookups.length, 1);
+	lookups.shift()(0, {});
+	assert.equal(work.at(-1).fn().poll, false);
+	work.at(-1).finish({ fresh: true });
+	assert.deepEqual(answers.slice(-3).map(([ id, result ]) => [ id, result.fresh ]),
+		[ [ 32, true ], [ 33, true ], [ 34, true ] ]);
+	assert.equal(overview(35, true), 'pending');
+	const deadline = timers.at(-1);
+	logs(36, 'core', 100);
+	for (let i = 0; i < 5; i++) timers.at(-1)();
+	assert.ok(sandbox.running_log_batch, 'a stalled lookup cannot starve the log reader');
+	work.at(-1).finish({ sizes: { core: 0, plugin: 0 } });
+	deadline();
+	lookups.shift()(0, {});
+	assert.deepEqual(Object.keys(sandbox.active_reads), []);
+	Object.assign(sandbox, saved);
 	delete sandbox.uloop;
 }
 
@@ -377,7 +443,11 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	}
 	overview(1, false);
 	stamp += 10;
+	const parse = sandbox.config_info;
+	sandbox.config_info = () => { throw new Error('an unchanged file should not need parsing'); };
 	overview(0);
+	sandbox.config_info = parse;
+	assert.equal(sandbox.overview_cache.config.dns_port, 53335);
 	stamp += 15;
 	overview(1);
 	tickAge = 36;

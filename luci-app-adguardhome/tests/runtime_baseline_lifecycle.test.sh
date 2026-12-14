@@ -36,7 +36,7 @@ load_settings
 uci() {
 	case "$*" in
 		'-q show adguardhome.config') printf 'config adguardhome config; gc=100\n' ;;
-		'-q get adguardhome.luci.managed_tls_fingerprint') printf '%s\n' "$TLS_STORED" ;;
+		"-q get $UCI_CONFIG_DIRECTORY/adguardhome.luci.managed_tls_fingerprint") printf '%s\n' "$TLS_STORED" ;;
 		*) return 1 ;;
 	esac
 }
@@ -154,7 +154,7 @@ READY_RC=0 APPLY_RC=0
 
 # ACME renewals use the same successful-start record boundary.
 TLS_STORED=old
-load_active_tls_access() { TLS_USES_ACME=1; }
+load_active_tls_access() { TLS_USES_ACME=1; TLS_FINGERPRINT=new; }
 check_core_config() { :; }
 sync_tls_access() { TLS_STORED=new; }
 coordinator_present() { return 0; }
