@@ -21,6 +21,12 @@ cp -a "$runtime/usr/lib/ucode" "$root/usr/lib/"
 cp -P "$runtime/usr/lib"/*.so* "$root/usr/lib/"
 cp "$runtime/sbin/"{uci,procd,ubusd,ujail,validate_data} "$root/sbin/"
 cp "$runtime/usr/bin/"{ucode,AdGuardHome,jshn,jsonfilter} "$root/usr/bin/"
+mkdir -p "$root/usr/sbin"
+if [[ -x $runtime/usr/sbin/dnsmasq ]]; then
+	cp "$runtime/usr/sbin/dnsmasq" "$root/usr/sbin/"
+else
+	tar -xpzf "$runtime/../rootfs.tar.gz" -C "$root" ./usr/sbin/dnsmasq
+fi
 cp "$runtime/usr/bin/util-linux-flock" "$root/usr/bin/flock"
 cp "$runtime/bin/ubus" "$root/bin/"
 if [[ -f ${apk%/*}/.apk.bin ]]; then
@@ -241,12 +247,37 @@ printf 'ok - fresh installation starts a restored root-only YAML through the rea
 # The old coordinator owns a real, supervised listener. Failure to retire its
 # DNS path must stop the package's process sweep, even though APK extracts the
 # files anyway. Only the resolver restart is replaced by a failure fixture.
-printf '#!/bin/sh\n[ ! -e /tmp/dns-restart-failure ]\n' > "$root/etc/init.d/dnsmasq"
+cat > "$root/etc/init.d/dnsmasq" <<'DNS'
+#!/bin/sh /etc/rc.common
+USE_PROCD=1
+[ "$action" != restart ] || [ ! -e /tmp/dns-restart-failure ] || exit 1
+open_resolver() {
+	local server
+	config_get server "$1" server
+	procd_open_instance "$1"
+	procd_set_param command /usr/sbin/dnsmasq -k -u root -g root -C /dev/null -R
+	[ -z "$server" ] || procd_append_param command -S "$server"
+	procd_close_instance
+}
+start_service() {
+	config_load dhcp
+	config_foreach open_resolver dnsmasq
+}
+DNS
 chmod 0755 "$root/etc/init.d/dnsmasq"
 run /sbin/uci set adguardhome.luci.redirect=dnsmasq-upstream
 run /sbin/uci commit adguardhome
 run /etc/init.d/AdGuardHome start || fail 'DNS upgrade fixture did not start'
 run /etc/init.d/AdGuardHome install_check || fail 'DNS upgrade fixture was not ready'
+run /etc/init.d/dnsmasq stop
+run /etc/init.d/AdGuardHome reconcile || fail 'Stopped frontend should not change the upstream configuration'
+if run /etc/init.d/AdGuardHome install_check 2>"$temporary/no-frontend.log"; then
+	fail 'A stopped DNS frontend passed installation verification'
+fi
+grep -q 'DNS integration does not match dnsmasq-upstream' "$temporary/no-frontend.log" ||
+	fail 'Missing frontend did not reach the DNS integration check'
+run /etc/init.d/dnsmasq start
+run /etc/init.d/AdGuardHome install_check || fail 'Recovered frontend did not pass verification'
 dns_core=$(core_pid)
 dns_monitor=$(monitor_pid)
 dns_query_monitor=$(monitor_pid querylog_monitor)

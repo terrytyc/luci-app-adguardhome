@@ -24,7 +24,8 @@ grep -Eq '^PKG_VERSION:=([3-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$' 
 grep -qx 'PKG_RELEASE:=' "$makefile"
 grep -Fxq 'PKG_PO_VERSION:=$(PKG_VERSION)' "$makefile"
 reject_text "$makefile" '/usr/lib/opkg/'
-require_text "$makefile" 'run_bounded 180 5 /etc/init.d/AdGuardHome stop'
+require_text "$makefile" 'run_bounded "$$coordinator_left" 5 /bin/sh -c'
+require_text "$makefile" 'AGHStop /etc/init.d/AdGuardHome'
 reject_text "$makefile" 'managed_dnsmasq_upstream'
 reject_text "$makefile" 'official-adguardhome.config'
 require_text "$makefile" 'managed-adguardhome.config'

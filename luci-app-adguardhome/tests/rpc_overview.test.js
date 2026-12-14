@@ -329,6 +329,9 @@ assert.equal(fixture.jobChecks, 2, 'compare the job generation before and after 
 assert.deepEqual(fixture.probes, [ 3000 ]);
 assert.equal(fixture.probeCalls.length, 1, 'Web and DNS status must use one init process');
 assert.deepEqual(Array.from(fixture.integrationProbes[0]), [ '53335', 'dnsmasq-upstream' ]);
+fixture.probeOutput = 'integration=ready\nhttps=0\nhttp=1\nquerylog=paused\n';
+assert.equal(sandbox.overview().status.querylog_paused, true);
+fixture.probeOutput = null;
 for (const newline of [ '\n', '\r\n', '\r' ]) {
 	reset();
 	fixture.yaml = fixture.yaml.replace(/\n/g, newline);

@@ -72,6 +72,36 @@ assert_events() {
 	}
 }
 
+# Only an explicit removal may stop the coordinator before APK can still
+# abort. Exercise the real hook's argument parsing on NUL-delimited argv.
+(
+	hook="$package_dir/root/lib/apk/commit_hooks.d/90-luci-app-adguardhome"
+	eval "$(function_body "$hook" explicit_plugin_removal | sed 's|/proc/\$PPID/cmdline|$test_tmp/argv|g')"
+	check_removal() {
+		local expected="$1" actual=0
+		shift
+		printf '%s\0' "$@" >"$test_tmp/argv"
+		explicit_plugin_removal || actual=$?
+		[ "$actual" = "$expected" ]
+	}
+	check_removal 0 /sbin/apk del luci-app-adguardhome
+	check_removal 0 apk --repositories-file /test/list --sync=no del other luci-app-adguardhome@local
+	check_removal 1 apk del luci-i18n-adguardhome-zh-cn
+	check_removal 1 apk del --simulate luci-app-adguardhome
+	check_removal 1 apk fix luci-app-adguardhome
+	check_removal 1 apk add del luci-app-adguardhome
+	check_removal 1 apk --repository del add luci-app-adguardhome
+	reset_events
+	run_bounded() {
+		[ "$*" = "180 5 /etc/init.d/AdGuardHome stop" ] || exit 1
+		record removal
+		return 1
+	}
+	if apk_commit pre-commit remove 2>"$test_tmp/removal-error"; then exit 1; fi
+	assert_events removal
+	grep -q 'Removal blocked' "$test_tmp/removal-error"
+)
+
 # Upgrade, same-version reinstall and init-script-only replacement all count
 # as core-package changes, regardless of the configured enabled state.
 for change in upgrade reinstall script-only; do
@@ -275,6 +305,7 @@ assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 	! grep -qx 'AdGuard Home coordinator started' "$logs" || exit 1
 
 	load_settings() { MEMORY_ACTIVE="$TEST_RAM"; }
+	querylog_release_slot() { :; }
 	clear_recorded_integration_locked() { record cleanup; }
 	wait_for_core_stopped() { record wait-stopped; TEST_RUNNING=0; [ "$APK_TEST_FAILURE" != wait ]; }
 	memory_deactivate_locked() { record deactivate; }

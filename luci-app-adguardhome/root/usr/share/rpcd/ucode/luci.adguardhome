@@ -1950,9 +1950,9 @@ function probe_overview(config, redirect, running) {
 		let status = pipe.close();
 		pipe = null;
 		let fields = type(output) == 'string' ? match(output,
-			/^integration=(none|ready|pending|unknown)\nhttps=([01])\nhttp=([01])\n$/) : null;
+			/^integration=(none|ready|pending|unknown)\nhttps=([01])\nhttp=([01])\n(querylog=paused\n)?$/) : null;
 		return status == 0 && fields
-			? { integration: fields[1], https: fields[2] == '1', http: fields[3] == '1' }
+			? { integration: fields[1], https: fields[2] == '1', http: fields[3] == '1', paused: !!fields[4] }
 			: null;
 	}
 	catch (error) {
@@ -2018,6 +2018,8 @@ function overview_info(snapshot) {
 			// its result if any task started or finished during the probe.
 			if (probe && overview_generation(false) == generation) {
 				result.status.dns_integration = probe.integration;
+				if (probe.paused && result.status.running === true)
+					result.status.querylog_paused = true;
 				if (result.status.running === true)
 					result.config.web = probe.https && config.https
 						? config.https : probe.http ? config.http : null;

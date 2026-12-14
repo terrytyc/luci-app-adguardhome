@@ -5,6 +5,30 @@
 [ -x /etc/init.d/AdGuardHome ] || exit 0
 case "$1" in pre-commit|post-commit) ;; *) exit 0 ;; esac
 
+# APK passes only the phase to commit hooks. Recognize an explicit deletion
+# in the direct APK parent's NUL-delimited arguments, never a substring or
+# the arguments of an unrelated update. Unknown transactions use prerm.
+explicit_plugin_removal() {
+	local arg command="" skip=0
+	[ -r "/proc/$PPID/cmdline" ] || return 1
+	while IFS= read -r -d '' arg; do
+		if [ -z "$command" ]; then
+			case "${arg##*/}" in apk|apk.static|.apk.bin) command=apk ;; *) return 1 ;; esac
+			continue
+		fi
+		if [ "$skip" = 1 ]; then skip=0; continue; fi
+		case "$arg" in
+			-X|--repository|--repositories-file|--root|-p|--keys-dir|--cache-dir|--arch|--timeout|--wait|-W) skip=1 ;;
+			--simulate|-s) return 1 ;;
+			-*) ;;
+			del) command=del ;;
+			luci-app-adguardhome|luci-app-adguardhome@*) [ "$command" = del ] && return 0; return 1 ;;
+			*) [ "$command" = del ] || return 1 ;;
+		esac
+	done <"/proc/$PPID/cmdline"
+	return 1
+}
+
 # Package pre-install/pre-upgrade failures do not stop APK extraction or its
 # generated post-install hook, which may commit every default UCI delta.
 if [ "$1" = pre-commit ]; then
@@ -16,9 +40,10 @@ if [ "$1" = pre-commit ]; then
 		echo "Commit or revert pending UCI changes before running APK." >&2
 		exit 1
 	}
+	if explicit_plugin_removal; then set -- "$1" remove; fi
 fi
 
-if ! /etc/init.d/AdGuardHome apk_commit "$1"; then
+if ! /etc/init.d/AdGuardHome apk_commit "$@"; then
 	logger -t AdGuardHome "APK $1 service check failed; inspect the AdGuard Home service"
 	echo "AdGuard Home APK $1 check failed; inspect the service and system log." >&2
 	exit 1

@@ -7,7 +7,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/run-bounded.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.5.3
+PKG_VERSION:=3.5.4
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -244,15 +244,13 @@ stop_coordinator() {
 	coordinator_budget || { stop_reason=timeout; return 1; }
 	# The installed script may predate structured cleanup diagnostics.
 	# Drain stderr but keep at most 4 KiB in memory, never echo its contents.
-	details="$$(
+	# Keep the reader in the same timed session. An old helper may exit
+	# while one of its descendants still holds the diagnostic pipe open.
+	details="$$(run_bounded "$$coordinator_left" 5 /bin/sh -c '
 		set -o pipefail
 		export LC_ALL=C
-		if [ "$$coordinator_left" = 180 ]; then
-			run_bounded 180 5 /etc/init.d/AdGuardHome stop
-		else
-			run_bounded "$$coordinator_left" 5 /etc/init.d/AdGuardHome stop
-		fi 2>&1 >/dev/null | { dd bs=512 count=8 2>/dev/null; cat >/dev/null; }
-	)" || rc=$$?
+		"$$1" stop 2>&1 >/dev/null | { dd bs=512 count=8 2>/dev/null; cat >/dev/null; }
+	' AGHStop /etc/init.d/AdGuardHome)" || rc=$$?
 	[ "$$rc" != 0 ] || return 0
 	case "$$rc:$$details" in
 		124:*) stop_reason=timeout ;;
@@ -505,6 +503,7 @@ remove_state="$$runtime_dir/remove-ok"
 root_private_directory "$$runtime_dir" && root_private_file "$$remove_state" &&
 	grep -qx '1' "$$remove_state" || {
 	echo "The verified AdGuard Home removal state is missing." >&2
+	echo "Check DNS and RAM recovery before rebooting. Keep the router running and preserve the data directories." >&2
 	exit 1
 }
 managed_snapshot="$$snapshot_dir/managed-adguardhome.config"

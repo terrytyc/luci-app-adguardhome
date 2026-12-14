@@ -111,6 +111,9 @@ msgstr "持久化存储（下次启动使用内存）"
 msgid "Running"
 msgstr "运行中"
 
+msgid "Running, query log protection paused. Reapply settings to recover."
+msgstr "运行中，查询日志空间保护已暂停。请重新应用设置以恢复保护。"
+
 msgid "Not running"
 msgstr "未运行"
 

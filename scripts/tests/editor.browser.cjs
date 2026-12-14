@@ -184,6 +184,68 @@ async function checkLimits(page) {
 	await page.evaluate(() => app.reloadYaml());
 }
 
+async function checkSelection(page) {
+	const keys = await page.evaluate(() => {
+		const editor = app.yamlEditor;
+		editor.value = 'dns:\n  upstream_dns:\n    - https://dns.example/dns-query\n' +
+			'    - "[::1]:5353"\n    - 127.0.0.1:5353\n    - tls://dns.example\n  port: 53335';
+		editor.focus();
+		editor.setSelectionRange(7, 7);
+		app.refreshYamlEditor();
+		return Array.from(app.yamlHighlight.querySelectorAll('.adguardhome-yaml-key'), node => node.textContent);
+	});
+	assert.deepEqual(keys, [ 'dns', 'upstream_dns', 'port' ]);
+	for (const [ key, expected ] of [
+		[ 'Shift+ArrowDown', 3 ], [ 'Shift+ArrowDown', 4 ], [ 'ArrowRight', 4 ], [ 'Shift+ArrowUp', 3 ],
+	]) {
+		await page.keyboard.press(key);
+		const rows = await page.evaluate(async () => {
+			await window.frame();
+			const editor = app.yamlEditor;
+			const focus = editor.selectionDirection === 'backward' ? editor.selectionStart : editor.selectionEnd;
+			const layer = app.yamlHighlight;
+			return [ editor.value.slice(0, focus).split('\n').length,
+				1 + Array.from(layer.children).indexOf(layer.querySelector('.active')) ];
+		});
+		assert.deepEqual(rows, [ expected, expected ], key);
+	}
+	await page.evaluate(() => app.reloadYaml());
+}
+
+async function checkHighlightResume(page) {
+	const snapshot = await page.evaluate(async () => {
+		const editor = app.yamlEditor;
+		const text = 'user_rules:\n' + '  - "||site.example^"\n'.repeat(4998);
+		editor.value = text;
+		app.refreshYamlEditor();
+		if (app.yamlHighlight.childElementCount !== 5000)
+			throw new Error('Expected highlighting at exactly 5000 lines');
+		for (let i = 0; i < 3; i++) {
+			for (const extra of [ '\n', '' ]) {
+				editor.setRangeText(extra, text.length, editor.value.length, 'end');
+				editor.dispatchEvent(new InputEvent('input'));
+				await window.frame();
+				if (app.yamlHighlight.childElementCount || !app.yamlPlainText ||
+				    app.yamlLineNumbers.textContent.split('\n').length > 200)
+					throw new Error('Repeated threshold crossings should only refresh the visible line numbers');
+			}
+		}
+		editor.setSelectionRange(450, 486, 'forward');
+		editor.scrollTop = 340;
+		app.syncYamlEditorScroll();
+		window.limitSnapshot = () => [ editor === app.yamlEditor, editor.value === text,
+			editor.selectionStart, editor.selectionEnd, editor.selectionDirection, editor.scrollTop, app.hasDraft() ];
+		return window.limitSnapshot();
+	});
+	assert.ok(snapshot[5] > 0 && snapshot[6]);
+	await page.waitForFunction(() => !app.yamlPlainText && app.yamlHighlight.childElementCount === 5000);
+	assert.deepEqual(await page.evaluate(() => window.limitSnapshot()), snapshot);
+	await page.evaluate(() => {
+		delete window.limitSnapshot;
+		return app.reloadYaml();
+	});
+}
+
 async function checkDraft(page, mobile, native, override) {
 	const editor = page.locator('textarea');
 	if (mobile)
@@ -316,8 +378,11 @@ async function run(name) {
 				await checkMode(page, native, mobile);
 				if (!native && !override && !mobile)
 					await benchmark(page);
-				if (!native && !override)
+				if (!native && !override) {
 					await checkLimits(page);
+					await checkSelection(page);
+					await checkHighlightResume(page);
+				}
 				if (!override)
 					await checkCaret(page, mobile);
 				await checkDraft(page, mobile, native, override);

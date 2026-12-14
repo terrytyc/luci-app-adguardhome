@@ -36,7 +36,8 @@ for required in \
 	'[ -f /etc/init.d/AdGuardHome ]' \
 	'[ ! -L /etc/init.d/AdGuardHome ]' \
 	'[ -x /etc/init.d/AdGuardHome ]' \
-	'run_bounded 180 5 /etc/init.d/AdGuardHome stop'; do
+	'run_bounded "$coordinator_left" 5 /bin/sh -c' \
+	'AGHStop /etc/init.d/AdGuardHome'; do
 	printf '%s\n' "$overwrite_block" | grep -Fq "$required" || {
 		printf 'overwrite preflight missing: %s\n' "$required" >&2
 		exit 1
@@ -56,7 +57,7 @@ export stop_marker
 printf '#!/bin/sh\nprintf "%%s\\n" "$1" >"$stop_marker"\n' >"$coordinator"
 chmod 0700 "$coordinator"
 runtime_overwrite="$(printf '%s\n' "$overwrite_block" |
-	sed 's|/etc/init.d/AdGuardHome|"$coordinator"|g')"
+	sed 's|/etc/init.d/AdGuardHome|"$coordinator"|g; s|5 /bin/sh -c|5 busybox ash -c|g')"
 (
 	run_bounded() {
 		[ "$1:$2" = 180:5 ] || exit 1
@@ -70,6 +71,19 @@ runtime_overwrite="$(printf '%s\n' "$overwrite_block" |
 	exit 1
 }
 [ "$(cat "$stop_marker")" = stop ]
+
+# Inherited stderr must not keep the diagnostic reader outside the budget.
+(
+	eval "$(function_body "$init_file" run_bounded)"
+	eval "$(printf '%s\n' "$runtime_overwrite" | sed -n '/^coordinator_budget() {/,/^stop_coordinator() {/p' | sed '$d')"
+	eval "$(printf '%s\n' "$runtime_overwrite" | sed -n '/^stop_coordinator() {/,/^}/p')"
+	printf '#!/bin/sh\nsleep 12 &\nexit 0\n' >"$coordinator"
+	read -r begin ignore </proc/uptime
+	coordinator_start=$((${begin%%.*} - 179))
+	if stop_coordinator; then exit 1; fi
+	read -r end ignore </proc/uptime
+	[ "$stop_reason" = timeout ] && [ $((${end%%.*} - ${begin%%.*})) -lt 10 ]
+)
 
 # A coordinator refusing to retire a live DNS route must abort preinst before
 # the service sweep. Successful stops never run a second DNS cleanup.
@@ -105,10 +119,14 @@ for failure in busy silent timeout; do
 	: >"$stop_marker"
 	if (
 		run_bounded() {
-			printf '%s %s\n' "$1" "$4" >>"$stop_marker"
+			if [ "$4" = do_redirect ]; then
+				printf '%s do_redirect\n' "$1" >>"$stop_marker"
+			else
+				printf '%s stop\n' "$1" >>"$stop_marker"
+			fi
 			if [ "$4" = do_redirect ]; then return 0; fi
 			case "$failure" in
-				busy) printf 'umount: SECRET: Resource busy\n' >&2 ;;
+				busy) printf 'umount: SECRET: Resource busy\n' ;;
 				timeout) return 124 ;;
 			esac
 			# The initial stop consumed 60 seconds.

@@ -396,6 +396,23 @@ uci set adguardhome.luci.memory_writeback_interval=0
 uci commit adguardhome
 /etc/init.d/AdGuardHome start || fail 'Recovery fixture startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'Recovery fixture was not ready'
+# A replacement of the jailed process must invalidate the old binding.
+# Reconcile uses the same locked path as the periodic monitor.
+binding=/var/run/luci-app-adguardhome/querylog-runtime
+IFS='|' read -r original rest <"$binding"
+writer="${original%%:*}"
+[ -n "$writer" ] && [ "/proc/$writer/exe" -ef /usr/bin/AdGuardHome ] ||
+	fail 'Missing initial log writer'
+kill -KILL "$writer"
+sleep 8
+/etc/init.d/adguardhome running || fail 'procd failed to recover the test writer'
+/etc/init.d/AdGuardHome reconcile || fail 'Writer reconciliation failed'
+IFS='|' read -r replacement rest <"$binding"
+[ "$replacement" != "$original" ] &&
+	[ "/proc/${replacement%%:*}/exe" -ef /usr/bin/AdGuardHome ] ||
+	fail 'Replaced core retained an obsolete log binding'
+/etc/init.d/AdGuardHome install_check || fail 'Recovered writer was not ready'
+echo 'ok - restored a verified query log binding after procd respawn'
 /etc/init.d/adguardhome stop || fail 'Unable to stop isolated writer'
 sleep 1
 if /etc/init.d/adguardhome running; then fail 'Writer was still running'; fi
@@ -421,6 +438,64 @@ dd if=/dev/zero of="$log.1" bs=4096 count=8200 2>/dev/null || :
 [ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = shutdown ] ||
 	fail 'Live full tmpfs shutdown did not persist ordinary data and unmount'
 echo 'ok - active shutdown after full tmpfs, ordinary files committed'
+
+# Test the installed OpenWrt procd/ujail resolver and the target APK's own
+# pre-commit hook. A bind mount prevents the atomic DHCP replacement.
+mount -t tmpfs -o remount,size=128m tmpfs /tmp
+uci set 'dhcp.@dnsmasq[0].port=5053'
+uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
+uci commit dhcp
+uci set adguardhome.luci.redirect=dnsmasq-upstream
+uci commit adguardhome
+"$coordinator" start || fail 'Could not activate dnsmasq upstream'
+"$coordinator" install_check || fail 'Custom loopback-only DNS listener not recognized'
+nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'No live frontend before uninstall'
+remove_plugin() {
+	apk --allow-untrusted --network=no --repositories-file /dev/null \
+		--repository /test/packages.adb --sync=no del luci-app-adguardhome luci-i18n-adguardhome-zh-cn
+}
+dns_service_pids() {
+	ubus -S call service list '{"name":"adguardhome"}' | jsonfilter -e '@.adguardhome.instances.adguardhome.pid'
+	ubus -S call service list '{"name":"AdGuardHome"}' | jsonfilter \
+		-e '@.AdGuardHome.instances.monitor.pid' -e '@.AdGuardHome.instances.querylog_monitor.pid'
+}
+original_pids=$(dns_service_pids)
+mount -o bind /etc/config/dhcp /etc/config/dhcp
+if remove_plugin >/tmp/refused.log 2>&1; then fail 'APK removed a plugin with blocked DHCP recovery'; fi
+grep -q 'Removal blocked' /tmp/refused.log || fail 'APK did not reach the removal guard'
+[ "$(dns_service_pids)" = "$original_pids" ] && "$coordinator" install_check ||
+	fail 'Blocked removal disturbed the supervised core or monitor'
+nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'Blocked uninstall left DNS unavailable'
+umount /etc/config/dhcp
+echo 'ok - explicit APK removal aborts before losing a live DNS frontend or core'
+
+# The pending setting must survive withdrawal of the committed upstream.
+uci set adguardhome.luci.memory_writeback_interval=17
+pending=$(uci changes adguardhome)
+/etc/init.d/adguardhome stop
+sleep 1
+"$coordinator" reconcile || fail 'Dead upstream was not withdrawn during a staged edit'
+[ "$(uci changes adguardhome)" = "$pending" ] || fail 'Lost staged plugin edit'
+if uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner' ||
+	uci -q get 'dhcp.@dnsmasq[0].server'; then fail 'Dead upstream remained in DHCP'; fi
+[ -n "$(pidof dnsmasq)" ] && [ -s /var/etc/dnsmasq.conf.* ] || fail 'Restored resolver did not start'
+if grep -qF 'server=127.0.0.1#53335' /var/etc/dnsmasq.conf.*; then fail 'Stale runtime DNS upstream'; fi
+uci revert adguardhome
+"$coordinator" stop || fail 'Deferred DNS marker cleanup failed'
+"$coordinator" start || fail 'Could not reactivate after staged edit'
+"$coordinator" install_check || fail 'Resolver did not recover after staged edit'
+uci delete 'dhcp.@dnsmasq[0]'
+uci commit dhcp
+if "$coordinator" stop; then fail 'Forgot the deleted instance while its daemon was serving'; fi
+/etc/init.d/adguardhome running || fail 'Lost the core before its old frontend exited'
+/etc/init.d/dnsmasq restart
+"$coordinator" stop || fail 'Could not retire a verified empty resolver configuration'
+if uci -q get adguardhome.luci.managed_dnsmasq_upstream; then fail 'Stale recovery marker'; fi
+remove_plugin >/tmp/removed.log 2>&1 || fail 'Clean APK removal retry failed'
+if apk info -e luci-app-adguardhome >/dev/null 2>&1 || grep -q 'exited with error' /tmp/removed.log; then
+	fail 'Removal retry left the plugin installed or reported a script failure'
+fi
+echo 'ok - staged edits, dead upstream, deleted instance and successful APK retry'
 echo 'TARGET_APK_OK install=real acl=guest,reader,writer rpcd=deferred ram=live,stopped,timer,full'
 DRIVER
 

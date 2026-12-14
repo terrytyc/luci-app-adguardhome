@@ -67,6 +67,37 @@ fi
 test_tmp="$(mktemp -d)"
 trap 'rm -rf "$test_tmp"' EXIT
 (
+	eval "$layout_body"
+	MEMORY_WORK_DIR="$test_tmp/work"
+	MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
+	ADGUARD_UID="$(id -u)"
+	ADGUARD_GID="$(id -g)"
+	mkdir -m 700 "$MEMORY_WORK_DIR" "$MEMORY_DATA_DIR"
+	memory_runtime_dir_valid() { return 0; }
+	memory_bindings_valid() { [ "$1" = /etc/AdGuardHome ]; }
+	tree_is_mount_free() { [ "$1" = "$MEMORY_WORK_DIR" ] && [ "$nested" = 0 ]; }
+	ls() {
+		printf 'ls\n' >>"$test_tmp/metadata-calls"
+		if [ "${partial:-0}" = 1 ]; then command ls -ldn "$MEMORY_WORK_DIR"
+		else command ls "$@"; fi
+	}
+	memory_active_layout_valid /etc/AdGuardHome
+	[ "$(cat "$test_tmp/metadata-calls")" = ls ]
+	for path in "$MEMORY_WORK_DIR" "$MEMORY_DATA_DIR"; do
+		chmod 755 "$path"
+		if memory_active_layout_valid /etc/AdGuardHome; then exit 1; fi
+		chmod 700 "$path"
+	done
+	partial=1
+	if memory_active_layout_valid /etc/AdGuardHome; then exit 1; fi
+	partial=0
+	MEMORY_MOUNTS_SUSPENDED=1
+	nested=1
+	if memory_active_layout_valid /etc/AdGuardHome; then exit 1; fi
+	nested=0
+	memory_active_layout_valid /etc/AdGuardHome
+)
+(
 	eval "$(function_body "$init_file" memory_private_state_file)"
 	eval "$(grep -E '^MAX_(WORK_DIR|MEMORY_STATE)_LENGTH=' "$init_file")"
 	: >"$test_tmp/sized"

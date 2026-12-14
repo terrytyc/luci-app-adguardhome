@@ -981,6 +981,18 @@ async function testYamlModes() {
 	assert.match(changed[0][1], /&lt;img&gt;/);
 	assert.deepEqual([ ...active ], [ 37 ]);
 
+	editor.selectionEnd = editor.value.indexOf('key40:');
+	editor.selectionDirection = 'forward';
+	editor.attrs.selectionchange();
+	assert.deepEqual([ ...active ], [ 40 ], 'selection changes highlight the moving end');
+	editor.selectionDirection = 'backward';
+	editor.attrs.select();
+	assert.deepEqual([ ...active ], [ 37 ]);
+	editor.selectionDirection = 'forward';
+	editor.attrs.input();
+	view.flushAnimationFrames();
+	assert.deepEqual([ ...active ], [ 40 ], 'input refresh uses the same selection direction');
+
 	Object.assign(editor, {
 		isConnected: true, scrollLeft: 27, scrollTop: 120,
 		selectionEnd: editor.selectionStart + 2, selectionDirection: 'backward',
@@ -1017,6 +1029,67 @@ async function testYamlModes() {
 	assert.equal(editor.scrollLeft, 27);
 	assert.equal(editor.scrollTop, 120);
 	assert.equal(view.hasDraft(), true);
+}
+
+async function testYamlHighlightResume() {
+	const state = loadOperation();
+	const view = loadView('yaml', state.operation, { createHandlerFn: () => () => {} }, {
+		get_yaml: () => ({ content: 'dns:\n', sha256: 'a'.repeat(64) }),
+	});
+	const timers = new Map();
+	let nextTimer = 1;
+	Object.assign(view.browserWindow, {
+		setTimeout(callback, delay) {
+			assert.ok(delay > 0);
+			timers.set(nextTimer, callback);
+			return nextTimer++;
+		},
+		clearTimeout(id) { timers.delete(id); },
+	});
+	view.render(await view.load());
+	const editor = view.yamlEditor;
+	const input = value => {
+		editor.value = value;
+		editor.attrs.input();
+		view.flushAnimationFrames();
+	};
+	for (const [ text, extra ] of [
+		[ 'a\n'.repeat(4999) + 'b', '\n' ],
+		[ 'x'.repeat(32768), 'x' ],
+		[ ('x'.repeat(1023) + '\n').repeat(128), 'x' ],
+	]) {
+		for (let i = 0; i < 3; i++) {
+			input(text + extra);
+			assert.equal(timers.size, 0, 'a new edit cancels obsolete restoration');
+			input(text);
+			assert.equal(view.yamlPlainText, true);
+			assert.equal(view.yamlHighlight.innerHTML, '');
+			assert.equal(timers.size, 1);
+		}
+		editor.attrs.compositionstart();
+		assert.equal(timers.size, 0);
+		input(text.slice(0, -1) + '词');
+		assert.equal(timers.size, 0, 'do not rebuild during composition');
+		editor.attrs.compositionend();
+		view.flushAnimationFrames();
+		assert.equal(timers.size, 1);
+		const [ [ id, restore ] ] = timers;
+		timers.delete(id);
+		restore();
+		assert.equal(view.yamlPlainText, false);
+		assert.match(view.yamlHighlight.innerHTML, /词/);
+	}
+	input('x'.repeat(32769));
+	input('x'.repeat(32768));
+	assert.equal(timers.size, 1);
+	await view.reloadYaml();
+	assert.equal(timers.size, 0, 'reload cancels the pending restore');
+	assert.equal(view.yamlPlainText, false);
+	input('x'.repeat(32769));
+	input('x'.repeat(32768));
+	assert.equal(timers.size, 1);
+	view.dispatchWindowEvent(new Event('pagehide'));
+	assert.equal(timers.size, 0, 'leaving the view cancels the pending restore');
 }
 
 async function testYamlVirtualLineNumbers() {
@@ -1535,6 +1608,7 @@ async function main() {
 	await testMemoryWriteback();
 	await testYamlEditing();
 	await testYamlModes();
+	await testYamlHighlightResume();
 	await testYamlVirtualLineNumbers();
 	await testYamlTypography();
 	console.log('navigation lifecycle, shared job polling and settings/YAML reconciliation tests passed');

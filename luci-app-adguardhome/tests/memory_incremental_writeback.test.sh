@@ -64,11 +64,20 @@ run_bounded() {
 	if [ "$operation" = AGHMemorySave ]; then
 		case " $* " in *" --fsync "*) ;; *) return 1 ;; esac
 		printf '%s\n' "$@" >"$temporary/last-rsync"
+		if grep -Fqx -- '--exclude-from=-' "$temporary/last-rsync"; then
+			cat >"$temporary/excludes"
+		else
+			: >"$temporary/excludes"
+		fi
 		if [ "${REPLACE_CONFIG:-0}" = 1 ]; then
 			printf 'filters:\n  - id: 100\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 		fi
 		[ "${FAIL_TRANSFER:-0}" != 1 ] || return 1
 		[ "$executable" = /usr/bin/rsync ] || return 1
+		LC_ALL=C "$executable" --stats "$@" <"$temporary/excludes" >"$temporary/stats"
+	elif [ "$operation" = AGHLogDelta ]; then
+		case " $* " in *" --ignore-times --inplace --no-whole-file --fsync "*) ;; *) return 1 ;; esac
+		[ "${FAIL_DELTA:-0}" != 1 ] || return 1
 		LC_ALL=C "$executable" --stats "$@" >"$temporary/stats"
 	elif [ "$executable" = /bin/sh ]; then
 		busybox ash "$@"
@@ -125,14 +134,19 @@ memory_copy_live_data_locked
 memory_copy_live_data_locked 0
 [ "$(stat_value 'Literal data')" = 0 ]
 
-# A sparse retry is authorized once and only for an idle, stopped writer.
+# Retry sparse comparisons once. Live omissions must reach rsync on this
+# transfer only, including manual copies without any scheduled cache.
 (
 	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" querylog_before_writeback)"
 	phases="$temporary/phases"
 	memory_writeback_plan() {
 		cat >/dev/null
 		printf '%s\n' "$3" >>"$phases"
-		case "$3" in verify) echo '0 .' ;; *) echo 'sparse 6144 .' ;; esac
+		case "$3" in
+			verify) echo '0 .' ;;
+			verify-online) echo '0 .||stable.db' ;;
+			*) echo 'sparse 6144 .' ;;
+		esac
 	}
 	querylog_guard() {
 		[ "$1" = save ] || return 1
@@ -141,10 +155,14 @@ memory_copy_live_data_locked 0
 	memory_copy_live_data_locked 0
 	[ "$(cat "$phases")" = "$(printf 'stopped\nverify')" ]
 	: >"$phases"
-	if memory_copy_live_data_locked; then exit 1; fi
-	[ "$(cat "$phases")" = online ]
+	memory_copy_live_data_locked
+	[ "$(cat "$phases")" = "$(printf 'online\nverify-online')" ]
+	grep -Fqx -- '--exclude=/stable.db' "$temporary/last-rsync"
 	: >"$phases"
 	repeat=1
+	if memory_copy_live_data_locked; then exit 1; fi
+	[ "$(cat "$phases")" = "$(printf 'online\nverify-online')" ]
+	: >"$phases"
 	if memory_copy_live_data_locked 0; then exit 1; fi
 	[ "$(cat "$phases")" = "$(printf 'stopped\nverify')" ]
 	: >"$phases"
@@ -282,6 +300,30 @@ rm "$MEMORY_RUNTIME_DIR/mount-mismatch"
 memory_copy_live_data_locked
 cmp "$source/other/querylog.json.1" "$target/other/querylog.json.1"
 
+(
+	# An append with a changed prefix must repair both. Even if the file
+	# shrinks back to its original length the delta may not skip it.
+	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" querylog_before_writeback)"
+	querylog_guard() { [ "$1" = save ] && echo 'nested dir delta0'; }
+	name='nested dir/querylog.json'
+	dd if=/dev/urandom of="$source/$name" bs=65536 count=32 2>/dev/null
+	cp -p "$source/$name" "$target/$name"
+	printf 'changed' | dd of="$source/$name" conv=notrunc 2>/dev/null
+	printf 'append' >>"$source/$name"
+	FAIL_DELTA=1
+	if memory_copy_live_data_locked; then exit 1; fi
+	! cmp -s "$source/$name" "$target/$name"
+	FAIL_DELTA=0
+	memory_copy_live_data_locked
+	grep -Fqx -- "--exclude=/$name" "$temporary/last-rsync"
+	cmp "$source/$name" "$target/$name"
+	[ "$(stat_value 'Literal data')" -lt 65536 ]
+	printf 'another' | dd of="$source/$name" conv=notrunc 2>/dev/null
+	touch -r "$target/$name" "$source/$name"
+	memory_copy_live_data_locked
+	cmp "$source/$name" "$target/$name"
+)
+
 # Old rules survive live write-back and failed stopped copies; only a completed
 # stopped copy collects unreferenced numeric .old files and old download copies.
 eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_prune_stopped_data_locked)"
@@ -296,14 +338,14 @@ printf 'current\n' >"$source/filters/300.txt"
 cp "$source/filters/.123.txt456" "$target/filters/.123.txt456"
 memory_copy_live_data_locked
 [ -f "$source/filters/100.txt.old" ] && [ -f "$target/filters/100.txt.old" ]
-if grep -Fqx -- '--exclude=/filters/100.txt.old' "$temporary/last-rsync"; then exit 1; fi
+[ ! -s "$temporary/excludes" ]
 printf 'ordinary\n' >"$source/filters/100 101.txt.old"
 printf 'second\n' >"$source/filters/101.txt.old"
 printf 'will be needed\n' >"$source/filters/100.txt.old"
 FAIL_TRANSFER=1
 if memory_copy_stopped_data_locked; then exit 1; fi
-grep -Fqx -- '--exclude=/filters/100.txt.old' "$temporary/last-rsync"
-grep -Fqx -- '--exclude=/filters/101.txt.old' "$temporary/last-rsync"
+grep -Fqx -- '/filters/100.txt.old' "$temporary/excludes"
+grep -Fqx -- '/filters/101.txt.old' "$temporary/excludes"
 [ -f "$source/filters/100.txt.old" ] && [ -f "$target/filters/100.txt.old" ]
 FAIL_TRANSFER=0
 # If an external edit references an omitted backup during rsync, do not
@@ -325,6 +367,19 @@ memory_copy_stopped_data_locked
 [ ! -e "$target/filters/.123.txt456" ] && [ -f "$source/filters/.123.txt456" ]
 for name in 200.txt.old 300.txt.old custom.txt.old .123abc.txt456 .123.txt456abc; do
 	cmp "$source/filters/$name" "$target/filters/$name"
+done
+# A long decimal ID is never rounded. Overflowing the old 256-count or
+# 8 KiB threshold must not return to copying the entire obsolete set.
+for n in 255 256 257; do
+	i=0
+	while [ "$i" -lt "$n" ]; do
+		printf 'old\n' >"$source/filters/9876543210987654321098765432109876543210$i.txt.old"
+		i=$((i+1))
+	done
+	memory_copy_stopped_data_locked
+	[ "$(wc -l <"$temporary/excludes")" -eq "$n" ]
+	[ -z "$(find "$source/filters" "$target/filters" -name '9876543210*.txt.old' -print)" ]
+	cmp "$source/filters/200.txt.old" "$target/filters/200.txt.old"
 done
 # Escaped/encoded YAML references and missing configuration fail closed.
 printf 'old\n' >"$source/filters/400.txt.old"

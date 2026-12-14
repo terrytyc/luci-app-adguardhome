@@ -130,7 +130,7 @@ preinst="$(hook_body "$makefile" preinst)"
 postinst="$(hook_body "$makefile" postinst)"
 prerm="$(hook_body "$makefile" prerm)"
 postrm="$(hook_body "$makefile" postrm)"
-before "$preinst" begin_yaml_maintenance '/etc/init.d/AdGuardHome stop'
+before "$preinst" begin_yaml_maintenance 'AGHStop /etc/init.d/AdGuardHome'
 before "$postinst" begin_yaml_maintenance '/etc/init.d/rpcd reload'
 before "$postinst" '/etc/init.d/rpcd reload' finish_yaml_maintenance
 before "$prerm" begin_yaml_maintenance '/etc/init.d/AdGuardHome stop'

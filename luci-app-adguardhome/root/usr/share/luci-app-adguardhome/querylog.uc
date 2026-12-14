@@ -188,14 +188,15 @@ function growth(from, dest, first, block) {
 	return (bytes + 1023) / 1024;
 }
 
-// Called only after the writer has stopped and the conservative budget
-// would require cleanup. Equal lengths alone say nothing about the holes.
+// Compare only when the conservative budget would require cleanup.
+// Equal lengths alone say nothing about the holes.
 function check_sparse_file(path, file, expected) {
 	let held = stat('/proc/self/fd/' + file.fileno());
 	let actual = lstat(path);
 	for (let st in [ held, actual ])
 		if (!st || st.type != 'file' || st.inode != expected.inode ||
 		    st.dev.major != expected.dev.major || st.dev.minor != expected.dev.minor ||
+		    st.mode != expected.mode || st.nlink != expected.nlink || st.uid != expected.uid ||
 		    st.size != expected.size || st.mtime != expected.mtime || st.ctime != expected.ctime)
 			die('Sparse file changed during comparison\n');
 }
@@ -244,7 +245,7 @@ function scheduled_cache(previous, source, backing) {
 	let drift = now - last - elapsed;
 	if (old[2] != id || elapsed <= 0 || drift < -1 || drift > 1)
 		old = [];
-	return { old, next: [ now, up, id ], skip: [], now };
+	return { old, next: [ now, up, id ], largest: [], now };
 }
 
 function remember_pair(cache, name, src, dst) {
@@ -252,7 +253,7 @@ function remember_pair(cache, name, src, dst) {
 	// Require timestamps to predate this walk by more than a whole second,
 	// since fs.stat() exposes only whole seconds. Replacements and even
 	// same-size rewrites with restored mtime change the inode or ctime.
-	if (length(cache.next) >= 35 || !dst || src.type != 'file' ||
+	if (!dst || src.type != 'file' || dst.type != 'file' ||
 	    src.size < 1048576 || src.size != dst.size || src.mode != dst.mode ||
 	    src.mtime != dst.mtime || length(name) > 160 ||
 	    !match(name, /^([A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(txt|json|json\.1)$/))
@@ -261,11 +262,19 @@ function remember_pair(cache, name, src, dst) {
 		if (!st.ctime || st.ctime >= cache.now - 1 || st.mtime >= cache.now - 1 ||
 		    st.uid != 853 || st.gid != 853 || st.nlink != 1 || st.blocks * 512 < st.size)
 			return;
+	// Keep a bounded top 32. A stable tie-break avoids churning the cache
+	// when the directory order changes on otherwise unchanged data.
+	let rows = cache.largest, pos = 0;
+	while (pos < length(rows) && (rows[pos].size > src.size ||
+	       (rows[pos].size == src.size && rows[pos].name < name)))
+		pos++;
+	if (pos == 32)
+		return;
+	if (length(rows) == 32)
+		pop(rows);
 	let pair = join(':', [ src.inode, dst.inode, src.size, src.mode,
 	                       src.mtime, src.ctime, dst.ctime ]);
-	push(cache.next, pair);
-	if (index(cache.old, pair) >= 3)
-		push(cache.skip, name);
+	splice(rows, pos, 0, { size: src.size, name, pair });
 }
 
 // Consume the existing walk's NUL stream. Only the managed log pair is
@@ -273,7 +282,9 @@ function remember_pair(cache, name, src, dst) {
 function plan(source, backing, key, block, phase) {
 	let bytes = 0, name, conflict = false, sparse = false;
 	let prefix = key == '.' ? '' : key + '/';
-	let cache = phase == 'online' && ARGV[5] ? scheduled_cache(ARGV[5], source, backing) : null;
+	let online = phase == 'online' || phase == 'verify-online';
+	let cache = online && ARGV[5] ? scheduled_cache(ARGV[5], source, backing) : null;
+	let skip = [], now = time();
 	while ((name = stdin.read('\u0000')) != null) {
 		if (substr(name, -1) != '\u0000')
 			die('Incomplete RAM file list\n');
@@ -298,13 +309,32 @@ function plan(source, backing, key, block, phase) {
 		if (amount && src.type == 'file' && dst && src.size == dst.size) {
 			if (phase == 'verify' && sparse_equal(source + '/' + name, backing + '/' + name, src, dst))
 				continue;
-			sparse = phase == 'stopped';
+			// Live: only omit a stable pair for this one copy, with an exact,
+			// anchored rsync exclusion. A concurrent edit cannot consume the
+			// unbudgeted holes; the next pass checks it again. Never cache it.
+			let stable = online && length(skip) < 32 && length(name) <= 160 &&
+				match(name, /^[A-Za-z0-9_./-]+$/) && src.uid == 853 && dst.uid == 853 &&
+				src.nlink == 1 && dst.nlink == 1 && src.mode == dst.mode &&
+				src.ctime && dst.ctime && src.ctime < now - 1 && dst.ctime < now - 1;
+			if (stable && phase == 'verify-online' &&
+			    sparse_equal(source + '/' + name, backing + '/' + name, src, dst)) {
+				push(skip, name);
+				continue;
+			}
+			if (phase == 'stopped' || (phase == 'online' && stable))
+				sparse = true;
 		}
 		bytes += amount;
 	}
 	print(conflict ? 'conflict' : (sparse ? 'sparse ' : '') + ((bytes + 1023) / 1024) + ' ' + key);
-	if (!conflict && cache && length(cache.next) > 3)
-		print('|', join(',', cache.next), '|', join(' ', cache.skip));
+	if (cache)
+		for (let row in cache.largest) {
+			push(cache.next, row.pair);
+			if (index(cache.old, row.pair) >= 3)
+				push(skip, row.name);
+		}
+	if (!conflict && (length(skip) || (cache && length(cache.largest))))
+		print('|', cache && length(cache.largest) ? join(',', cache.next) : '', '|', join(' ', skip));
 	print('\n');
 }
 
@@ -359,6 +389,16 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 		if (disk >= required + growth(from, dir, i, block) && (ram == null || ram >= 0) &&
 		    !(check_inodes && on_tmp_volume(volume) && inode_pressure()))
 			break;
+		// When the disk itself still has headroom, don't sacrifice backups
+		// for a transfer that even deleting both logs cannot accommodate.
+		// Actual pressure still takes precedence over a pending write-back.
+		if (from && disk >= 0 && disk < required) {
+			let reclaim = 0;
+			for (let j = i; j < length(FILES); j++)
+				reclaim += (log_stat(dir, FILES[j])?.blocks || 0) * 512;
+			if (disk + (reclaim + 1023) / 1024 < required)
+				die('Insufficient space even after reclaiming query log copies\n');
+		}
 		// Never refill the volume from RAM in this same pass, even if
 		// freeing the rotated copy was sufficient.
 		skip = i + 1;
@@ -433,16 +473,30 @@ function main(mode, work, backing, arg) {
 	if (directory(path) && directory(data))
 		signature = identity(lstat(work)) + '|' + identity(lstat(data)) +
 			'|' + identity(lstat(path)) + '|' + path;
-	if (mode == 'bind') {
+	let yaml = lstat(work + '/AdGuardHome.yaml');
+	let revision = yaml ? join(':', [ identity(yaml), yaml.size, yaml.mtime, yaml.ctime ]) : null;
+	if (mode == 'bind' || mode == 'record' || mode == 'respawn') {
 		if (!signature)
 			exit(3);
+		if (mode == 'respawn') {
+			// Linux /proc starttime is in USER_HZ ticks. Require the
+			// canonical file written around startup. A later editor save
+			// needs an explicit reload even when it restores old bytes.
+			let up = int(split(readfile('/proc/uptime', 128) || '', '.')[0]);
+			let started = time() - up + int(int(backing) / 100);
+			if (!up || !yaml || !int(backing) || yaml.ctime < started - 1 || yaml.ctime > started + 2)
+				exit(3);
+		}
 		print(signature + '\n');
+		if (mode == 'record')
+			print(revision + '\n');
 		return;
 	}
 	// A pending SSH edit may describe a directory the running instance has
 	// never used. Unconfirmed files still count towards ordinary growth.
 	let bound = getenv('AGH_QUERYLOG_BINDING');
-	if (!signature || signature != bound) {
+	let stopped = getenv('AGH_QUERYLOG_STOPPED_YAML');
+	if (!signature || signature != bound || (stopped && stopped != revision)) {
 		if (live)
 			exit(3);
 		path = null;
@@ -470,7 +524,7 @@ function main(mode, work, backing, arg) {
 		let fields = match(arg || '', /^(sparse )?(\d+) (.+)$/);
 		if (!fields || fields[3] != key)
 			die('Missing RAM preflight or changed query log directory\n');
-		if (ARGV[4] == 'online')
+		if (ARGV[4] == 'online' || ARGV[4] == 'verify-online')
 			check_live_headroom(data, internal ? path : null);
 		required = int(fields[2]);
 		if (fields[1]) {
@@ -494,6 +548,16 @@ function main(mode, work, backing, arg) {
 		return;
 	let target = backing + substr(path, length(data));
 	let skip = protect(target, false, saving ? path : null, backing, required, block);
+	// With a growing current log, the normal rsync -c sender hashes the
+	// entire source before the size difference already forces a transfer.
+	// Use a forced, verified delta for that file only. No prefix is trusted.
+	if (saving && skip < 2 && (ARGV[4] == 'online' || ARGV[4] == 'verify-online')) {
+		let a = log_stat(path, FILES[1]), b = log_stat(target, FILES[1]);
+		if (a && b && a.size > b.size && b.size >= 1048576) {
+			print(key + ' delta' + skip + '\n');
+			return;
+		}
+	}
 	if (skip && saving)
 		print(key + ' ' + skip + '\n');
 }

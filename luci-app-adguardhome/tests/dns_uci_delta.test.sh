@@ -341,6 +341,7 @@ fi
 		local actual="${4:-}"
 		case "$3" in
 			TYPE) actual=dnsmasq ;;
+			disabled|port) actual="" ;;
 			server_LENGTH) actual=1 ;;
 			server) actual="$loaded_servers" ;;
 			luci_adguardhome_owner) actual="$(uci -q get dhcp.main.luci_adguardhome_owner || true)" ;;
@@ -476,6 +477,49 @@ for identity in replacement retry renamed copied-server; do
 			;;
 	esac
 done
+
+# A pending plugin edit must not keep forwarding to a dead core. Recover
+# only an authenticated, committed marker, without publishing the delta.
+(
+	printf "config dnsmasq 'main'\n option noresolv '0'\n" | uci import dhcp
+	printf "config luci 'luci'\n" | uci import adguardhome
+	set_dnsmasq_upstream
+	uci set adguardhome.luci.memory_writeback_interval=17
+	uci set adguardhome.luci.managed_dnsmasq_upstream=1111
+	pending="$(uci changes adguardhome)"
+	committed="$(cksum <"$test_tmp/config/adguardhome")"
+	load_settings() { return 2; }
+	official_running() { [ "${TEST_RUNNING:-0}" = 1 ]; }
+	ubus() { printf '%s' "${TEST_RESPAWN:-}"; }
+	jsonfilter() { cat; }
+	sleep() {
+		[ "$1" = "${EXPECTED_DELAY:-2}" ] || exit 1
+		TEST_RUNNING="${RESTART_DURING_WAIT:-0}"
+	}
+	clear_firewall_redirect() { :; }
+	reload_service_if_present() { printf 'reload\n' >>"$test_tmp/dns-reloads"; }
+	TEST_RESPAWN=false EXPECTED_DELAY=6 RESTART_DURING_WAIT=1 reconcile_core_locked
+	[ "$(uci get dhcp.main.server)" = '127.0.0.1#53335' ]
+	TEST_RUNNING=0
+	RESTART_DURING_WAIT=1 reconcile_core_locked
+	[ "$(uci get dhcp.main.server)" = '127.0.0.1#53335' ]
+	TEST_RUNNING=0
+	uci set dhcp.main.port=5053
+	if reconcile_core_locked; then exit 1; fi
+	[ "$(uci get dhcp.main.server)" = '127.0.0.1#53335' ]
+	[ -n "$(uci changes dhcp)" ]
+	uci revert dhcp
+	reconcile_core_locked
+	reconcile_core_locked
+	[ "$(cat "$test_tmp/dns-reloads")" = reload ]
+	[ "$(uci get dhcp.main.noresolv)" = 0 ]
+	if uci -q get dhcp.main.server; then exit 1; fi
+	[ "$(uci changes adguardhome)" = "$pending" ]
+	[ "$(cksum <"$test_tmp/config/adguardhome")" = "$committed" ]
+	uci revert adguardhome
+	clear_managed_dnsmasq_upstream
+	if uci -q get adguardhome.luci.managed_dnsmasq_upstream; then exit 1; fi
+)
 
 # The real settings loader must tell monitoring that an ordinary pending edit
 # is busy, without stopping a healthy core or touching DNS/the user's delta.

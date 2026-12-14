@@ -22,6 +22,7 @@ tree="${test_tmp}/tree"
 command mkdir "$tree"
 memory_backing_identity "$tree"
 [ "$MEMORY_IDENTITY_DEVICE $MEMORY_IDENTITY_INODE" = "$(stat -Lc '%d %i' "$tree")" ]
+[ ! -L /proc/self/fd/189 ]
 exec 188<"$tree"
 memory_backing_identity /proc/self/fd/188
 [ "$MEMORY_IDENTITY_DEVICE $MEMORY_IDENTITY_INODE" = "$(stat -Lc '%d %i' "$tree")" ]
@@ -74,6 +75,7 @@ reject_identity() {
 		printf 'invalid identity fixture accepted: %s\n' "$reason" >&2
 		exit 1
 	fi
+	[ ! -L /proc/self/fd/189 ]
 	[ "$(wc -l <"$calls")" -eq "$((before + 1))" ]
 }
 valid_fixtures
@@ -99,7 +101,7 @@ reject_identity missing-mount
 valid_fixtures
 printf '42 1 8:1 / /duplicate rw - ext4 /dev/fixture rw\n' >>"$mount_fixture"
 reject_identity duplicate-mount
-for device in 8 invalid 8:invalid invalid:1 8::1 :1 8:; do
+for device in 8 invalid 8:invalid invalid:1 8::1 8:1:2 :1 8: 09:1 8:09; do
 	valid_fixtures
 	printf '42 1 %s / /fixture rw - ext4 /dev/fixture rw\n' "$device" >"$mount_fixture"
 	reject_identity malformed-device

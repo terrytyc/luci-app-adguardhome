@@ -221,6 +221,12 @@ async function testUnavailableStatus() {
 		assert.equal(state.polls.size, 1, 'the existing timer must recover without another polling mechanism');
 		assert.equal(state.view.committedSettings, committed);
 		assert.equal(draft.config.work_dir, '/etc/AdGuardHome-draft', 'status failure/recovery must preserve unsaved settings');
+		state.handlers.get_overview = () => ({ status: { running: true, querylog_paused: true } });
+		await state.view.statusPollCallback();
+		assert.match(service.child.child, /query log protection paused/);
+		state.handlers.get_overview = () => ({ status: { running: true } });
+		await state.view.statusPollCallback();
+		assert.equal(service.child.child, 'Running');
 	}
 }
 

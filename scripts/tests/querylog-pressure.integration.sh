@@ -59,9 +59,11 @@ old=querylog.json.1
 # Only a successful timed copy can return a reusable signature. Age the two
 # files across the interpreter's second-resolution timestamp boundary.
 timed_plan() {
-	printf 'rule.txt\0' | setpriv --reuid=853 --regid=853 --clear-groups \
+	local previous=$1
+	shift
+	printf '%s\0' "${@:-rule.txt}" | setpriv --reuid=853 --regid=853 --clear-groups \
 		"$base/lib/ld-musl-x86_64.so.1" --library-path "$base/lib" \
-		"$base/ucode" -L "$base/modules" "$base/guard.uc" plan "$work" "$target" "$data" online "$1"
+		"$base/ucode" -L "$base/modules" "$base/guard.uc" plan "$work" "$target" "$data" online "$previous"
 }
 write "$data/rule.txt" 1024
 cp -p "$data/rule.txt" "$target/"
@@ -84,9 +86,38 @@ touch -r "$data/rule.txt" "$target/rule.txt"
 [[ $(timed_plan "$(cut -d'|' -f2 <<<"$second")") != *'|rule.txt' ]]
 rm "$data/rule.txt" "$target/rule.txt"
 echo 'ok - scheduled cache checks both files and rejects same-size restored-mtime edits'
+# Supply the input in both orders. Only the largest 32 pairs may be
+# remembered, and equal-size ties should not churn with directory order.
+for dir in "$data" "$target"; do mount -o remount,size=40m "$dir"; done
+rules=(rule{01..32}.txt)
+for name in "${rules[@]}" big.txt; do
+	if [[ $name == big.txt ]]; then write "$data/$name" 2048; else write "$data/$name" 1024; fi
+	cp --sparse=never -p "$data/$name" "$target/"
+done
+sleep 2
+first=$(timed_plan 0 "${rules[@]}" big.txt)
+sleep 1
+second=$(timed_plan "$(cut -d'|' -f2 <<<"$first")" big.txt "${rules[@]}")
+skipped=$(cut -d'|' -f3 <<<"$second")
+[[ $skipped == 'big.txt rule01.txt '* && $skipped != *rule32.txt* && $(wc -w <<<"$skipped") == 32 ]]
+for dir in "$data" "$target"; do
+	rm "$dir"/rule{01..32}.txt "$dir/big.txt"
+	mount -o remount,size=8m "$dir"
+done
+echo 'ok - cache preserves largest pairs and stable ties regardless of traversal order'
+# A verified growing current log may bypass only the sender's preliminary
+# source hash. Stopped and non-growing copies retain their normal checks.
+write "$data/$current" 1025
+write "$target/$current" 1024
+[[ $(probe save "$(plan)" online) == '. delta0' && -z $(probe save "$(plan stopped)" stopped) ]]
+write "$target/$current" 1025
+[[ -z $(probe save "$(plan)" online) ]]
+write "$target/$current" 1026
+[[ -z $(probe save "$(plan)" online) ]]
+rm "$data/$current" "$target/$current"
 # A byte-identical sparse target needs no allocation with checksum rsync.
-# Keep the full estimate online. Only a stopped, short budget may request a
-# second comparison, and no log can be removed before it completes.
+# Both phases keep the full estimate until actual pressure calls for a
+# second comparison. Live exclusions are scoped to just this one copy.
 write "$data/stats.db" 6144
 truncate -s 6M "$target/stats.db"
 chown 853:853 "$target/stats.db"
@@ -94,10 +125,13 @@ for name in "$current" "$old"; do
 	write "$data/$name" 512
 	write "$target/$name" 512
 done
-[[ $(plan) == '6144 .' && $(plan stopped) == 'sparse 6144 .' ]]
+sleep 2
+[[ $(plan) == 'sparse 6144 .' && $(plan stopped) == 'sparse 6144 .' ]]
 [[ -z $(probe save "$(plan stopped)") ]]
 write "$target/fill" 2048
 [[ $(probe save "$(plan stopped)") == verify-sparse ]]
+[[ $(probe save "$(plan)" online) == verify-sparse ]]
+[[ $(plan verify-online) == '0 .||stats.db' && -z $(probe save '0 .' verify-online) ]]
 [[ $(plan verify) == '0 .' && -z $(probe save "$(plan verify)") ]]
 [[ -s $target/$current && -s $target/$old ]]
 # A single different byte after a long NUL prefix defeats equality, even
@@ -106,9 +140,11 @@ printf x | dd of="$data/stats.db" bs=1 seek=6291455 conv=notrunc status=none
 touch -r "$target/stats.db" "$data/stats.db"
 [[ $(plan verify) == '6144 .' ]]
 if probe save "$(plan verify)" 2>/dev/null; then echo 'changed sparse data undercounted' >&2; exit 1; fi
-[[ ! -e $target/$current && ! -e $target/$old && -s $data/$current && -s $data/$old ]]
-rm "$target/stats.db" "$target/fill" "$data/stats.db"
-echo 'ok - equal sparse files rechecked only under stopped write-back pressure'
+sleep 2
+[[ $(plan verify-online) == '6144 .' ]]
+[[ -s $target/$current && -s $target/$old && -s $data/$current && -s $data/$old ]]
+rm "$target/stats.db" "$target/fill" "$data/stats.db" "$target/$current" "$target/$old"
+echo 'ok - equal sparse files rechecked under pressure and futile log removal avoided'
 # The online preflight reclaims the least useful log first. Keep writing
 # the current log and the database when that one removal is sufficient.
 write "$data/$old" 1024
@@ -133,6 +169,15 @@ write "$data/stats.db" 128
 guard disk
 [[ -s $data/$old && -s $data/$current ]]
 write "$data/fill" 3200
+# After a writer exits, even a byte-identical YAML replacement cannot
+# grant deletion rights inherited from the former process.
+record=$(probe record)
+revision=${record##*$'\n'}
+[[ ${record%$'\n'*} == "$AGH_QUERYLOG_BINDING" && -n $revision ]]
+cp -p "$work/AdGuardHome.yaml" "$work/new"
+mv "$work/new" "$work/AdGuardHome.yaml"
+AGH_QUERYLOG_STOPPED_YAML="$revision" guard stopped
+[[ -s $data/$old && -s $data/$current ]]
 guard disk
 [[ ! -e $data/$old && -s $data/$current ]]
 echo 'ok - healthy filesystem preserved both logs; low space reclaimed only the rotated log'
@@ -173,7 +218,11 @@ for extra in 1024 1536 2048; do
 	case "$extra" in
 		1024) [[ $(guard save) == '. 1' && -s $target/$current ]] ;;
 		1536) [[ $(guard save) == '. 2' && ! -e $target/$current ]] ;;
-		2048) if guard save 2>/dev/null; then echo 'oversize write-back accepted' >&2; exit 1; fi ;;
+		2048)
+			if guard save 2>/dev/null; then echo 'oversize write-back accepted' >&2; exit 1; fi
+			[[ -s $target/$old && -s $target/$current ]]
+			rm "$target/$old" "$target/$current"
+			;;
 	esac
 	[[ ! -e $target/$old && -s $data/$old && -s $data/$current && -s $data/stats.db ]]
 done

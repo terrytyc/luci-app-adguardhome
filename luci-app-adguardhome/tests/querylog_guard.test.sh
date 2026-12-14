@@ -269,4 +269,24 @@ exec 187>&-
 		rm "$fixture/recover"
 	done
 )
+(
+	NORMALIZER_RUNTIME_DIR="$fixture/runtime-writer"
+	mkdir -m 0700 "$NORMALIZER_RUNTIME_DIR"
+	record="$NORMALIZER_RUNTIME_DIR/querylog-runtime"
+	umask 077
+	root_private_directory() { [ -d "$1" ]; }
+	root_private_file() { [ -f "$1" ]; }
+	querylog_process_identity "$$"
+	printf '%s|bound\nyaml-revision|baseline\n' "$QUERYLOG_PROCESS" >"$record"
+	querylog_writer_current
+	querylog_load_binding "$$"
+	[ "$AGH_QUERYLOG_BINDING" = bound ]
+	printf '%s:0|bound\nyaml-revision|baseline\n' "$$" >"$record"
+	official_running() { return 0; }
+	if querylog_writer_current || querylog_load_binding "$$" || querylog_load_binding; then exit 1; fi
+	official_running() { return 1; }
+	if querylog_load_binding "$$"; then exit 1; fi
+	querylog_load_binding
+	[ "$AGH_QUERYLOG_STOPPED_YAML" = yaml-revision ]
+)
 printf 'ok - no-file query log deadline, lock isolation and monitor recovery\n'

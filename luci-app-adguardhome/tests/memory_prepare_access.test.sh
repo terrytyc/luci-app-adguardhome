@@ -310,9 +310,9 @@ remove_prepared
 
 # Exercise real EBUSY from a held directory descriptor. Only the waiting
 # period is simulated. Both mounts must exist throughout each pause, and
-# retries must never replay the already committed copy, prune or sync.
+# the final copy runs after the visible RAM mount has been detached.
 for side in overlay backing; do
-	for policy in transient persistent writer; do (
+	for policy in transient persistent writer late failed-final; do (
 		set_fixture "busy-$side-$policy"
 		seed_data
 		memory_prepare_runtime_locked
@@ -328,13 +328,23 @@ for side in overlay backing; do
 			memory_bindings_valid "$persistent_work_dir" || exit 1
 			printf '%s\n' "$1" >>"$test_tmp/waits"
 			[ "$policy" = persistent ] || exec 173<&-
+			if [ "$policy" = late ] || [ "$policy" = failed-final ]; then
+				printf 'end RAM data\n' >"$persistent_work_dir/data/saved"
+				[ "$policy" != failed-final ] || TEST_FAIL_COPY=1
+			fi
 			# A writer may appear while an unrelated reader lets go.
 			if [ "$policy" = writer ]; then adguard_uid_process_exists() { return 0; }; fi
 		}
 		rc=0
 		memory_deactivate_locked 2>"$test_tmp/diagnostic" || rc=$?
-		[ "$(cat "$test_tmp/syncs")" = sync ]
-		if [ "$policy" != transient ]; then
+		if [ "$policy" = failed-final ]; then
+			[ "$rc" = 1 ] && [ "$MEMORY_ACTIVE" = 1 ] || exit 1
+			memory_state_load light
+			[ "$(cat "$persistent_work_dir/data/saved")" = 'end RAM data' ]
+			[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/saved")" = 'new RAM data' ]
+			TEST_FAIL_COPY=0
+			remove_prepared
+		elif [ "$policy" != transient ] && [ "$policy" != late ]; then
 			[ "$rc" = 1 ] && [ "$MEMORY_ACTIVE" = 1 ] || exit 1
 			if [ "$policy" = writer ]; then
 				[ "$(cat "$test_tmp/waits")" = 1 ]
@@ -351,9 +361,12 @@ for side in overlay backing; do
 			remove_prepared
 		else
 			[ "$rc" = 0 ] && [ "$(cat "$test_tmp/waits")" = 1 ] || exit 1
+			[ "$(cat "$test_tmp/syncs")" = "$(printf 'sync\nsync')" ]
 			[ ! -e "$MEMORY_RUNTIME_DIR" ]
 		fi
-		[ "$(cat "$persistent_work_dir/data/saved")" = 'new RAM data' ]
+		expected='new RAM data'
+		if [ "$policy" = late ] || [ "$policy" = failed-final ]; then expected='end RAM data'; fi
+		[ "$(cat "$persistent_work_dir/data/saved")" = "$expected" ]
 	); done
 done
 

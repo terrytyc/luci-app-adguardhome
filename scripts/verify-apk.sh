@@ -160,8 +160,12 @@ for hook in pre-install pre-upgrade; do
 		grep -Fq 'pending_uci_changes="$(uci -q changes 2>/dev/null)"' \
 			"$guard_script" || die "$hook UCI guard no longer checks all default deltas"
 	done
-	grep -Fq 'run_bounded 180 5 /etc/init.d/AdGuardHome stop' \
-		"$temporary/main-$hook" || die "main APK $hook lost safe coordinator stop"
+	if ! grep -Fq 'run_bounded 180 5 /etc/init.d/AdGuardHome stop' "$temporary/main-$hook"; then
+		grep -Fq 'run_bounded "$coordinator_left" 5 /bin/sh -c' "$temporary/main-$hook" &&
+			grep -Fq '"$1" stop 2>&1 >/dev/null |' "$temporary/main-$hook" &&
+			grep -Fq 'AGHStop /etc/init.d/AdGuardHome' "$temporary/main-$hook" ||
+			die "main APK $hook lost safe coordinator stop"
+	fi
 done
 for hook in post-install post-upgrade; do
 	grep -Fq default_postinst "$temporary/main-$hook" ||

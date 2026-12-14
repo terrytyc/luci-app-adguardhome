@@ -55,8 +55,9 @@ for USE_HOST_TOOLS in 0 1; do
 		exit 1
 	}
 done
-rm "$src/large.db"
 memory_copy_data_to_runtime "$src" "$dst"
+cmp "$src/large.db" "$dst/large.db"
+[ "$(du -k "$dst/large.db" | awk '{ print $1 }')" -lt 1024 ]
 [ ! -e "$dst/filters/.123.txt456" ] && [ ! -e "$dst/filters/.6.txt000" ]
 [ -f "$src/filters/.123.txt456" ] && [ -f "$src/filters/.6.txt000" ]
 for file in .1.txt2/keep .12x.txt3 .1.txt2x .1.txt2.txt3 .1.txt .txt2 123.txt 123.txt.old 'file with spaces'; do

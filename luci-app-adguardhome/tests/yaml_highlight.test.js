@@ -36,4 +36,26 @@ context.line = "- 'rule" + ' '.repeat(80000) + "https://example.invalid/'";
 assert.equal(vm.runInContext('highlightYamlLine(line)', context, { timeout: 1000 })
 	.replace(/<[^>]+>/g, ''), context.line.replaceAll("'", '&#39;'));
 
+for (const value of [
+	'https://dns.example/dns-query#fragment', 'tls://dns.example:853', '127.0.0.1:5353',
+	'[::1]:5353', '"[::1]:5353"', "'quoted: value # x'", "'it''s: quoted # x'",
+	'"escaped \\" quote: value # x"', 'dns:port',
+]) {
+	context.line = '  - ' + value + ' # note: test';
+	const html = vm.runInContext('highlightYamlLine(line)', context);
+	assert.doesNotMatch(html, /adguardhome-yaml-key/, value);
+	assert.match(html, /adguardhome-yaml-comment"># note: test<\/span>$/, value);
+	assert.equal(html.replace(/<[^>]+>/g, ''), vm.runInContext('escapeHtml(line)', context));
+}
+for (const [line, key] of [
+	['dns:', 'dns'], ['  port:\t53335', 'port'], [' - address: 127.0.0.1:5353', 'address'],
+	['  - "server: name": tls://dns.example', '&quot;server: name&quot;'],
+	["'it''s: a key': true", '&#39;it&#39;&#39;s: a key&#39;'],
+	['key:with:colons: # note', 'key:with:colons'],
+]) {
+	context.line = line;
+	const html = vm.runInContext('highlightYamlLine(line)', context);
+	assert.ok(html.includes('<span class="adguardhome-yaml-key">' + key + '</span>:'), line);
+}
+
 console.log('YAML scalar whitespace, escaping and bounded highlighting tests passed');

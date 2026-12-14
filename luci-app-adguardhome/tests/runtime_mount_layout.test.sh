@@ -9,22 +9,23 @@ trap 'rm -rf "$test_tmp"' EXIT
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
 for name in memory_binding_mounts_valid memory_bindings_valid \
-	path_is_exact_mountpoint tree_has_no_nested_mounts; do
+	path_is_exact_mountpoint tree_has_no_nested_mounts tree_is_mount_free; do
 	eval "$(function_body "$init_file" "$name")"
 done
 
 test_backing="${test_tmp}/AdGuardHome"
 test_target="${test_backing}/data"
 test_alias="${test_tmp}/backing-data"
+MEMORY_WORK_DIR="${test_tmp}/work"
 mount_fixture="${test_tmp}/mountinfo"
 calls="${test_tmp}/calls"
 mkdir -p "$test_target" "$test_alias" "${test_tmp}/other-data"
 awk() {
 	case "$#" in
-		6)
-			[ "$6" = /proc/self/mountinfo ] || return 1
+		8)
+			[ "$8" = /proc/self/mountinfo ] || return 1
 			printf 'awk\n' >>"$calls"
-			command awk "$1" "$2" "$3" "$4" "$5" "$mount_fixture"
+			command awk "$1" "$2" "$3" "$4" "$5" "$6" "$7" "$mount_fixture"
 			;;
 		4)
 			[ "$4" = /proc/self/mountinfo ] || return 1
@@ -42,7 +43,8 @@ valid_mounts() {
 	mount_record 3 "$test_target" >>"$mount_fixture"
 }
 legacy_binding_mounts_valid() {
-	path_is_exact_mountpoint "$1" && path_is_exact_mountpoint "$2" &&
+	tree_is_mount_free "$MEMORY_WORK_DIR" &&
+		path_is_exact_mountpoint "$1" && path_is_exact_mountpoint "$2" &&
 		tree_has_no_nested_mounts "$1" && tree_has_no_nested_mounts "$2"
 }
 expect_layout() {
@@ -55,7 +57,7 @@ expect_layout() {
 	legacy_binding_mounts_valid "$test_alias" "$test_target" || old=$?
 	[ "$old" = "$actual" ]
 	if [ "$expected" = 0 ]; then
-		[ "$(grep -c '^awk$' "$calls")" = 4 ]
+		[ "$(grep -c '^awk$' "$calls")" = 5 ]
 	fi
 }
 valid_mounts
@@ -64,8 +66,9 @@ expect_layout 0
 mount_record 4 "${test_alias}-sibling" >>"$mount_fixture"
 mount_record 5 "${test_target}-sibling" >>"$mount_fixture"
 mount_record 6 '/unrelated\040directory' >>"$mount_fixture"
+mount_record 7 "${MEMORY_WORK_DIR}-sibling" >>"$mount_fixture"
 expect_layout 0
-for root in "$test_alias" "$test_target"; do
+for root in "$test_alias" "$test_target" "$MEMORY_WORK_DIR"; do
 	valid_mounts
 	mount_record 4 "$root" >>"$mount_fixture"
 	expect_layout 1

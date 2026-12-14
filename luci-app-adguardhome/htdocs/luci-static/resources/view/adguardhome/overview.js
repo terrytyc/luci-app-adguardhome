@@ -151,6 +151,7 @@ async function getOverview(scope) {
 		return {
 			status: {
 				running: typeof result?.status?.running === 'boolean' ? result.status.running : null,
+				querylogPaused: result?.status?.querylog_paused === true,
 				memoryRequested: result?.status?.memory_requested === true,
 				memoryActive: result?.status?.memory_active === true,
 				dnsIntegration: [ 'ready', 'pending', 'none' ].includes(result?.status?.dns_integration)
@@ -208,7 +209,9 @@ function normalizeConfigInfo(result) {
 	return { dnsPort, web };
 }
 
-function renderServiceStatus(running) {
+function renderServiceStatus(running, querylogPaused) {
+	if (running && querylogPaused)
+		return E('span', { class: 'label warning' }, _('Running, query log protection paused. Reapply settings to recover.'));
 	if (running == null)
 		return E('span', {}, _('Unavailable'));
 	return E('span', {
@@ -266,6 +269,7 @@ function buildManagementURL(endpoint) {
 function overviewDisplayValues({ status, config }) {
 	return {
 		running: status.running,
+		querylogPaused: status.querylogPaused === true,
 		storage: status.running == null ? 'unknown' : status.memoryActive ? 'memory'
 			: status.memoryRequested ? (status.running ? 'fallback' : 'pending') : 'persistent',
 		dnsPort: String(config.dnsPort ?? _('Unavailable')),
@@ -475,7 +479,7 @@ return view.extend({
 		// not receive editable controls or enabled page action buttons.
 		map.readonly = !L.hasViewPermission();
 
-		const statusContainer = E('span', {}, renderServiceStatus(displayed.running));
+		const statusContainer = E('span', {}, renderServiceStatus(displayed.running, displayed.querylogPaused));
 		const storageContainer = E('span', {}, renderStorageStatus(displayed.storage));
 		const dnsPortContainer = E('span', { class: 'adguardhome-primary-value' }, displayed.dnsPort);
 		const dnsIntegrationContainer = E('span', {}, renderDnsIntegration(displayed.dnsIntegration));
@@ -631,8 +635,8 @@ return view.extend({
 				return;
 
 			const next = overviewDisplayValues(current);
-			if (next.running !== displayed.running)
-				dom.content(statusContainer, renderServiceStatus(next.running));
+			if (next.running !== displayed.running || next.querylogPaused !== displayed.querylogPaused)
+				dom.content(statusContainer, renderServiceStatus(next.running, next.querylogPaused));
 			if (next.storage !== displayed.storage)
 				dom.content(storageContainer, renderStorageStatus(next.storage));
 			if (next.dnsPort !== displayed.dnsPort)

@@ -65,6 +65,8 @@ config_load() {
 config_get() {
 	local actual
 	case "$config_context:$2:$3" in
+		dhcp:cfg01411c:port) actual="${TEST_FRONTEND_PORT:-}" ;;
+		dhcp:cfg01411c:disabled) actual="${TEST_FRONTEND_DISABLED:-}" ;;
 		dhcp:cfg01411c:luci_adguardhome_owner) actual="${TEST_OWNER:-}" ;;
 		dhcp:cfgsecond:luci_adguardhome_owner) actual="" ;;
 		dhcp:cfg01411c:noresolv) actual="${TEST_NORESOLV:-}" ;;
@@ -223,6 +225,19 @@ uci() {
 }
 
 TEST_SERVERS='/example.test/192.0.2.53'
+load_dnsmasq_section
+if TEST_FRONTEND_PORT=0 dnsmasq_takeover_is_safe; then exit 1; fi
+if TEST_FRONTEND_DISABLED=1 dnsmasq_takeover_is_safe; then exit 1; fi
+TEST_FRONTEND_PORT=5353 dnsmasq_takeover_is_safe
+(
+	config_foreach() { :; }
+	dnsmasq_instances_absent() { return 1; }
+	if load_dnsmasq_section 127.0.0.1#53335; then exit 1; fi
+	dnsmasq_instances_absent() { return 0; }
+	if load_dnsmasq_section; then exit 1; fi
+	load_dnsmasq_section 127.0.0.1#53335
+	[ -z "$DNSMASQ_SECTION" ] && [ "$DNSMASQ_COUNT" = 0 ]
+)
 for conditional in '//9.9.9.9' '/example.test/' '/example.test/#' \
 	'/foo.test/bar.test/9.9.9.9' '/*.example.test/9.9.9.9' \
 	'/*example.test/9.9.9.9' '/.example.test/9.9.9.9'; do
@@ -448,6 +463,7 @@ load_settings() { printf 'unexpected-settings\n' >>"$uci_log"; return 1; }
 run_locked() { printf 'unexpected-lock\n' >>"$uci_log"; return 1; }
 wait_for_core_ready() { printf 'unexpected-wait\n' >>"$uci_log"; return 1; }
 dns_port_listening() { printf 'probe\n' >>"$uci_log"; [ "${TEST_LISTENING:-1}" = 1 ]; }
+dnsmasq_frontend_listening() { [ "${TEST_FRONTEND_READY:-1}" = 1 ]; }
 expect_status() {
 	local expected="$1" rc=0
 	shift
@@ -463,6 +479,8 @@ TEST_MANAGED_PORT=53335
 expect_status 1 53335 none
 TEST_MODE=dnsmasq-upstream TEST_SERVERS='127.0.0.1#53335'
 expect_status 0 53335 dnsmasq-upstream
+TEST_FRONTEND_READY=0 expect_status 1 53335 dnsmasq-upstream
+TEST_FRONTEND_READY=0 dnsmasq_integration_matches
 TEST_PENDING_PACKAGE=dhcp expect_status 2 53335 dnsmasq-upstream
 TEST_LISTENING=0 expect_status 1 53335 dnsmasq-upstream
 TEST_SERVERS='9.9.9.9' expect_status 1 53335 dnsmasq-upstream
