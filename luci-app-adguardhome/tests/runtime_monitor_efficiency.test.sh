@@ -227,7 +227,7 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 	load_settings() { return 2; }
 	querylog_check_running() { echo checked >"$test_tmp/busy-guard"; }
 	[ "$(monitor_interval_locked)" = busy ]
-	[ -s "$test_tmp/busy-guard" ]
+	[ ! -e "$test_tmp/busy-guard" ] # The independent procd instance handles this.
 	load_settings() { return 1; }
 	[ "$(monitor_interval_locked)" = 0 ]
 )
@@ -309,7 +309,7 @@ events="${test_tmp}/monitor"
 )
 [ "$(grep -c '^reconcile:' "$events")" = 16 ]
 [ "$(grep -c '^clock:' "$events")" = 15 ]
-grep -qx 'guard:14' "$events"
+! grep -q '^guard:' "$events" || exit 1
 grep -qx 'state:14:4000:60' "$events"
 if grep -Eq '^clock:(1|2|5|14|16)$|^unexpected-(clock|uci|normalization)$' "$events"; then
 	printf 'inactive write-back still reads the clock/UCI or scheduling leaked\n' >&2

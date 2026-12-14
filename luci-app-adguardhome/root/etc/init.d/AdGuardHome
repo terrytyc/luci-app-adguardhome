@@ -37,6 +37,8 @@ MANAGED_TLS_FINGERPRINT="managed_tls_fingerprint"
 MANAGED_DNSMASQ_UPSTREAM="managed_dnsmasq_upstream"
 MANAGED_DNSMASQ_NORESOLV_PRESENT="managed_dnsmasq_noresolv_present"
 MANAGED_DNSMASQ_NORESOLV_VALUE="managed_dnsmasq_noresolv_value"
+MANAGED_DNSMASQ_OWNER="managed_dnsmasq_owner"
+DNSMASQ_OWNER_OPTION="luci_adguardhome_owner"
 UCI_CONFIG_DIRECTORY="/etc/config"
 UCI_DELTA_DIRECTORY="/tmp/.uci"
 MANAGED_CONFIG_SNAPSHOT_DIR="/root/.luci-app-adguardhome"
@@ -72,7 +74,7 @@ FIREWALL_SECTION="adguardhome_redirect"
 FIREWALL_OWNER_OPTION="name"
 FIREWALL_OWNER_VALUE="AdGuard Home (luci-app-adguardhome)"
 
-EXTRA_COMMANDS="do_redirect isrunning monitor reconcile apk_commit network_ready integration_status web_listening overview_status install_check check_work_dir check_config normalize_config settings_update yaml_update yaml_update_job tls_prepare tls_refresh memory_checkpoint memory_writeback memory_writeback_job memory_cleanup memory_prepare memory_status"
+EXTRA_COMMANDS="do_redirect isrunning monitor querylog_monitor reconcile apk_commit network_ready integration_status web_listening overview_status install_check check_work_dir check_config normalize_config settings_update yaml_update yaml_update_job tls_prepare tls_refresh memory_checkpoint memory_writeback memory_writeback_job memory_cleanup memory_prepare memory_status"
 EXTRA_HELP="\tdo_redirect [0|1]\tApply or remove DNS integration
 \tisrunning\t\tReport the official service status
 \treconcile\t\tReconcile DNS integration with the core state
@@ -446,6 +448,63 @@ validate_work_dir_mount_dependency() (
 	}
 )
 
+recover_yaml_install_stage() {
+	local file="$1" suffix pid metadata mode links owner group size rest
+	suffix="${file##*/AdGuardHome.yaml.install.}"
+	pid="${suffix%.*}"
+	case "$pid" in ""|0*|*[!0-9]*|????????*) return 1 ;; esac
+	case "$suffix" in "$pid".[0-9]) ;; *) return 1 ;; esac
+	[ -f "$file" ] && [ ! -L "$file" ] || return 1
+	metadata="$(LC_ALL=C ls -ldn "$file" 2>/dev/null)" || return 1
+	read -r mode links owner group size rest <<-EOF
+	$metadata
+	EOF
+	[ "$links:$owner" = 1:0 ] && [ "$size" -le "$MAX_YAML_SIZE" ] 2>/dev/null || return 1
+	# SIGKILL can land between exclusive creation, chown, chmod and rename.
+	case "$mode:$group" in
+		-rw-------:0|-rw-------:"$ADGUARD_GID"|-rw-r-----:"$ADGUARD_GID") ;;
+		*) return 1 ;;
+	esac
+	# The installer and settings preflight only inspect paths. Actual
+	# recovery happens during serialized preparation, before chown -R.
+	[ "${2:-}" = recover ] || return 0
+	rm -f "$file" || return 1
+	log_error "Removed an interrupted AdGuard Home YAML installation stage"
+}
+
+official_work_tree_safe() (
+	local directory="$1" ram=0
+	# The official service chowns the complete tree. Permit only the
+	# authenticated RAM bind beneath it, including same-device mounts.
+	if [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
+		memory_state_load light || exit 1
+		[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$directory" ] || exit 1
+		memory_bindings_valid "$directory" || exit 1
+		ram=1
+	fi
+	# BusyBox find has no -links. Batch quoted metadata without reading
+	# untrusted file contents. Do not follow links, even inside data/.
+	# shellcheck disable=SC2016
+	run_bounded 30 2 /bin/busybox ash -c '
+		set -o pipefail
+		export LC_ALL=C
+		before="$(/usr/bin/sha256sum /proc/self/mountinfo)" || exit 1
+		awk -v base="$1/" -v ram="$3" "$4" /proc/self/mountinfo || exit 1
+		/usr/bin/find "$1" -print0 |
+			xargs -0 -r -n 128 ls -ldnQ |
+			awk "$2" || exit 1
+		after="$(/usr/bin/sha256sum /proc/self/mountinfo)" || exit 1
+		[ "$before" = "$after" ]
+	' sh "$directory" '
+		$1 ~ /^d/ { next }
+		$1 ~ /^-/ && $2 == 1 { next }
+		{ exit 1 }
+		END { if (!NR) exit 1 }
+	' "$ram" '
+		index($5, base) == 1 && !(ram && $5 == base "data") { exit 1 }
+	' >/dev/null 2>&1
+)
+
 validate_dedicated_work_dir() {
 	local directory="$1" entry name has_config=0 has_certificate=0
 	# The official service recursively changes ownership before entering its
@@ -466,6 +525,8 @@ validate_dedicated_work_dir() {
 		name="${entry##*/}"
 		case "$name" in
 			data) [ -d "$entry" ] && continue ;;
+			AdGuardHome.yaml.install.*)
+				recover_yaml_install_stage "$entry" "${2:-}" && continue ;;
 			AdGuardHome.yaml|adguardhome.yaml)
 				[ -f "$entry" ] && has_config=1 && continue ;;
 			*.crt|*.key|*.pem)
@@ -490,6 +551,10 @@ validate_dedicated_work_dir() {
 	# because the files have the same extensions as its own TLS material.
 	if [ "$has_certificate:$has_config" = 1:0 ]; then
 		log_error "Refusing a certificate directory without an AdGuard Home configuration: $directory"
+		return 1
+	fi
+	if [ "${2:-}" = recover ] && ! official_work_tree_safe "$directory"; then
+		log_error "Unsafe file links, mounts or unreadable entries in the AdGuard Home work directory"
 		return 1
 	fi
 }
@@ -1352,6 +1417,13 @@ memory_discard_incomplete_runtime_locked() {
 	if [ ! -e "$MEMORY_RUNTIME_DIR" ] && [ ! -L "$MEMORY_RUNTIME_DIR" ]; then
 		return 0
 	fi
+	# Only a completed, synchronized stop can publish this separate state.
+	# Never infer a successful write-back merely from missing bind mounts.
+	if [ -e "$MEMORY_STATE_FILE.retired" ] || [ -L "$MEMORY_STATE_FILE.retired" ]; then
+		[ ! -e "$MEMORY_STATE_FILE" ] && [ ! -L "$MEMORY_STATE_FILE" ] || return 1
+		memory_remove_active_tree
+		return
+	fi
 	# A published state belongs to the normal loader, including its full inode
 	# and bind-mount verification.  Never reinterpret or delete it here.
 	if [ -e "$MEMORY_STATE_FILE" ] || [ -L "$MEMORY_STATE_FILE" ]; then
@@ -1532,14 +1604,10 @@ memory_create_runtime_parent() {
 }
 
 memory_write_state() {
-	local backing="${1%/}" replace_existing="${2:-0}" temporary device inode
+	local backing="${1%/}" temporary device inode
 	local persistent_data_device persistent_data_inode memory_data_device memory_data_inode
 	memory_runtime_dir_valid || return 1
-	case "$replace_existing" in
-		0) [ ! -e "$MEMORY_STATE_FILE" ] && [ ! -L "$MEMORY_STATE_FILE" ] || return 1 ;;
-		1) memory_private_state_file "$MEMORY_STATE_FILE" || return 1 ;;
-		*) return 1 ;;
-	esac
+	[ ! -e "$MEMORY_STATE_FILE" ] && [ ! -L "$MEMORY_STATE_FILE" ] || return 1
 	memory_backing_identity "$backing" || return 1
 	device="$MEMORY_IDENTITY_DEVICE"
 	inode="$MEMORY_IDENTITY_INODE"
@@ -1575,18 +1643,26 @@ memory_write_state() {
 	MEMORY_STATE_VALIDATED=1
 }
 
-memory_remove_active_tree() {
-	[ "${MEMORY_MOUNTS_SUSPENDED:-0}" = 1 ] || return 1
-	memory_active_tree_valid "$MEMORY_BACKING_WORK_DIR" || return 1
+memory_remove_active_tree() (
+	local MEMORY_STATE_FILE="$MEMORY_STATE_FILE.retired" MEMORY_MOUNTS_SUSPENDED=1
+	official_running && exit 1
+	adguard_uid_process_exists && exit 1
+	tree_is_mount_free "$MEMORY_RUNTIME_DIR" || exit 1
+	# The retired record keeps the original v4 identity fields. Authenticate
+	# both unmounted data directories again, even on the first cleanup attempt.
+	memory_state_load full || exit 1
+	validate_work_dir_mount_dependency "$MEMORY_STATE_PERSISTENT_WORK_DIR" || exit 1
+	tree_is_mount_free "$MEMORY_STATE_PERSISTENT_WORK_DIR/data" || exit 1
 	[ ! -e "$MEMORY_BACKING_DATA_MOUNT" ] &&
-		[ ! -L "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
+		[ ! -L "$MEMORY_BACKING_DATA_MOUNT" ] || exit 1
 	# MEMORY_RUNTIME_DIR is root-owned and non-writable by uid 853, so the work
-	# leaf cannot be replaced while this exact fixed-path removal runs.
-	tree_is_mount_free "$MEMORY_WORK_DIR" || return 1
-	rm -rf "$MEMORY_WORK_DIR" || return 1
-	[ ! -e "$MEMORY_WORK_DIR" ] && [ ! -L "$MEMORY_WORK_DIR" ] || return 1
-	MEMORY_STATE_VALIDATED=0
-}
+	# leaf cannot be replaced. After validation the tree is disposable; an
+	# interrupted rm can use the normal unpublished-tree cleanup on retry.
+	tree_is_mount_free "$MEMORY_RUNTIME_DIR" || exit 1
+	rm -f "$MEMORY_STATE_FILE" || exit 1
+	rm -rf "$MEMORY_WORK_DIR" || exit 1
+	memory_runtime_dir_valid && rmdir "$MEMORY_RUNTIME_DIR"
+)
 
 memory_prepare_runtime_locked() {
 	local data_source data_target MEMORY_COPY_RESERVE_KIB
@@ -1745,7 +1821,7 @@ memory_walk_data() {
 # official ujail still sees the RAM child mount. Keep a verified mismatch
 # sticky: stopping the writer must not authorize a later blind overwrite.
 memory_verify_running_mount() (
-	local supervisor="${1:-}" mismatch="${MEMORY_RUNTIME_DIR}/mount-mismatch"
+	local supervisor="${1:-}" mismatch="${MEMORY_RUNTIME_DIR}/mount-mismatch" visibility=0
 	[ "${MEMORY_ACTIVE:-0}" = 1 ] || exit 0
 	[ ! -e "$mismatch" ] && [ ! -L "$mismatch" ] || {
 		log_error "RAM write-back blocked after a core mount mismatch; check both data copies"
@@ -1760,7 +1836,10 @@ memory_verify_running_mount() (
 	OFFICIAL_SOCKET_PIDS=""
 	official_socket_snapshot || [ -n "$OFFICIAL_SOCKET_PIDS" ] || exit 1
 	[ "$(official_pid)" = "$supervisor" ] || exit 1
-	official_memory_data_mount_visible && exit 0
+	official_memory_data_mount_visible "$supervisor" || visibility=$?
+	# A child can exit between the process snapshot and the mount check.
+	# Only a positively identified live mismatch survives this attempt.
+	case "$visibility" in 0) exit 0 ;; 2) ;; *) exit 1 ;; esac
 	memory_runtime_dir_valid && (umask 077; set -C; : >"$mismatch") || true
 	log_error "Official core is not using the RAM data mount; refusing to overwrite persistent data"
 	exit 1
@@ -1778,14 +1857,14 @@ memory_writeback_plan() {
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHDataPlan -x /usr/bin/ucode -- \
-		/usr/share/luci-app-adguardhome/querylog.uc plan "$MEMORY_BACKING_WORK_DIR" "$2" "$1"
+		/usr/share/luci-app-adguardhome/querylog.uc plan "$MEMORY_BACKING_WORK_DIR" "$2" "$1" "$3"
 }
 
 memory_copy_live_data_locked() (
 	local source="${MEMORY_WORK_DIR}/data" target="$MEMORY_BACKING_DATA_MOUNT"
 	local backing_fd=/proc/self/fd/9
 	local backing_device backing_inode core_pid="" require_live="${1:-1}"
-	local QUERYLOG_SKIP_RELATIVE="" QUERYLOG_SKIP_CURRENT=0 skip_dir plan
+	local QUERYLOG_SKIP_RELATIVE="" QUERYLOG_SKIP_CURRENT=0 skip_dir plan phase=online
 	[ "$MEMORY_ACTIVE" = 1 ] || exit 2
 	[ -n "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	memory_state_load light || exit 1
@@ -1809,6 +1888,7 @@ memory_copy_live_data_locked() (
 			official_running && exit 1
 			adguard_uid_process_exists && exit 1
 			memory_verify_running_mount || exit 1
+			phase=stopped
 			;;
 		*) exit 1 ;;
 	esac
@@ -1818,48 +1898,60 @@ memory_copy_live_data_locked() (
 	uid853_mounted_tree_is_writable "$target" || exit 1
 	# shellcheck disable=SC2016
 	set -o pipefail
-	plan="$(memory_walk_data AGHMemoryCheck "$source" "$target" '
-			source="$1"
-			target="$2"
-			shift 2
-			for path do
-				relative="${path#"$source"/}"
-				[ "$relative" != "$path" ] || exit 1
-				[ ! -L "$path" ] || exit 1
-				[ -f "$path" ] || [ -d "$path" ] || exit 1
-				case "$relative" in
-					filters/.[0-9]*.txt[0-9]*)
-						name="${relative#filters/.}"
-						id="${name%%.txt*}"; suffix="${name#*.txt}"
-						case "$id$suffix" in *[!0-9]*) ;; *) [ -f "$path" ] && continue ;; esac
-						;;
-				esac
-				destination="$target/$relative"
-				[ ! -L "$destination" ] || exit 1
-				if [ -e "$destination" ] && {
-					{ [ -d "$path" ] && [ ! -d "$destination" ]; } ||
-					{ [ -f "$path" ] && [ ! -f "$destination" ]; }
-				}; then
-					# No relative path can start with a slash. Only an
-					# actual type conflict can authorize stopped quarantine.
-					printf "/\0" || exit 1
-					continue
-				fi
-				printf "%s\0" "$relative" || exit 1
-			done
-		' -mindepth 1 | memory_writeback_plan "$source" "$target")" || exit 1
-	if [ "$plan" = conflict ]; then
-		[ "$require_live" = 0 ] && exit 3
-		exit 1
-	fi
-	[ -n "$plan" ] || exit 1
-	tree_is_mount_free "$MEMORY_WORK_DIR" || exit 1
-	[ -z "$core_pid" ] || memory_verify_running_mount "$core_pid" || exit 1
 	set --
-	querylog_before_writeback "$source" "$target" "$plan" || {
-		log_error "RAM write-back stopped before copying: insufficient space or failed storage check"
-		exit 1
-	}
+	while :; do
+		plan="$(memory_walk_data AGHMemoryCheck "$source" "$target" '
+				source="$1"
+				target="$2"
+				shift 2
+				for path do
+					relative="${path#"$source"/}"
+					[ "$relative" != "$path" ] || exit 1
+					[ ! -L "$path" ] || exit 1
+					[ -f "$path" ] || [ -d "$path" ] || exit 1
+					case "$relative" in
+						filters/.[0-9]*.txt[0-9]*)
+							name="${relative#filters/.}"
+							id="${name%%.txt*}"; suffix="${name#*.txt}"
+							case "$id$suffix" in *[!0-9]*) ;; *) [ -f "$path" ] && continue ;; esac
+							;;
+					esac
+					destination="$target/$relative"
+					[ ! -L "$destination" ] || exit 1
+					if [ -e "$destination" ] && {
+						{ [ -d "$path" ] && [ ! -d "$destination" ]; } ||
+						{ [ -f "$path" ] && [ ! -f "$destination" ]; }
+					}; then
+						# No relative path can start with a slash. Only an
+						# actual type conflict can authorize stopped quarantine.
+						printf "/\0" || exit 1
+						continue
+					fi
+					printf "%s\0" "$relative" || exit 1
+				done
+			' -mindepth 1 | memory_writeback_plan "$source" "$target" "$phase")" || exit 1
+		if [ "$plan" = conflict ]; then
+			[ "$require_live" = 0 ] && exit 3
+			exit 1
+		fi
+		[ -n "$plan" ] || exit 1
+		tree_is_mount_free "$MEMORY_WORK_DIR" || exit 1
+		[ -z "$core_pid" ] || memory_verify_running_mount "$core_pid" || exit 1
+		querylog_before_writeback "$source" "$target" "$plan" "$phase" && break
+		# Retry once only for equal-length sparse candidates under pressure.
+		# Keep byte comparisons out of the short query-log watchdog deadline.
+		if [ "$?" != 3 ] || [ "$phase" != stopped ]; then
+			log_error "RAM write-back stopped before copying: insufficient space or failed storage check"
+			exit 1
+		fi
+		official_running && exit 1
+		adguard_uid_process_exists && exit 1
+		phase=verify
+	done
+	if [ "$phase" = verify ]; then
+		official_running && exit 1
+		adguard_uid_process_exists && exit 1
+	fi
 	if [ -n "$QUERYLOG_SKIP_RELATIVE" ]; then
 		skip_dir="${QUERYLOG_SKIP_RELATIVE}/"
 		[ "$QUERYLOG_SKIP_RELATIVE" != . ] || skip_dir=""
@@ -2256,15 +2348,18 @@ check_core_config() {
 	check_core_config_file "$config_file" "" "" 1
 }
 
+prepare_stopped_migration() {
+	official_running && return 1
+	if [ ! -e "$NORMALIZER_RUNTIME_DIR" ] && [ ! -L "$NORMALIZER_RUNTIME_DIR" ]; then
+		(umask 077; mkdir "$NORMALIZER_RUNTIME_DIR") || return 1
+	fi
+	normalizer_lock_directory_is_private
+}
+
 migrate_active_config() (
 	local candidate expected_hash
 	# Old schemas need a writable migration sandbox before read-only validation.
-	# Never replace the configuration of a running core.
-	official_running && exit 1
-	if [ ! -e "$NORMALIZER_RUNTIME_DIR" ] && [ ! -L "$NORMALIZER_RUNTIME_DIR" ]; then
-		(umask 077; mkdir "$NORMALIZER_RUNTIME_DIR") || exit 1
-	fi
-	normalizer_lock_directory_is_private || exit 1
+	prepare_stopped_migration || exit 1
 	umask 077
 	upgrade_directory="$(mktemp -d /tmp/AdGuardHome-upgrade.XXXXXX)" || exit 1
 	trap 'rm -rf "$upgrade_directory"' EXIT
@@ -2659,7 +2754,7 @@ install_config_candidate() {
 # final atomic-install boundary.
 sync_yaml_managed_fields_checked() {
 	local directory backup candidate replacement_marker
-	local expected_hash candidate_hash current_hash
+	local expected_hash candidate_hash current_hash validation_rc=0
 	# Since v2.4 only a real persistent workdir move can change this field.
 	[ -n "$previous_work_dir" ] &&
 		[ "${previous_work_dir%/}" != "$work_dir" ] || return 0
@@ -2688,7 +2783,21 @@ sync_yaml_managed_fields_checked() {
 		rm -rf "$directory"
 		return 0
 	fi
-	if ! check_core_config_file "$candidate" "$candidate_hash" "" 1; then
+	check_core_config_file "$candidate" "$candidate_hash" "" 1 || validation_rc=$?
+	if [ "$validation_rc" = 3 ]; then
+		# The core recognized an old schema. Migrate a fresh private copy,
+		# then rewrite the managed path in the migrated representation.
+		if ! prepare_stopped_migration ||
+		   ! /bin/cp "$backup" "$candidate" ||
+		   ! normalize_installer_config "$candidate" ||
+		   ! sync_yaml_workdir_pattern "$candidate" ||
+		   ! candidate_hash="$(yaml_file_hash "$candidate")" ||
+		   ! check_core_config_file "$candidate" "$candidate_hash" "" 1; then
+			rm -rf "$directory"
+			log_error "Unable to migrate the YAML and its managed work directory"
+			return 1
+		fi
+	elif [ "$validation_rc" != 0 ]; then
 		rm -rf "$directory"
 		log_error "AdGuard Home rejected the managed YAML candidate"
 		return 1
@@ -3684,16 +3793,77 @@ dnsmasq_server_foreach() {
 	fi
 }
 
+# libuci -t and -P still read the default CLI delta. Absolute package names
+# bypass that shared state and update only our private copy. No DNS path may
+# commit or revert the caller's pending changes.
+dns_config_revision() {
+	uci_guard_no_delta "$1" && yaml_file_hash "$UCI_CONFIG_DIRECTORY/$1"
+}
+
+dns_revision_matches() {
+	local revision
+	revision="$(dns_config_revision "$1")" && [ "$revision" = "$2" ]
+}
+
+dns_uci() {
+	# libuci creates its rename source in the configured directory. Keep it
+	# on the same tmpfs as the private copy, even with /etc on flash.
+	uci -q -c "$dns_private_dir" "$1" "$dns_private_dir/$2"
+}
+
+dns_publish_config() (
+	local package="$1" expected="$2" dns_private_dir original candidate output="" digest
+	shift 2
+	original="$UCI_CONFIG_DIRECTORY/$package"
+	umask 077
+	# A dot in the directory would be parsed as a UCI section delimiter.
+	dns_private_dir="$(mktemp -d /tmp/agh-dns-XXXXXX)" || exit 1
+	candidate="$dns_private_dir/$package"
+	trap 'rm -rf "$dns_private_dir"; [ -z "$output" ] || rm -f "$output"' EXIT
+	[ -f "$original" ] && [ ! -L "$original" ] &&
+		cp -p "$original" "$candidate" &&
+		[ "$(yaml_file_hash "$candidate")" = "$expected" ] || exit 1
+	"$@" || exit 1
+	digest="$(yaml_file_hash "$candidate")" || exit 1
+	output="$(mktemp "$UCI_CONFIG_DIRECTORY/.adguardhome-dns.XXXXXX")" || exit 1
+	cp -p "$candidate" "$output" && cmp -s "$candidate" "$output" || exit 1
+	uci_guard_no_delta "$package" || exit 1
+	# Serialize the final compare and rename with libuci writers. Do not run
+	# another UCI command while holding the package lock.
+	exec 185<"$original" || exit 1
+	/usr/bin/flock -x -w 5 185 && [ /proc/self/fd/185 -ef "$original" ] &&
+		[ ! -s "$UCI_DELTA_DIRECTORY/$package" ] &&
+		[ "$(yaml_file_hash "$original")" = "$expected" ] &&
+		mv -f "$output" "$original" || exit 1
+	output=""
+	printf '%s\n' "$digest"
+)
+
+dns_edit_config() {
+	DNS_APPLIED_REVISION="$(dns_publish_config "$@")" || return 1
+}
+
 mark_managed_dnsmasq_upstream() {
 	[ "$1" != "$DNSMASQ_CLEANUP_UPSTREAM" ] || DNSMASQ_CLEANUP_FOUND=1
 }
 
 remember_first_dnsmasq() {
+	local owner=""
 	DNSMASQ_COUNT=$((DNSMASQ_COUNT + 1))
 	[ -n "$DNSMASQ_SECTION" ] || DNSMASQ_SECTION="$1"
 	[ -n "$DNSMASQ_CLEANUP_UPSTREAM" ] || return 0
 	DNSMASQ_CLEANUP_FOUND=0
-	dnsmasq_server_foreach "$1" mark_managed_dnsmasq_upstream || return 1
+	dnsmasq_server_foreach "$1" mark_managed_dnsmasq_upstream || DNSMASQ_CLEANUP_CONFLICT=1
+	if [ -n "$DNSMASQ_CLEANUP_OWNER" ]; then
+		config_get owner "$1" "$DNSMASQ_OWNER_OPTION"
+		if [ "$owner" != "$DNSMASQ_CLEANUP_OWNER" ]; then
+			[ "$DNSMASQ_CLEANUP_FOUND" = 0 ] || DNSMASQ_CLEANUP_CONFLICT=1
+			return 0
+		fi
+		# A renamed or reordered instance retains its token even if its
+		# managed server was edited. A replacement instance does not.
+		DNSMASQ_CLEANUP_FOUND=1
+	fi
 	[ "$DNSMASQ_CLEANUP_FOUND" = 1 ] || return 0
 	DNSMASQ_CLEANUP_COUNT=$((DNSMASQ_CLEANUP_COUNT + 1))
 	DNSMASQ_CLEANUP_SECTION="$1"
@@ -3705,21 +3875,24 @@ load_dnsmasq_section() {
 	DNSMASQ_UCI=""
 	DNSMASQ_COUNT=0
 	DNSMASQ_CLEANUP_UPSTREAM="$cleanup_upstream"
+	DNSMASQ_CLEANUP_OWNER="${2:-}"
+	DNSMASQ_CLEANUP_CONFLICT=0
 	DNSMASQ_CLEANUP_COUNT=0
 	DNSMASQ_CLEANUP_SECTION=""
 	config_load dhcp || return 1
 	config_foreach remember_first_dnsmasq dnsmasq
 	[ -n "$DNSMASQ_SECTION" ] || return 1
-	if [ "$DNSMASQ_COUNT" -ne 1 ]; then
-		if [ -z "$cleanup_upstream" ]; then
-			log_error "dnsmasq-upstream mode requires exactly one dnsmasq instance; found ${DNSMASQ_COUNT}"
-			return 1
-		fi
-		if [ "$DNSMASQ_CLEANUP_COUNT" -ne 1 ]; then
+	if [ -n "$cleanup_upstream" ]; then
+		if [ "$DNSMASQ_CLEANUP_CONFLICT" != 0 ] || [ "$DNSMASQ_CLEANUP_COUNT" -gt 1 ]; then
 			log_error "Unable to uniquely locate the managed dnsmasq upstream; found ${DNSMASQ_CLEANUP_COUNT} matching instances"
 			return 1
 		fi
+		# Zero matches means the owned instance was removed or a previous
+		# attempt already committed the restoration. Only reload in that case.
 		DNSMASQ_SECTION="$DNSMASQ_CLEANUP_SECTION"
+	elif [ "$DNSMASQ_COUNT" -ne 1 ]; then
+		log_error "dnsmasq-upstream mode requires exactly one dnsmasq instance; found ${DNSMASQ_COUNT}"
+		return 1
 	fi
 	DNSMASQ_UCI="dhcp.${DNSMASQ_SECTION}"
 }
@@ -3766,10 +3939,10 @@ remove_managed_dnsmasq_upstream() {
 	[ "$DNSMASQ_CLEANUP_FOUND" = 1 ] || return 0
 	config_get length "$DNSMASQ_SECTION" server_LENGTH 0
 	if [ "$length" -gt 0 ]; then
-		uci -q del_list "${DNSMASQ_UCI}.server=${upstream}"
+		dns_uci del_list "${DNSMASQ_UCI}.server=${upstream}"
 	else
 		config_get value "$DNSMASQ_SECTION" server
-		[ "$value" = "$upstream" ] && uci -q delete "${DNSMASQ_UCI}.server"
+		[ "$value" = "$upstream" ] && dns_uci delete "${DNSMASQ_UCI}.server"
 	fi
 }
 
@@ -3790,53 +3963,59 @@ dnsmasq_restored_state_matches() {
 	fi
 }
 
-clear_dnsmasq_recovery_marker() {
-	local option
-	if ! uci -q delete \
-	   "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_UPSTREAM}"; then
-		uci -q revert "$PLUGIN_CONFIG" >/dev/null 2>&1 || true
-		return 1
-	fi
+delete_dnsmasq_marker() {
+	local option section="${PLUGIN_CONFIG}.${PLUGIN_SECTION}"
+	dns_uci delete "${section}.${MANAGED_DNSMASQ_UPSTREAM}" || return 1
 	for option in "$MANAGED_DNSMASQ_NORESOLV_PRESENT" \
-		"$MANAGED_DNSMASQ_NORESOLV_VALUE"; do
-		if uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${option}" \
-		   >/dev/null 2>&1; then
-			uci -q delete "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${option}" || {
-				uci -q revert "$PLUGIN_CONFIG" >/dev/null 2>&1 || true
-				return 1
-			}
+		"$MANAGED_DNSMASQ_NORESOLV_VALUE" "$MANAGED_DNSMASQ_OWNER"; do
+		if dns_uci get "${section}.${option}" >/dev/null 2>&1; then
+			dns_uci delete "${section}.${option}" || return 1
 		fi
 	done
-	if ! uci -q commit "$PLUGIN_CONFIG"; then
-		uci -q revert "$PLUGIN_CONFIG" >/dev/null 2>&1 || true
-		return 1
+}
+
+clear_dnsmasq_recovery_marker() {
+	dns_edit_config "$PLUGIN_CONFIG" "$1" delete_dnsmasq_marker &&
+		refresh_managed_config_snapshot
+}
+
+restore_dnsmasq_config() {
+	local upstream="$1" previous_present="$2" previous_value="$3" owner="$4"
+	remove_managed_dnsmasq_upstream "$upstream" || return 1
+	if [ -n "$owner" ]; then
+		[ "$(dns_uci get "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}")" = "$owner" ] &&
+			dns_uci delete "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}" || return 1
 	fi
-	refresh_managed_config_snapshot
+	if [ "$previous_present" = 1 ]; then
+		dns_uci set "${DNSMASQ_UCI}.noresolv=${previous_value}" || return 1
+	elif dns_uci get "${DNSMASQ_UCI}.noresolv" >/dev/null 2>&1; then
+		dns_uci delete "${DNSMASQ_UCI}.noresolv" || return 1
+	fi
 }
 
 clear_managed_dnsmasq_upstream() {
-	local managed_port upstream previous_present previous_value=""
+	local managed_port upstream previous_present previous_value="" owner=""
+	local plugin_revision dhcp_revision section="${PLUGIN_CONFIG}.${PLUGIN_SECTION}"
 	uci_guard_no_delta "$PLUGIN_CONFIG" || return 1
-	managed_port="$(uci -q get \
-		"${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_UPSTREAM}")"
+	managed_port="$(uci -q get "${section}.${MANAGED_DNSMASQ_UPSTREAM}")" || managed_port=""
 	[ -n "$managed_port" ] || return 0
 	is_valid_port "$managed_port" || {
 		log_error "Invalid managed dnsmasq upstream port '${managed_port}'"
 		return 1
 	}
+	plugin_revision="$(dns_config_revision "$PLUGIN_CONFIG")" || return 1
+	[ "$(uci -q get "${section}.${MANAGED_DNSMASQ_UPSTREAM}")" = "$managed_port" ] || return 1
+	dhcp_revision="$(dns_config_revision dhcp)" || return 1
+	owner="$(uci -q get "${section}.${MANAGED_DNSMASQ_OWNER}")" || owner=""
 	upstream="127.0.0.1#${managed_port}"
-	load_dnsmasq_section "$upstream" || return 1
-	if ! previous_present="$(uci -q get \
-	   "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_NORESOLV_PRESENT}")"; then
-		# Installations created before this state was recorded can only retain the
-		# former cleanup behavior.  New takeovers always publish the exact state.
+	load_dnsmasq_section "$upstream" "$owner" || return 1
+	# Pre-token installations can be identified only by a unique upstream.
+	previous_present="$(uci -q get "${section}.${MANAGED_DNSMASQ_NORESOLV_PRESENT}")" ||
 		previous_present=0
-	fi
 	case "$previous_present" in
 		0) ;;
 		1)
-			previous_value="$(uci -q get \
-				"${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_NORESOLV_VALUE}")" || {
+			previous_value="$(uci -q get "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}")" || {
 				log_error "Managed dnsmasq noresolv state is incomplete"
 				return 1
 			}
@@ -3846,90 +4025,74 @@ clear_managed_dnsmasq_upstream() {
 			return 1
 			;;
 	esac
-	uci_guard_no_delta dhcp || return 1
-	remove_managed_dnsmasq_upstream "$upstream" || return 1
-	if [ "$previous_present" = 1 ]; then
-		uci -q set "${DNSMASQ_UCI}.noresolv=${previous_value}" || {
-			uci -q revert dhcp >/dev/null 2>&1 || true
-			return 1
-		}
-	else
-		uci -q delete "${DNSMASQ_UCI}.noresolv" >/dev/null 2>&1 || true
+	dns_revision_matches "$PLUGIN_CONFIG" "$plugin_revision" || return 1
+	if [ -n "$DNSMASQ_SECTION" ]; then
+		dns_edit_config dhcp "$dhcp_revision" restore_dnsmasq_config \
+			"$upstream" "$previous_present" "$previous_value" "$owner" || return 1
+		dhcp_revision="$DNS_APPLIED_REVISION"
 	fi
-	uci -q commit dhcp || {
-		uci -q revert dhcp >/dev/null 2>&1 || true
-		return 1
-	}
 	memory_durability_barrier || return 1
-	dnsmasq_restored_state_matches "$upstream" "$previous_present" \
-		"$previous_value" || return 1
+	dns_revision_matches dhcp "$dhcp_revision" || return 1
+	if [ -n "$DNSMASQ_SECTION" ]; then
+		dnsmasq_restored_state_matches "$upstream" "$previous_present" \
+			"$previous_value" || return 1
+	fi
 	reload_service_if_present /etc/init.d/dnsmasq restart || return 1
-	clear_dnsmasq_recovery_marker
+	dns_revision_matches dhcp "$dhcp_revision" || return 1
+	clear_dnsmasq_recovery_marker "$plugin_revision"
 }
 
-rollback_new_dnsmasq_upstream() {
-	local previous_present="$1" previous_value="$2"
-	local upstream="127.0.0.1#${dns_port}"
-	config_load dhcp || return 1
-	remove_managed_dnsmasq_upstream "$upstream" || return 1
-	if [ "$previous_present" = 1 ]; then
-		uci -q set "${DNSMASQ_UCI}.noresolv=${previous_value}" >/dev/null 2>&1 || {
-			uci -q revert dhcp >/dev/null 2>&1 || true
-			return 1
-		}
-	else
-		uci -q delete "${DNSMASQ_UCI}.noresolv" >/dev/null 2>&1 || true
+write_dnsmasq_marker() {
+	local section="${PLUGIN_CONFIG}.${PLUGIN_SECTION}"
+	dns_uci set "${section}.${MANAGED_DNSMASQ_UPSTREAM}=${dns_port}" &&
+		dns_uci set "${section}.${MANAGED_DNSMASQ_OWNER}=$1" &&
+		dns_uci set "${section}.${MANAGED_DNSMASQ_NORESOLV_PRESENT}=$2" || return 1
+	if [ "$2" = 1 ]; then
+		dns_uci set "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}=$3" || return 1
+	elif dns_uci get "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}" >/dev/null 2>&1; then
+		dns_uci delete "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}" || return 1
 	fi
-	if ! uci -q commit dhcp >/dev/null 2>&1; then
-		uci -q revert dhcp >/dev/null 2>&1 || true
+}
+
+write_dnsmasq_upstream() {
+	local upstream="$1" owner="$2"
+	if dns_uci get "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}" >/dev/null 2>&1; then
 		return 1
 	fi
-	memory_durability_barrier || return 1
-	dnsmasq_restored_state_matches "$upstream" "$previous_present" \
-		"$previous_value" || return 1
-	reload_service_if_present /etc/init.d/dnsmasq restart >/dev/null 2>&1 || return 1
-	clear_dnsmasq_recovery_marker
+	dns_uci add_list "${DNSMASQ_UCI}.server=${upstream}" &&
+		dns_uci set "${DNSMASQ_UCI}.noresolv=1" &&
+		dns_uci set "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}=$owner"
 }
 
 set_dnsmasq_upstream() {
 	local upstream="127.0.0.1#${dns_port}" previous_present=0 previous_value=""
+	local plugin_revision dhcp_revision owner
+	dhcp_revision="$(dns_config_revision dhcp)" || return 1
+	plugin_revision="$(dns_config_revision "$PLUGIN_CONFIG")" || return 1
 	load_dnsmasq_section || return 1
 	dnsmasq_takeover_is_safe || return 1
-	# A default CLI delta belongs to its author, not this DNS transaction.
-	uci_guard_no_delta dhcp && uci_guard_no_delta "$PLUGIN_CONFIG" || return 1
 	if previous_value="$(uci -q get "${DNSMASQ_UCI}.noresolv")"; then
 		previous_present=1
 	fi
-	# Make the rollback marker durable before DHCP can publish the takeover.
-	if ! uci -q set \
-	   "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_UPSTREAM}=${dns_port}" ||
-	   ! uci -q set \
-	   "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_NORESOLV_PRESENT}=${previous_present}"; then
-		rollback_new_dnsmasq_upstream "$previous_present" "$previous_value"
+	# Couple the restoration record to the actual instance, including anonymous
+	# dnsmasq sections whose generated UCI names can change on reorder.
+	read -r owner </proc/sys/kernel/random/uuid && [ -n "$owner" ] || return 1
+	dns_edit_config "$PLUGIN_CONFIG" "$plugin_revision" write_dnsmasq_marker \
+		"$owner" "$previous_present" "$previous_value" || return 1
+	plugin_revision="$DNS_APPLIED_REVISION"
+	# Publish DHCP only after the rollback marker is durable. A pre-publication
+	# failure has no DHCP changes to revert.
+	if ! refresh_managed_config_snapshot || ! memory_durability_barrier ||
+	   ! dns_revision_matches "$PLUGIN_CONFIG" "$plugin_revision" ||
+	   ! dns_edit_config dhcp "$dhcp_revision" write_dnsmasq_upstream "$upstream" "$owner"; then
+		clear_dnsmasq_recovery_marker "$plugin_revision" || true
 		return 1
 	fi
-	if [ "$previous_present" = 1 ]; then
-		uci -q set \
-			"${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_NORESOLV_VALUE}=${previous_value}" || {
-			rollback_new_dnsmasq_upstream "$previous_present" "$previous_value"
-			return 1
-		}
-	else
-		uci -q delete \
-			"${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_NORESOLV_VALUE}" \
-			>/dev/null 2>&1 || true
-	fi
-	if ! uci -q commit "$PLUGIN_CONFIG" ||
-	   ! refresh_managed_config_snapshot ||
-	   ! memory_durability_barrier; then
-		rollback_new_dnsmasq_upstream "$previous_present" "$previous_value"
-		return 1
-	fi
-	if ! uci -q add_list "${DNSMASQ_UCI}.server=${upstream}" ||
-	   ! uci -q set "${DNSMASQ_UCI}.noresolv=1" ||
-	   ! uci -q commit dhcp ||
-	   ! reload_service_if_present /etc/init.d/dnsmasq restart; then
-		rollback_new_dnsmasq_upstream "$previous_present" "$previous_value"
+	dhcp_revision="$DNS_APPLIED_REVISION"
+	if ! reload_service_if_present /etc/init.d/dnsmasq restart ||
+	   ! dns_revision_matches dhcp "$dhcp_revision" ||
+	   ! dns_revision_matches "$PLUGIN_CONFIG" "$plugin_revision"; then
+		clear_managed_dnsmasq_upstream || true
 		return 1
 	fi
 }
@@ -3944,7 +4107,7 @@ inspect_active_server() {
 }
 
 dnsmasq_integration_matches() (
-	local noresolv
+	local noresolv owner current_owner
 	EXPECTED_UPSTREAM="127.0.0.1#${dns_port}"
 	EXPECTED_UPSTREAM_COUNT=0
 	UNEXPECTED_GENERIC_SERVER=0
@@ -3952,70 +4115,75 @@ dnsmasq_integration_matches() (
 		"${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_UPSTREAM}")" = \
 		"$dns_port" ] || return 1
 	load_dnsmasq_section || return 1
+	owner="$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_OWNER}")" || owner=""
+	if [ -n "$owner" ]; then
+		config_get current_owner "$DNSMASQ_SECTION" "$DNSMASQ_OWNER_OPTION"
+		[ "$owner" = "$current_owner" ] || return 1
+	fi
 	config_get noresolv "$DNSMASQ_SECTION" noresolv
 	[ "$noresolv" = 1 ] || return 1
 	dnsmasq_server_foreach "$DNSMASQ_SECTION" inspect_active_server || return 1
 	[ "$EXPECTED_UPSTREAM_COUNT" = 1 ] && [ "$UNEXPECTED_GENERIC_SERVER" = 0 ]
 )
 
-set_firewall_redirect() {
-	local section="firewall.${FIREWALL_SECTION}" owner family=ipv4 existed=0
-	if uci -q get "$section" >/dev/null 2>&1; then
-		owner="$(uci -q get "${section}.${FIREWALL_OWNER_OPTION}")"
+write_firewall_redirect() {
+	local section="firewall.${FIREWALL_SECTION}" owner family="$1"
+	if dns_uci get "$section" >/dev/null 2>&1; then
+		owner="$(dns_uci get "${section}.${FIREWALL_OWNER_OPTION}")" || owner=""
 		if [ "$owner" != "$FIREWALL_OWNER_VALUE" ]; then
 			log_error "Refusing to overwrite the existing firewall.${FIREWALL_SECTION} section"
 			return 1
 		fi
-		existed=1
+		dns_uci delete "$section" || return 1
 	fi
-	uci_guard_no_delta firewall || return 1
-	# Redirect IPv6 only when the supervised core actually owns an IPv6 DNS
-	# socket; otherwise leave IPv6 port 53 with dnsmasq instead of black-holing it.
+	dns_uci set "${section}=redirect" &&
+		dns_uci set "${section}.${FIREWALL_OWNER_OPTION}=${FIREWALL_OWNER_VALUE}" &&
+		dns_uci set "${section}.src=lan" &&
+		dns_uci set "${section}.proto=tcp udp" &&
+		dns_uci set "${section}.src_dport=53" &&
+		dns_uci set "${section}.dest_port=${dns_port}" &&
+		dns_uci set "${section}.target=DNAT" &&
+		dns_uci set "${section}.family=${family}" &&
+		dns_uci set "${section}.reflection=0"
+}
+
+set_firewall_redirect() {
+	local revision family=ipv4
+	revision="$(dns_config_revision firewall)" || return 1
+	# Keep IPv6 with dnsmasq unless the supervised core owns its socket.
 	dns_ipv6_listening && family=any
-	if ! {
-		{ [ "$existed" != 1 ] || uci -q delete "$section"; } &&
-			uci -q set "${section}=redirect" &&
-			uci -q set "${section}.${FIREWALL_OWNER_OPTION}=${FIREWALL_OWNER_VALUE}" &&
-			uci -q set "${section}.src=lan" &&
-			uci -q set "${section}.proto=tcp udp" &&
-			uci -q set "${section}.src_dport=53" &&
-			uci -q set "${section}.dest_port=${dns_port}" &&
-			uci -q set "${section}.target=DNAT" &&
-			uci -q set "${section}.family=${family}" &&
-			uci -q set "${section}.reflection=0"
-	}; then
-		uci -q revert firewall >/dev/null 2>&1 || true
-		return 1
+	dns_edit_config firewall "$revision" write_firewall_redirect "$family" || return 1
+	revision="$DNS_APPLIED_REVISION"
+	reload_service_if_present /etc/init.d/firewall reload &&
+		dns_revision_matches firewall "$revision"
+}
+
+withdraw_firewall_rule() {
+	local section="firewall.${FIREWALL_SECTION}"
+	[ "$(dns_uci get "${section}.${FIREWALL_OWNER_OPTION}")" = "$FIREWALL_OWNER_VALUE" ] || return 1
+	if [ "$1" = disable ]; then
+		dns_uci set "${section}.enabled=0"
+	else
+		[ "$(dns_uci get "${section}.enabled")" = 0 ] && dns_uci delete "$section"
 	fi
-	uci -q commit firewall || {
-		uci -q revert firewall >/dev/null 2>&1 || true
-		return 1
-	}
-	reload_service_if_present /etc/init.d/firewall reload
 }
 
 clear_firewall_redirect() {
-	local section="firewall.${FIREWALL_SECTION}" owner
-	# An absolute UCI package path reads committed state without CLI deltas.
-	# Pending deletion/renaming must not hide ownership and authorize core stop.
+	local section="firewall.${FIREWALL_SECTION}" owner revision
+	# Do not let a pending deletion hide committed ownership. Unrelated edits
+	# can remain pending when there is no plugin rule to remove.
 	owner="$(uci -q get "${UCI_CONFIG_DIRECTORY}/${section}.${FIREWALL_OWNER_OPTION}")" || {
-		# Only a readable, valid package can prove that ownership is absent.
 		uci -q export "${UCI_CONFIG_DIRECTORY}/firewall" >/dev/null 2>&1 || return 1
 		return 0
 	}
 	[ "$owner" = "$FIREWALL_OWNER_VALUE" ] || return 0
-	uci_guard_no_delta firewall || return 1
-	# Keep the disabled owned stanza until the live rules have been reloaded.
-	# A failed reload or interruption can then retry without a separate marker.
-	if ! uci -q set "${section}.enabled=0" || ! uci -q commit firewall; then
-		uci -q revert firewall >/dev/null 2>&1 || true
-		return 1
-	fi
+	revision="$(dns_config_revision firewall)" || return 1
+	dns_edit_config firewall "$revision" withdraw_firewall_rule disable || return 1
+	revision="$DNS_APPLIED_REVISION"
+	# Keep the disabled stanza until reload succeeds. Compare the same revision
+	# again before deletion so a concurrent replacement survives.
 	reload_service_if_present /etc/init.d/firewall reload || return 1
-	if ! uci -q delete "$section" || ! uci -q commit firewall; then
-		uci -q revert firewall >/dev/null 2>&1 || true
-		return 1
-	fi
+	dns_edit_config firewall "$revision" withdraw_firewall_rule delete
 }
 
 firewall_integration_matches() (
@@ -4230,7 +4398,7 @@ overview_status() (
 
 start_official_core() {
 	validate_work_dir_mount_dependency "$work_dir" || return 1
-	validate_dedicated_work_dir "$work_dir" || return 1
+	validate_dedicated_work_dir "$work_dir" recover || return 1
 	"$OFFICIAL_SERVICE" start >/dev/null 2>&1
 }
 
@@ -4249,13 +4417,32 @@ official_pid() {
 }
 
 official_memory_data_mount_visible() {
-	local pid jail_data
+	local pid jail_data supervisor="${1:-}"
 	[ "$MEMORY_ACTIVE" = 1 ] || return 0
 	[ -n "$OFFICIAL_SOCKET_PIDS" ] || return 1
 	for pid in $OFFICIAL_SOCKET_PIDS; do
 		jail_data="/proc/${pid}/root${MEMORY_BACKING_WORK_DIR}/data"
-		[ -d "$jail_data" ] && [ ! -L "$jail_data" ] &&
-			[ "$jail_data" -ef "$MEMORY_DATA_DIR" ] || return 1
+		[ -d "$jail_data" ] && [ ! -L "$jail_data" ] || return 1
+		[ "$jail_data" -ef "$MEMORY_DATA_DIR" ] && continue
+		[ -n "$supervisor" ] || return 1
+		# Pin both directories and recheck the same supervised process before
+		# classifying a mismatch. Failed reads and disappearing PIDs are unknown.
+		if (
+			exec 7<"$jail_data" 8<"$MEMORY_DATA_DIR" || exit 1
+			[ -d /proc/self/fd/7 ] && [ -d /proc/self/fd/8 ] &&
+				[ ! /proc/self/fd/7 -ef /proc/self/fd/8 ] || exit 1
+			[ "$(official_pid)" = "$supervisor" ] &&
+				pid_is_supervised_descendant "$pid" "$supervisor" || exit 1
+			case "$(readlink "/proc/$pid/exe" 2>/dev/null)" in
+				"$CORE_BINARY"|"$CORE_BINARY (deleted)") ;;
+				*) exit 1 ;;
+			esac
+			[ "$jail_data" -ef /proc/self/fd/7 ] &&
+				[ "$MEMORY_DATA_DIR" -ef /proc/self/fd/8 ]
+		); then
+			return 2
+		fi
+		return 1
 	done
 	return 0
 }
@@ -4308,11 +4495,9 @@ socket_inodes() {
 	' -- "$@"
 }
 
-official_socket_snapshot() {
-	local supervisor pid executable result
+official_core_pids() {
+	local supervisor="$1" pid executable
 	OFFICIAL_SOCKET_PIDS=""
-	OFFICIAL_SOCKET_INODES=" "
-	supervisor="$(official_pid)"
 	case "$supervisor" in ""|*[!0-9]*) return 1 ;; esac
 	# With procd_add_jail(), ubus reports the outer ujail PID.  Accept only an
 	# AdGuardHome process whose ancestor chain reaches that exact supervisor.
@@ -4326,7 +4511,14 @@ official_socket_snapshot() {
 		[ -d "/proc/${pid}/fd" ] || continue
 		OFFICIAL_SOCKET_PIDS="${OFFICIAL_SOCKET_PIDS} ${pid}"
 	done
-	[ -n "$OFFICIAL_SOCKET_PIDS" ] || return 1
+	[ -n "$OFFICIAL_SOCKET_PIDS" ]
+}
+
+official_socket_snapshot() {
+	local supervisor result
+	OFFICIAL_SOCKET_INODES=" "
+	supervisor="$(official_pid)"
+	official_core_pids "$supervisor" || return 1
 	# shellcheck disable=SC2086
 	result="$(socket_inodes $OFFICIAL_SOCKET_PIDS)" || return 1
 	case "$result" in "0100007F "*|"7F000001 "*) ;; *) return 1 ;; esac
@@ -4982,12 +5174,13 @@ yaml_job_lock_fd_valid() {
 
 write_yaml_job_state() {
 	local token="$1" state="$2" target temporary
+	case "$JOB_KIND" in yaml|settings|writeback) ;; *) return 1 ;; esac
 	yaml_job_token_valid "$token" || return 1
 	yaml_job_runtime_is_private || return 1
 	target="${YAML_JOB_RUNTIME_DIR}/${token}"
 	[ -f "$target" ] && [ ! -L "$target" ] || return 1
 	temporary="$(mktemp "${YAML_JOB_RUNTIME_DIR}/.${token}.XXXXXX")" || return 1
-	if ! printf '%s\n' "$state" >"$temporary" ||
+	if ! printf '%s:%s\n' "$state" "$JOB_KIND" >"$temporary" ||
 	   ! chown 0:0 "$temporary" || ! chmod 0600 "$temporary" ||
 	   ! yaml_job_file_is_private "$temporary" ||
 	   ! mv -f "$temporary" "$target" ||
@@ -5001,7 +5194,7 @@ yaml_job_pending_matches() {
 	local token="$1" expected_hash="$2" candidate_hash="$3"
 	local target="${YAML_JOB_RUNTIME_DIR}/${token}"
 	yaml_job_file_is_private "$target" || return 1
-	grep -Fqx "pending:${expected_hash}:${candidate_hash}" "$target"
+	grep -Fqx "pending:${expected_hash}:${candidate_hash}:${JOB_KIND}" "$target"
 }
 
 prepare_job_descriptors() {
@@ -5035,6 +5228,7 @@ cleanup_yaml_job_stage() {
 }
 
 yaml_update_job_locked() {
+	local JOB_KIND=yaml
 	local expected_hash="$1" candidate_hash="$2" stage="$3" inherited_fd="$4"
 	local token="$5" final_hash restarted=0 update_rc=0 terminal=indeterminate
 	local YAML_UPDATE_RECOVERY="" reason=""
@@ -5080,6 +5274,7 @@ yaml_update_job_locked() {
 }
 
 yaml_update_job() {
+	local JOB_KIND=yaml
 	local expected_hash="$1" candidate_hash="$2" stage="$3" inherited_fd="$4"
 	local job_lock_fd="$5" token="$6"
 	yaml_job_hash_valid "$expected_hash" || exit 1
@@ -5189,17 +5384,12 @@ memory_reactivate_after_deactivation_failure() {
 	local backing="${1%/}"
 	[ -n "$backing" ] || return 1
 	official_running && return 1
-	MEMORY_STATE_VALIDATED=0
-	MEMORY_MOUNTS_SUSPENDED=1
-	memory_activate_data_bindings "$backing" || return 1
-	if ! memory_write_state "$backing" 1; then
-		MEMORY_STATE_VALIDATED=0
-		memory_suspend_data_bindings "$backing" >/dev/null 2>&1 || true
-		return 1
-	fi
-	MEMORY_ACTIVE=1
-	MEMORY_BACKING_WORK_DIR="$backing"
-	memory_active_tree_valid "$backing"
+	# Only the two bind mounts changed. Restore the exact recorded inodes,
+	# without allocating a temporary watchdog marker or rewriting v4 state.
+	memory_private_state_file "$MEMORY_STATE_FILE" &&
+		tree_is_mount_free "$MEMORY_RUNTIME_DIR" &&
+		tree_is_mount_free "$backing/data" &&
+		memory_restore_data_bindings_after_suspend_failure "$backing"
 }
 
 memory_deactivate_locked() {
@@ -5214,16 +5404,19 @@ memory_deactivate_locked() {
 	# RAM data through the backing alias, then prune stale entries only after a
 	# complete copy; never replace the data root.
 	memory_copy_stopped_data_locked || return 1
+	memory_runtime_dir_valid || return 1
+	memory_private_state_file "$MEMORY_STATE_FILE" || return 1
+	[ ! -e "$MEMORY_STATE_FILE.retired" ] && [ ! -L "$MEMORY_STATE_FILE.retired" ] || return 1
 	memory_suspend_data_bindings "$old_backing" || return 1
-	if ! memory_restore_official_persistent_paths; then
+	# Same-directory rename needs no new tmpfs data block. A failed final
+	# scan can be resumed without replaying rsync over the durable copy.
+	if ! memory_restore_official_persistent_paths ||
+	   ! mv "$MEMORY_STATE_FILE" "$MEMORY_STATE_FILE.retired"; then
 		memory_reactivate_after_deactivation_failure "$old_backing" >/dev/null 2>&1 || true
 		return 1
 	fi
 	memory_remove_active_tree || return 1
-	memory_private_state_file "$MEMORY_STATE_FILE" || return 1
-	rm -f "$MEMORY_STATE_FILE" || return 1
-	memory_runtime_dir_valid || return 1
-	rmdir "$MEMORY_RUNTIME_DIR" || return 1
+	MEMORY_STATE_VALIDATED=0
 	MEMORY_ACTIVE=0
 	MEMORY_BACKING_WORK_DIR=""
 	previous_work_dir="$old_backing"
@@ -5357,16 +5550,34 @@ querylog_guard() (
 )
 
 querylog_check_running() {
-	# A pending UCI delta must not suspend pressure relief or direct deletion
-	# to an uncommitted path. Consult procd's running command in this case.
-	local work
-	work="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
-		jsonfilter -e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null |
-		awk '$0 == "--work-dir" && getline > 0 { print; exit }')"
-	[ -n "$work" ] || return 0
+	# A committed edit may still be waiting for reload, or its reload may
+	# have failed. Bind cleanup to one running instance and its actual jail.
+	local instance work supervisor pid root OFFICIAL_SOCKET_PIDS=""
+	instance="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
+		jsonfilter -e '@.adguardhome.instances[@.running=true].pid' \
+			-e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null |
+		awk -v core="$CORE_BINARY" '
+			NR == 1 { pid=$0; next }
+			NR == 2 && $0 != core { exit }
+			$0 == "--work-dir" && getline > 0 { path=$0; count++ }
+			END { if (pid ~ /^[1-9][0-9]*$/ && count == 1) print pid, path }
+		')"
+	[ -n "$instance" ] || return 0
+	supervisor="${instance%% *}"
+	work="${instance#* }"
 	validate_managed_work_dir_namespace "$work" || return 1
-	if [ "$work/data" -ef "$MEMORY_DATA_DIR" ]; then
-		querylog_guard ram "$work" "$MEMORY_BACKING_DATA_MOUNT"
+	validate_work_dir_mount_dependency "$work" || return 1
+	official_core_pids "$supervisor" || return 1
+	for pid in $OFFICIAL_SOCKET_PIDS; do
+		root="/proc/$pid/root$work"
+		[ "$root" -ef "$work" ] && [ "$root/data" -ef "$work/data" ] &&
+			[ "$root/AdGuardHome.yaml" -ef "$work/AdGuardHome.yaml" ] || return 1
+	done
+	if [ "${1:-}" = live ]; then
+		querylog_guard live "$work" "$pid"
+	elif [ "$work/data" -ef "$MEMORY_DATA_DIR" ]; then
+		memory_state_load light && [ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$work" ] &&
+			querylog_guard ram "$work" "$MEMORY_BACKING_DATA_MOUNT"
 	else
 		querylog_guard disk "$work"
 	fi
@@ -5374,14 +5585,15 @@ querylog_check_running() {
 
 querylog_before_writeback() {
 	local decision count
-	decision="$(querylog_guard save "$MEMORY_BACKING_WORK_DIR" "$2" "$3")" || return 1
+	decision="$(querylog_guard save "$MEMORY_BACKING_WORK_DIR" "$2" "$3" "${4:-}")" || return 1
 	[ -n "$decision" ] || return 0
+	[ "$decision" != verify-sparse ] || return 3
 	read -r QUERYLOG_SKIP_RELATIVE count <<-EOF
 	$decision
 	EOF
 	case "$QUERYLOG_SKIP_RELATIVE" in ""|/*|*[!A-Za-z0-9_./+@%:,=-]*) return 1 ;; esac
 	case "$count" in 1) ;; 2) QUERYLOG_SKIP_CURRENT=1 ;; *) return 1 ;; esac
-	log_error "Skipped query log write-back to preserve free disk space"
+	log_error "Continuing RAM write-back without refilling reclaimed query logs"
 }
 
 # Return 2 when RAM mode is no longer eligible for the requested live copy.
@@ -5415,6 +5627,7 @@ memory_writeback() {
 }
 
 memory_writeback_job_locked() {
+	local JOB_KIND=writeback
 	local expected_revision="$1" candidate_hash="$2" token="$3" calculated
 	local SETTINGS_CAS_GUARD=1 writeback_rc=0
 	yaml_job_hash_valid "$expected_revision" &&
@@ -5639,6 +5852,7 @@ settings_update_locked() {
 }
 
 settings_update_job_locked() {
+	local JOB_KIND=settings
 	local requested_enabled="$1" requested_work_dir="${2%/}" requested_verbose="$3"
 	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
 	local expected_revision="$7" token="$8" candidate_revision="$9"
@@ -5991,6 +6205,24 @@ monitor_terminate() {
 	exit 0
 }
 
+querylog_monitor() {
+	# A separate procd instance must never wait on rc.common, the integration
+	# lock, DNS reconciliation or rsync. Only inspect the live core's logs.
+	local failed=0
+	exec 1000>&-
+	trap monitor_terminate TERM INT
+	while :; do
+		if querylog_check_running live; then
+			failed=0
+		elif [ "$failed" = 0 ]; then
+			log_error "Unable to check live query log space"
+			failed=1
+		fi
+		sleep 15 &
+		wait $!
+	done
+}
+
 monitor_interval_locked() {
 	local MONITOR_SETTINGS_READY=0 MONITOR_SETTINGS_BUSY=0
 	# Return only this round's normalized scheduling value across run_locked's
@@ -5998,19 +6230,15 @@ monitor_interval_locked() {
 	# deadline; failed settings/RAM loading leaves this local flag unset.
 	ADGUARDHOME_LOG_SILENT=1 reconcile_core_locked >/dev/null || true
 	if [ "$MONITOR_SETTINGS_BUSY" = 1 ]; then
-		querylog_check_running || log_error "Unable to check live query log space"
 		printf 'busy\n'
 		return 0
 	fi
+	# The backing mount is also rsync's destination. Only touch it under
+	# the writer lock. The other instance protects the live volume.
 	if [ "$MONITOR_SETTINGS_READY" = 1 ] && [ "$service_enabled" = 1 ] &&
-	   [ -n "${config_file:-}" ]; then
-		if [ "$MEMORY_ACTIVE" = 1 ]; then
-			querylog_guard ram "$MEMORY_BACKING_WORK_DIR" "$MEMORY_BACKING_DATA_MOUNT" ||
-				log_error "Unable to check RAM query log space"
-		else
-			querylog_guard disk "$persistent_work_dir" ||
-				log_error "Unable to check query log space"
-		fi
+	   [ -n "${config_file:-}" ] && [ "$MEMORY_ACTIVE" = 1 ]; then
+		querylog_guard backing "$MEMORY_BACKING_WORK_DIR" "$MEMORY_BACKING_DATA_MOUNT" ||
+			log_error "Unable to check persistent query log space"
 	fi
 	if [ "$MONITOR_SETTINGS_READY" = 1 ] &&
 	   [ "$service_enabled" = 1 ] && [ "$memory_requested" = 1 ] &&
@@ -6088,13 +6316,16 @@ monitor_needed() {
 }
 
 declare_monitor_instance() {
-	procd_open_instance monitor
-	procd_set_param command "$initscript" monitor
-	procd_set_param stdout 1
-	procd_set_param stderr 1
-	procd_set_param respawn 3600 5 0
-	procd_set_param term_timeout 5
-	procd_close_instance
+	local command
+	for command in monitor querylog_monitor; do
+		procd_open_instance "$command"
+		procd_set_param command "$initscript" "$command"
+		procd_set_param stdout 1
+		procd_set_param stderr 1
+		procd_set_param respawn 3600 5 0
+		procd_set_param term_timeout 5
+		procd_close_instance
+	done
 }
 
 sync_monitor_instance() (
@@ -6125,6 +6356,10 @@ start_service() {
 	if [ -e /etc/uci-defaults/40_luci-AdGuardHome ] ||
 	   [ -L /etc/uci-defaults/40_luci-AdGuardHome ]; then
 		log_error "Configuration migration is incomplete; refusing to start the coordinator"
+		# APK still invokes default_postinst after a failed pre-upgrade. Returning
+		# to rc_procd here would submit an empty service, deleting the retained
+		# monitor and invoking fail_safe_locked against the live listener.
+		[ ! -e "$YAML_JOB_RUNTIME_DIR/install-incomplete" ] || exit 1
 		return 1
 	fi
 	if ! prepare_yaml_job_runtime; then

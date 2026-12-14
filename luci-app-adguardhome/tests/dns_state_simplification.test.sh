@@ -65,6 +65,8 @@ config_load() {
 config_get() {
 	local actual
 	case "$config_context:$2:$3" in
+		dhcp:cfg01411c:luci_adguardhome_owner) actual="${TEST_OWNER:-}" ;;
+		dhcp:cfgsecond:luci_adguardhome_owner) actual="" ;;
 		dhcp:cfg01411c:noresolv) actual="${TEST_NORESOLV:-}" ;;
 		dhcp:cfg01411c:server_LENGTH)
 			if [ -n "${TEST_SCALAR_SERVER:-}" ] || [ -z "${TEST_SERVERS:-}" ]; then actual=0; else actual=1; fi ;;
@@ -117,12 +119,30 @@ refresh_managed_config_snapshot() { printf 'snapshot\n' >>"$uci_log"; }
 memory_durability_barrier() { printf 'barrier\n' >>"$uci_log"; }
 reload_service_if_present() { printf 'reload:%s:%s\n' "$1" "$2" >>"$uci_log"; }
 dnsmasq_restored_state_matches() { :; }
+dns_config_revision() { printf 'fixture\n'; }
+dns_uci() { uci -q "$@"; }
+dns_edit_config() {
+	local package="$1"
+	shift 2
+	"$@" && uci -q commit "$package" || return 1
+	DNS_APPLIED_REVISION=fixture
+}
 
 uci() {
 	[ "${1:-}" != -q ] || shift
 	command="${1:-}"
 	shift || true
 	case "$command:$*" in
+		get:adguardhome.luci.managed_dnsmasq_owner)
+			[ -n "${TEST_MANAGED_OWNER:-}" ] || return 1
+			printf '%s\n' "$TEST_MANAGED_OWNER"; return 0 ;;
+		set:adguardhome.luci.managed_dnsmasq_owner=*) TEST_MANAGED_OWNER="${1#*=}" ;;
+		delete:adguardhome.luci.managed_dnsmasq_owner) unset TEST_MANAGED_OWNER ;;
+		get:dhcp.cfg01411c.luci_adguardhome_owner)
+			[ -n "${TEST_OWNER:-}" ] || return 1
+			printf '%s\n' "$TEST_OWNER"; return 0 ;;
+		set:dhcp.cfg01411c.luci_adguardhome_owner=*) TEST_OWNER="${1#*=}" ;;
+		delete:dhcp.cfg01411c.luci_adguardhome_owner) unset TEST_OWNER ;;
 		export:*) [ "$*" != "${TEST_UNREADABLE_PACKAGE:-}" ]; return ;;
 		changes:*)
 			[ "$*" != "${TEST_PENDING_PACKAGE:-}" ] || printf 'pending edit\n'

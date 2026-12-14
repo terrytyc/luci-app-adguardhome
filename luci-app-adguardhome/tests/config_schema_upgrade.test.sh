@@ -4,7 +4,7 @@ set -eu
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
 . "$script_dir/lib/function-body.sh"
-for name in check_core_config migrate_active_config; do
+for name in check_core_config prepare_stopped_migration migrate_active_config; do
 	eval "$(function_body "$init_file" "$name")"
 done
 test_tmp="$(mktemp -d)"
@@ -67,4 +67,32 @@ reject=0
 race=1
 if check_core_config; then exit 1; fi
 [ "$(cat "$config_file")" = concurrent ]
+# Moving a restored YAML may require both schema and managed-path changes.
+# Only a verified migration request (3) may enter the writable sandbox.
+eval "$(function_body "$init_file" sync_yaml_managed_fields_checked)"
+previous_work_dir=/etc/old
+work_dir="$test_tmp"
+validate_work_dir_mount_dependency() { :; }
+yaml_file_hash() { cat "$1"; }
+active_config_hash() { cat "$config_file"; }
+sync_yaml_workdir_pattern() { sed -i 's@/etc/old@/etc/new@g' "$1"; }
+check_core_config_file() {
+	case "$(cat "$1")" in
+		"old /etc/new") return 3 ;;
+		"current /etc/new") return 0 ;;
+		*) return 1 ;;
+	esac
+}
+normalize_installer_config() {
+	[ "$(cat "$1")" = 'old /etc/old' ] || return 1
+	printf 'current /etc/old\n' >"$1"
+	[ "$race" = 0 ] || printf 'concurrent\n' >"$config_file"
+}
+printf 'old /etc/old\n' >"$config_file"
+if sync_yaml_managed_fields_checked; then exit 1; fi
+[ "$(cat "$config_file")" = concurrent ]
+race=0
+printf 'old /etc/old\n' >"$config_file"
+sync_yaml_managed_fields_checked
+[ "$(cat "$config_file")" = 'current /etc/new' ]
 printf 'ok - startup schema migration preserves current, invalid and concurrent YAML\n'

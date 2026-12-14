@@ -635,6 +635,34 @@ async function testMemoryWriteback() {
 	}
 }
 
+function assertYamlLineNumbers(view, count) {
+	const { yamlLineNumbers: gutter, yamlEditorFrame: frame, yamlViewport: viewport, yamlEditor: editor } = view;
+	assert.equal(frame.children.length, 2);
+	assert.equal(frame.children[0], gutter);
+	assert.equal(frame.children[1], viewport);
+	assert.equal(viewport.children.length, 2);
+	assert.equal(viewport.children[0], view.yamlHighlight);
+	assert.equal(viewport.children[1], editor);
+	assert.equal(editor.tag, 'textarea');
+	assert.equal(editor.attrs.wrap, 'off', 'visual wrapping would break line numbering');
+	assert.equal(gutter.attrs['aria-hidden'], 'true');
+	assert.equal(gutter.hidden, false);
+	const width = frame.style['--adguardhome-yaml-gutter'];
+	assert.ok(width && width !== '0px', 'reserve space for visible line numbers');
+	assert.equal(view.yamlLineCount, count);
+	const numbers = gutter.textContent.split('\n');
+	const first = Number(numbers[0]);
+	assert.equal(first, view.yamlFirstLine);
+	assert.ok(first >= 1 && first + numbers.length - 1 <= count);
+	if (count <= 5000)
+		assert.equal(numbers.length, count);
+	else
+		assert.ok(numbers.length > 0 && numbers.length < count, 'limit the rendered line numbers for large drafts');
+	for (let index = 0; index < numbers.length; index++)
+		assert.equal(numbers[index], String(first + index), 'the gutter must contain consecutive line numbers only');
+	return { first, last: first + numbers.length - 1, width };
+}
+
 async function testYamlEditing() {
 	const state = loadOperation();
 	const modals = [], notifications = [], calls = [];
@@ -664,12 +692,7 @@ async function testYamlEditing() {
 		'the YAML overlay must not inherit theme textarea backgrounds');
 	assert.equal(view.yamlEditor.attrs.autocapitalize, 'none');
 	assert.equal(view.yamlEditor.attrs.autocorrect, 'off');
-	assert.equal(view.yamlEditorFrame.children.length, 3);
-	assert.equal(view.yamlEditorFrame.children[0], view.yamlLineNumbers);
-	assert.equal(view.yamlEditorFrame.children[1], view.yamlHighlight);
-	assert.equal(view.yamlEditorFrame.children[2], view.yamlEditor,
-		'the native textarea must share one editor frame with its line and highlight layers');
-	assert.equal(view.yamlLineNumbers.attrs['aria-hidden'], 'true');
+	assertYamlLineNumbers(view, 3);
 	assert.equal(view.yamlHighlight.attrs['aria-hidden'], 'true');
 	assert.equal(view.yamlLineNumbers.textContent, '1\n2\n3');
 	assert.match(view.yamlHighlight.innerHTML, /adguardhome-yaml-key[^>]*>dns</);
@@ -714,11 +737,22 @@ async function testYamlEditing() {
 	view.yamlEditor.attrs.scroll();
 	assert.equal(view.yamlLineNumbers.style.transform, 'translateY(-27px)');
 	assert.equal(view.yamlHighlight.style.transform, 'translate(-13px, -27px)');
-	const whitespace = ' \t'.repeat(32768);
+	view.yamlEditor.scrollLeft = 41;
+	view.yamlEditor.attrs.scroll();
+	assert.equal(view.yamlLineNumbers.style.transform, 'translateY(-27px)',
+		'horizontal scrolling must not move the gutter');
+	assert.equal(view.yamlHighlight.style.transform, 'translate(-41px, -27px)');
+	const whitespace = ' \t'.repeat(8192);
 	const highlightCases = [
 		[ whitespace, whitespace ],
 		[ whitespace + 'value', whitespace + '<span class="adguardhome-yaml-scalar">value</span>' ],
 		[ whitespace + '# note', whitespace + '<span class="adguardhome-yaml-comment"># note</span>' ],
+		[ whitespace + 'url  : https://example.test',
+			whitespace + '<span class="adguardhome-yaml-key">url</span>  : ' +
+			'<span class="adguardhome-yaml-scalar">https://example.test</span>' ],
+		[ '- key' + whitespace + ': true',
+			'- <span class="adguardhome-yaml-key">key</span>' + whitespace +
+			': <span class="adguardhome-yaml-literal">true</span>' ],
 	];
 	for (const separator of [ '\u2028', '\u2029' ]) {
 		for (const [ prefix, highlightedPrefix ] of [
@@ -758,9 +792,12 @@ async function testYamlEditing() {
 	view.flushAnimationFrames();
 	assert.equal(lineNumberWrites, 1, 'changing the line count must rebuild line numbers once');
 	assert.equal(view.draftStatus.hidden, false);
-	for (const content of [ '# ' + 'x'.repeat(128 * 1024),
-		'\n'.repeat(5000),
-		'\n'.repeat(512 * 1024) ]) {
+	for (const [ content, count ] of [
+		[ '# ' + 'x'.repeat(128 * 1024), 1 ],
+		[ 'x'.repeat(32769), 1 ],
+		[ '\n'.repeat(5000), 5001 ],
+		[ '\n'.repeat(512 * 1024), 512 * 1024 + 1 ],
+	]) {
 		view.yamlEditor.value = content;
 		view.yamlEditor.selectionStart = content.length;
 		view.yamlEditor.scrollTop = 210;
@@ -780,10 +817,9 @@ async function testYamlEditing() {
 		assert.equal(view.saveButton.disabled, false, 'plain presentation must retain save and validation');
 		assert.equal(view.hasDraft(), true);
 		assert.equal(view.beforeUnloadListenerCount(), 1);
-		assert.equal(view.yamlLineNumbers.textContent, '',
-			'plain mode must not build a line-number string');
-		assert.equal(view.yamlEditorFrame.style['--adguardhome-yaml-gutter'], '0px',
-			'plain mode must not reserve an empty line-number gutter');
+		const { first, last } = assertYamlLineNumbers(view, count);
+		assert.equal(first, 1);
+		assert.ok(last <= 128, 'a detached editor must render a bounded initial gutter');
 		view.yamlEditor.selectionStart = 0;
 		view.updateActiveYamlLine();
 		assert.equal(view.activeYamlLine, 0, 'plain mode must not access nonexistent highlight children');
@@ -794,7 +830,7 @@ async function testYamlEditing() {
 	assert.equal(view.yamlEditorFrame.classList.contains('adguardhome-yaml-plain'), false);
 	assert.equal(view.highlightNotice.hidden, true);
 	assert.equal(view.yamlLineNumbers.textContent, '1\n2',
-		'shrinking a draft must restore line numbers');
+		'shrinking a draft must replace the virtual range with all remaining line numbers');
 	assert.match(view.yamlHighlight.innerHTML, /adguardhome-yaml-comment/);
 	await view.handleReload();
 	assert.equal(modals.at(-1).title, 'Discard unsaved changes?');
@@ -803,6 +839,7 @@ async function testYamlEditing() {
 	assert.equal(view.yamlEditor.value, '# draft\n', 'Cancel preserves draft text');
 	await modals.at(-1).children[1].children.at(-1).attrs.click();
 	assert.equal(view.yamlEditor.value, active);
+	assertYamlLineNumbers(view, 3);
 	assert.equal(view.draftStatus.hidden, true);
 	assert.equal(view.beforeUnloadListenerCount(), 0, 'successful reload removes the leave warning');
 	assert.equal(view.editorNotice.hidden, true);
@@ -811,6 +848,7 @@ async function testYamlEditing() {
 	assert.equal(modals.length, modalCount, 'loading a template is an ordinary editor action');
 	assert.doesNotMatch(view.resetButton.attrs.class, /negative/);
 	assert.equal(view.yamlEditor.value, template);
+	assertYamlLineNumbers(view, 4);
 	assert.equal(view.draftStatus.hidden, false);
 	assert.equal(view.beforeUnloadListenerCount(), 1, 'loading a template creates a protected draft');
 	assert.equal(calls.filter(call => call === 'save').length, 0, 'template loading must not apply');
@@ -847,6 +885,8 @@ async function testYamlEditing() {
 	view.yamlEditor.value = active;
 	view.yamlEditor.attrs.input();
 	assert.equal(view.beforeUnloadListenerCount(), 0, 'undoing all edits removes the leave warning immediately');
+	view.flushAnimationFrames();
+	assertYamlLineNumbers(view, 3);
 	const leaveClean = new Event('beforeunload', { cancelable: true });
 	view.dispatchWindowEvent(leaveClean);
 	assert.equal(leaveClean.defaultPrevented, false);
@@ -860,6 +900,7 @@ async function testYamlEditing() {
 	view.yamlEditor.attrs.input();
 	assert.equal(view.pendingAnimationFrames(), 1);
 	const obsoleteHighlight = view.yamlHighlight.innerHTML;
+	const obsoleteNumbers = view.yamlLineNumbers.textContent;
 	state.dispatch('pagehide');
 	const leaveInactive = new Event('beforeunload', { cancelable: true });
 	view.dispatchWindowEvent(leaveInactive);
@@ -869,6 +910,8 @@ async function testYamlEditing() {
 	view.flushAnimationFrames();
 	assert.equal(view.yamlHighlight.innerHTML, obsoleteHighlight,
 		'a queued editor redraw must not update an inactive page');
+	assert.equal(view.yamlLineNumbers.textContent, obsoleteNumbers,
+		'a queued editor redraw must not renumber an inactive page');
 
 	failRead = false;
 	for (let i = 0; i < 32; i++) {
@@ -902,31 +945,22 @@ async function testYamlModes() {
 	const view = loadView('yaml', state.operation, { createHandlerFn: () => () => {} }, {
 		get_yaml: () => ({ content: 'key: value\n', sha256: 'a'.repeat(64) }),
 	});
-	const media = new EventTarget();
 	const browser = view.browserWindow;
-	browser.matchMedia = () => media;
-	browser.navigator = { maxTouchPoints: 5 };
-	media.matches = false;
-	view.render(await view.load());
-	assert.equal(view.yamlPlainText, true, 'a wide touch tablet must still use native text');
-	assert.equal(view.yamlLineNumbers.hidden, true);
-	assert.equal(view.yamlLineNumbers.textContent, '');
-	assert.equal(view.yamlEditor.style.fontSize, '16px');
-	assert.equal(view.highlightNotice.hidden, true, 'mobile text must not show a large-file warning');
-	browser.navigator.maxTouchPoints = 0;
-	media.matches = true;
-	const root = view.render(await view.load());
-	assert.equal(view.yamlPlainText, true, 'a narrow viewport must disable line numbers');
-	media.matches = false;
-	media.dispatchEvent(new Event('change'));
-	view.flushAnimationFrames();
-	assert.equal(view.yamlPlainText, false);
-	assert.equal(view.yamlLineNumbers.hidden, false);
+	let root;
+	for (const [ innerWidth, maxTouchPoints ] of [ [ 390, 5 ], [ 1024, 5 ], [ 390, 0 ], [ 1440, 0 ] ]) {
+		Object.assign(browser, { innerWidth, navigator: { maxTouchPoints } });
+		root = view.render(await view.load());
+		assert.equal(view.yamlPlainText, false, 'both touch and desktop editors start with syntax highlighting');
+		assert.equal(view.highlightNotice.hidden, true);
+		assert.match(view.yamlHighlight.innerHTML, /adguardhome-yaml-key[^>]*>key</);
+		assertYamlLineNumbers(view, 2);
+	}
 
 	const editor = view.yamlEditor;
 	const lines = Array.from({ length: 5000 }, (_, i) => 'key' + i + ': true');
 	editor.value = lines.join('\n');
 	view.refreshYamlEditor();
+	assertYamlLineNumbers(view, 5000);
 	const layer = view.yamlHighlight;
 	const changed = [];
 	const active = new Set([ 0 ]);
@@ -974,7 +1008,8 @@ async function testYamlModes() {
 	view.dispatchWindowEvent(new Event('resize'));
 	view.flushAnimationFrames();
 	assert.equal(view.yamlPlainText, true);
-	assert.equal(view.yamlLineNumbers.hidden, true);
+	assertYamlLineNumbers(view, 5000);
+	assert.equal(view.yamlLineNumbers.style.transform, 'translateY(-120px)');
 	assert.equal(editor, view.yamlEditor);
 	assert.equal(editor.value, lines.join('\n'));
 	assert.equal(editor.value.slice(editor.selectionStart, editor.selectionEnd), '示例');
@@ -984,8 +1019,65 @@ async function testYamlModes() {
 	assert.equal(view.hasDraft(), true);
 }
 
+async function testYamlVirtualLineNumbers() {
+	const state = loadOperation();
+	const view = loadView('yaml', state.operation, { createHandlerFn: () => () => {} }, {
+		get_yaml: () => ({ content: '', sha256: 'a'.repeat(64) }),
+	});
+	const lineHeight = 24, visibleRows = 10;
+	Object.assign(view.browserWindow, {
+		innerWidth: 390, navigator: { maxTouchPoints: 5 },
+		getComputedStyle: () => ({ lineHeight: lineHeight + 'px' }),
+	});
+	const root = view.render(await view.load());
+	const { width: smallWidth } = assertYamlLineNumbers(view, 1);
+	const editor = view.yamlEditor;
+	const content = '\n'.repeat(512 * 1024);
+	const count = content.length + 1;
+	Object.assign(editor, {
+		isConnected: true, clientHeight: visibleRows * lineHeight, value: content,
+		selectionStart: 8, selectionEnd: 19, selectionDirection: 'backward',
+	});
+	editor.attrs.input();
+	root.children[0].attrs.load();
+	view.flushAnimationFrames();
+	const { first, last, width } = assertYamlLineNumbers(view, count);
+	assert.equal(first, 1);
+	assert.ok(last >= visibleRows && last <= 128, 'render a bounded window around the visible rows');
+	assert.notEqual(width, smallWidth, 'size the gutter for the total number of digits');
+	assert.equal(view.yamlPlainText, true);
+
+	for (const top of [ 300000 * lineHeight + 7, (count - visibleRows) * lineHeight, 0 ]) {
+		editor.scrollTop = top;
+		editor.scrollLeft = 29;
+		editor.attrs.scroll();
+		view.flushAnimationFrames();
+		const range = assertYamlLineNumbers(view, count);
+		assert.ok(range.first <= Math.floor(top / lineHeight) + 1);
+		assert.ok(range.last >= Math.ceil(top / lineHeight) + visibleRows);
+		assert.ok(range.last - range.first < 128, 'scrolling must keep the line-number window bounded');
+		assert.equal(range.width, width);
+		assert.equal(view.yamlLineNumbers.style.transform,
+			'translateY(' + ((range.first - 1) * lineHeight - top) + 'px)',
+			'position the first rendered number relative to the scrolled textarea');
+		assert.equal(view.yamlEditor, editor);
+		assert.equal(editor.value, content);
+		assert.deepEqual([ editor.selectionStart, editor.selectionEnd, editor.selectionDirection ], [ 8, 19, 'backward' ]);
+		assert.deepEqual([ editor.scrollTop, editor.scrollLeft ], [ top, 29 ]);
+	}
+
+	editor.isConnected = false;
+	editor.value = '';
+	editor.attrs.input();
+	view.flushAnimationFrames();
+	assert.equal(assertYamlLineNumbers(view, 1).width, smallWidth);
+	assert.equal(view.yamlPlainText, false);
+	assert.equal(view.beforeUnloadListenerCount(), 0);
+}
+
 async function testYamlTypography() {
-	for (const mismatch of [ 'fontFamily', 'fontWeight', 'fontStyle', 'letterSpacing', 'wordSpacing', 'tabSize', 'measured' ]) {
+	for (const mismatch of [ 'fontFamily', 'fontWeight', 'fontStyle', 'letterSpacing', 'wordSpacing', 'tabSize',
+		'textAlign', 'direction', 'measured', 'scalar', 'literal', 'height' ]) {
 		const state = loadOperation();
 		const view = loadView('yaml', state.operation, { createHandlerFn: () => () => {} }, {
 			get_yaml: () => ({ content: 'key: value\n', sha256: 'a'.repeat(64) }),
@@ -1000,6 +1092,7 @@ async function testYamlTypography() {
 		editor.getBoundingClientRect = layer.getBoundingClientRect = () => ({ left: 8, top: 12 });
 		browser.getComputedStyle = element => ({
 			borderLeftWidth: '0px', borderTopWidth: '0px', paddingTop: '12px', paddingLeft: '12px',
+			lineHeight: '24px',
 			[mismatch]: changed && element === layer ? 'different' : 'same',
 		});
 		editor.before = input => {
@@ -1011,8 +1104,14 @@ async function testYamlTypography() {
 		};
 		layer.append = row => {
 			probes++;
-			assert.match(row.innerHTML, /adguardhome-yaml-key/);
-			row.offsetWidth = changed && mismatch === 'measured' ? 352 : 350;
+			Object.defineProperty(row, 'offsetWidth', { get() {
+				assert.match(row.innerHTML, /adguardhome-yaml-key/);
+				const different = mismatch === 'measured' ||
+					(mismatch === 'scalar' && row.innerHTML.includes('adguardhome-yaml-scalar')) ||
+					(mismatch === 'literal' && row.innerHTML.includes('adguardhome-yaml-literal'));
+				return changed && different ? 352 : 350;
+			} });
+			row.offsetHeight = changed && mismatch === 'height' ? 26 : 24;
 			row.remove = () => probes--;
 		};
 		root.children[0].attrs.load();
@@ -1023,6 +1122,7 @@ async function testYamlTypography() {
 		fonts.dispatchEvent(new Event('loadingdone'));
 		view.flushAnimationFrames();
 		assert.equal(view.yamlPlainText, true, mismatch);
+		assertYamlLineNumbers(view, 2);
 		assert.equal(probes, 0);
 		view.dispatchWindowEvent(new Event('pagehide'));
 		assert.equal(getEventListeners(fonts, 'loadingdone').length, 0);
@@ -1428,8 +1528,6 @@ async function main() {
 	), 'utf8');
 	assert.doesNotMatch(yaml, /inactive:\s*true/,
 		'an inactive YAML load must not render an empty editor');
-	assert.ok(yaml.includes("const mapping = content.includes(':') && content.match("),
-		'lines without a colon must skip mapping backtracking before the large-input checks');
 
 	await testYamlTemplateReset();
 	await testYamlSubmissions();
@@ -1437,6 +1535,7 @@ async function main() {
 	await testMemoryWriteback();
 	await testYamlEditing();
 	await testYamlModes();
+	await testYamlVirtualLineNumbers();
 	await testYamlTypography();
 	console.log('navigation lifecycle, shared job polling and settings/YAML reconciliation tests passed');
 }

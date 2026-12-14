@@ -11,7 +11,9 @@ init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
 fail_safe_body="$(function_body "$init_file" fail_safe_locked)"
 stopped_copy_body="$(function_body "$init_file" memory_copy_stopped_data_locked)"
 dnsmasq_clear_body="$(function_body "$init_file" clear_managed_dnsmasq_upstream)"
-dnsmasq_rollback_body="$(function_body "$init_file" rollback_new_dnsmasq_upstream)"
+for dns_action in write_dnsmasq_marker write_dnsmasq_upstream delete_dnsmasq_marker restore_dnsmasq_config; do
+	eval "$(function_body "$init_file" "$dns_action")"
+done
 dnsmasq_set_body="$(function_body "$init_file" set_dnsmasq_upstream)"
 dnsmasq_marker_body="$(function_body "$init_file" clear_dnsmasq_recovery_marker)"
 stop_wrapper_body="$(function_body "$init_file" stop_wrapper_locked)"
@@ -276,6 +278,26 @@ done
 dns_root="$test_tmp/dns"
 mkdir -p "$dns_root/pending" "$dns_root/committed" "$dns_root/durable"
 : >"$dns_root/events"
+# This fixture tracks the ordering of durable writes. Real libuci isolation
+# and compare-before-publish are exercised in dns_uci_delta.test.sh.
+MANAGED_DNSMASQ_OWNER=managed_dnsmasq_owner
+DNSMASQ_OWNER_OPTION=luci_adguardhome_owner
+dns_config_revision() { printf 'fixture\n'; }
+dns_revision_matches() { [ "$2" = fixture ]; }
+dns_uci() {
+	[ "$1:$2" != get:dhcp.cfg.luci_adguardhome_owner ] || return 1
+	uci -q "$@"
+}
+dns_edit_config() {
+	local package="$1"
+	shift 2
+	if ! "$@" || ! uci -q commit "$package"; then
+		printf 'discard:%s\n' "$package" >>"$events"
+		pending_deletes=""
+		return 1
+	fi
+	DNS_APPLIED_REVISION=fixture
+}
 crash_rc=0
 (
 	eval "$dnsmasq_set_body"
@@ -290,10 +312,9 @@ crash_rc=0
 	uci_guard_no_delta() { :; }
 	refresh_managed_config_snapshot() { printf 'snapshot\n' >>"$dns_root/events"; }
 	reload_service_if_present() { printf 'reload\n' >>"$dns_root/events"; }
-	rollback_new_dnsmasq_upstream() { printf 'rollback\n' >>"$dns_root/events"; }
 	memory_durability_barrier() {
 		printf 'barrier\n' >>"$dns_root/events"
-		for marker in upstream noresolv-present noresolv-value; do
+		for marker in upstream owner noresolv-present noresolv-value; do
 			cp "$dns_root/committed/$marker" "$dns_root/durable/$marker"
 		done
 	}
@@ -310,6 +331,9 @@ crash_rc=0
 			set:adguardhome.luci.managed_dnsmasq_upstream=*)
 				printf '%s\n' "${1#*=}" >"$dns_root/pending/upstream"
 				;;
+			set:adguardhome.luci.managed_dnsmasq_owner=*)
+				printf '%s\n' "${1#*=}" >"$dns_root/pending/owner"
+				;;
 			set:adguardhome.luci.managed_dnsmasq_noresolv_present=*)
 				printf '%s\n' "${1#*=}" >"$dns_root/pending/noresolv-present"
 				;;
@@ -317,7 +341,7 @@ crash_rc=0
 				printf '%s\n' "${1#*=}" >"$dns_root/pending/noresolv-value"
 				;;
 			commit:adguardhome)
-				for marker in upstream noresolv-present noresolv-value; do
+				for marker in upstream owner noresolv-present noresolv-value; do
 					cp "$dns_root/pending/$marker" "$dns_root/committed/$marker"
 				done
 				;;
@@ -334,6 +358,8 @@ crash_rc=0
 	exit 1
 }
 [ "$(cat "$dns_root/durable/upstream")" = 53335 ]
+[ -s "$dns_root/durable/owner" ]
+grep -Fqx "set:dhcp.cfg.luci_adguardhome_owner=$(cat "$dns_root/durable/owner")" "$dns_root/events"
 [ "$(cat "$dns_root/durable/noresolv-present")" = 1 ]
 [ "$(cat "$dns_root/durable/noresolv-value")" = 0 ]
 barrier_line="$(grep -n '^barrier$' "$dns_root/events" | cut -d: -f1)"
@@ -357,7 +383,7 @@ for clear_case in success barrier-fail; do
 		MANAGED_DNSMASQ_NORESOLV_PRESENT=managed_dnsmasq_noresolv_present
 		MANAGED_DNSMASQ_NORESOLV_VALUE=managed_dnsmasq_noresolv_value
 		is_valid_port() { :; }
-		load_dnsmasq_section() { DNSMASQ_UCI=dhcp.cfg; }
+		load_dnsmasq_section() { DNSMASQ_SECTION=cfg DNSMASQ_UCI=dhcp.cfg; }
 		remove_managed_dnsmasq_upstream() { :; }
 		dnsmasq_restored_state_matches() { :; }
 		uci_guard_no_delta() { :; }
@@ -411,8 +437,10 @@ for rollback_failure in commit restart; do
 	events="$test_tmp/rollback-$rollback_failure.events"
 	: >"$events"
 	(
-		eval "$dnsmasq_rollback_body"
-		config_load() { [ "$1" = dhcp ]; }
+		eval "$dnsmasq_clear_body"
+		is_valid_port() { :; }
+		load_dnsmasq_section() { DNSMASQ_SECTION=cfg DNSMASQ_UCI=dhcp.cfg; }
+		uci_guard_no_delta() { :; }
 		eval "$dnsmasq_marker_body"
 		PLUGIN_CONFIG=adguardhome
 		PLUGIN_SECTION=luci
@@ -434,9 +462,14 @@ for rollback_failure in commit restart; do
 			command="${1:-}"
 			shift || true
 			printf '%s:%s\n' "$command" "$*" >>"$events"
+			case "$command:$*" in
+				get:adguardhome.luci.managed_dnsmasq_upstream) printf '53335\n' ;;
+				get:adguardhome.luci.managed_dnsmasq_noresolv_present) printf '1\n' ;;
+				get:adguardhome.luci.managed_dnsmasq_noresolv_value) printf '0\n' ;;
+			esac
 			[ "$rollback_failure:$command:$*" != commit:commit:dhcp ]
 		}
-		if rollback_new_dnsmasq_upstream 1 0; then
+		if clear_managed_dnsmasq_upstream; then
 			printf 'DNS rollback unexpectedly succeeded after %s failure\n' \
 				"$rollback_failure" >&2
 			exit 1
@@ -447,7 +480,7 @@ for rollback_failure in commit restart; do
 		exit 1
 	fi
 	if [ "$rollback_failure" = commit ]; then
-		grep -Fqx 'revert:dhcp' "$events" || {
+		grep -Fqx 'discard:dhcp' "$events" || {
 			printf 'failed DNS rollback commit left its temporary UCI delta\n' >&2
 			exit 1
 		}
@@ -460,7 +493,7 @@ for rollback_failure in commit restart; do
 done
 
 # Marker deletion is one checked UCI transaction. Delete/commit failures must
-# revert its delta and retain the complete committed recovery record; a later
+# discard the private candidate and retain the committed record; a later
 # snapshot failure is reported after the marker commit rather than hidden.
 for marker_failure in delete commit snapshot; do
 	events="$test_tmp/marker-$marker_failure.events"
@@ -497,10 +530,9 @@ for marker_failure in delete commit snapshot; do
 					marker_state=""
 					pending_deletes=""
 					;;
-				revert) pending_deletes="" ;;
 			esac
 		}
-		if clear_dnsmasq_recovery_marker; then
+		if clear_dnsmasq_recovery_marker fixture; then
 			printf 'marker cleanup ignored %s failure\n' "$marker_failure" >&2
 			exit 1
 		fi
@@ -513,7 +545,7 @@ for marker_failure in delete commit snapshot; do
 			[ -z "$marker_state" ] || exit 1
 		else
 			[ "$marker_state" = complete ] || exit 1
-			grep -Fqx 'revert:adguardhome' "$events" || exit 1
+			grep -Fqx 'discard:adguardhome' "$events" || exit 1
 		fi
 	)
 done

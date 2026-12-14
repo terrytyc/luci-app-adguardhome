@@ -36,8 +36,8 @@ msgstr "打开账号窗口后，YAML 内容或工作目录已变更。请重新�
 msgid "Preparing account change…"
 msgstr "正在准备修改账号…"
 
-msgid "Syntax highlighting is disabled for large files; editing and validation are unchanged."
-msgstr "大文件已关闭语法高亮，编辑和校验功能不变。"
+msgid "Syntax highlighting is off for large files or very long lines. Editing and validation remain available."
+msgstr "文件较大或单行过长，已关闭语法高亮。仍可编辑和校验。"
 
 msgid "Persistent data and AdGuardHome.yaml are stored in this directory."
 msgstr "持久化 data 和 AdGuardHome.yaml 保存在此目录。"

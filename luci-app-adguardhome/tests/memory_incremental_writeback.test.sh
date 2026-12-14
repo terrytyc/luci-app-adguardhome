@@ -39,7 +39,7 @@ memory_bindings_valid() { :; }
 memory_runtime_dir_valid() { :; }
 tree_is_mount_free() { :; }
 official_socket_snapshot() { OFFICIAL_SOCKET_PIDS=123; }
-official_memory_data_mount_visible() { [ "${WRONG_MOUNT:-0}" = 0 ]; }
+official_memory_data_mount_visible() { [ "${WRONG_MOUNT:-0}" = 0 ] || return 2; }
 querylog_before_writeback() {
 	[ "$1:$2" = "$source:$target" ] || return 1
 	[ -n "$3" ] || return 1
@@ -120,6 +120,34 @@ memory_copy_live_data_locked
 [ "$(stat_value 'Number of regular files transferred')" = 0 ]
 memory_copy_live_data_locked 0
 [ "$(stat_value 'Literal data')" = 0 ]
+
+# A sparse retry is authorized once and only for an idle, stopped writer.
+(
+	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" querylog_before_writeback)"
+	phases="$temporary/phases"
+	memory_writeback_plan() {
+		cat >/dev/null
+		printf '%s\n' "$3" >>"$phases"
+		case "$3" in verify) echo '0 .' ;; *) echo 'sparse 6144 .' ;; esac
+	}
+	querylog_guard() {
+		[ "$1" = save ] || return 1
+		if [ "$4" = 'sparse 6144 .' ] || [ "${repeat:-0}" = 1 ]; then echo verify-sparse; fi
+	}
+	memory_copy_live_data_locked 0
+	[ "$(cat "$phases")" = "$(printf 'stopped\nverify')" ]
+	: >"$phases"
+	if memory_copy_live_data_locked; then exit 1; fi
+	[ "$(cat "$phases")" = online ]
+	: >"$phases"
+	repeat=1
+	if memory_copy_live_data_locked 0; then exit 1; fi
+	[ "$(cat "$phases")" = "$(printf 'stopped\nverify')" ]
+	: >"$phases"
+	official_running() { [ -s "$phases" ]; }
+	if memory_copy_live_data_locked 0; then exit 1; fi
+	[ "$(cat "$phases")" = stopped ]
+)
 
 # A small edit in a large file must reuse existing blocks and the same inode.
 dd if=/dev/urandom of="$source/large" bs=1048576 count=8 2>/dev/null

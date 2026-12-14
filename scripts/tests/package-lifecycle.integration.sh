@@ -79,7 +79,7 @@ for phase in postinst prerm; do
 done
 { printf '#!/bin/sh\nexport PKG_UPGRADE=1\n'; cat "$temporary/postinst-platform"; } > "$temporary/post-upgrade"
 { printf '#!/bin/sh\nexport PKG_UPGRADE=1\n'; cat "$temporary/preinst"; } > "$temporary/pre-upgrade"
-for revision in 1 2 3; do
+for revision in 1 2 3 4 5; do
 	payload=$temporary/payload-$revision
 	mkdir -p "$payload/lib/apk/packages"
 	# Mirror SDK packaging. The checkout belongs to the unprivileged CI
@@ -145,6 +145,7 @@ if (ARGV[0] == 'template') {
 	die('Template worker did not finish');
 }
 let settings = methods.get_settings.call();
+if (ARGV[2]) settings.work_dir = ARGV[2];
 settings.force_restart = ARGV[0] == '1';
 let job = methods.set_settings.call({ args: settings });
 if (!job.accepted) die(sprintf('Settings submission failed: %J', job));
@@ -193,7 +194,7 @@ core_pid() {
 }
 monitor_pid() {
 	run /bin/ubus call service list '{"name":"AdGuardHome"}' |
-		run /usr/bin/jsonfilter -e '@.AdGuardHome.instances.monitor.pid'
+		run /usr/bin/jsonfilter -e "@.AdGuardHome.instances.${1:-monitor}.pid"
 }
 run /bin/busybox-static syslogd -n -O /tmp/system.log > "$temporary/syslogd.log" 2>&1 &
 run /sbin/ubusd > "$temporary/ubusd.log" 2>&1 &
@@ -235,6 +236,37 @@ apply_settings template
 [[ -z $(core_pid) ]] || fail 'template save undid a manual stop'
 printf 'ok - fresh installation starts a restored root-only YAML through the real schema migrator\n'
 
+# The old coordinator owns a real, supervised listener. Failure to retire its
+# DNS path must stop the package's process sweep, even though APK extracts the
+# files anyway. Only the resolver restart is replaced by a failure fixture.
+printf '#!/bin/sh\n[ ! -e /tmp/dns-restart-failure ]\n' > "$root/etc/init.d/dnsmasq"
+chmod 0755 "$root/etc/init.d/dnsmasq"
+run /sbin/uci set adguardhome.luci.redirect=dnsmasq-upstream
+run /sbin/uci commit adguardhome
+run /etc/init.d/AdGuardHome start || fail 'DNS upgrade fixture did not start'
+run /etc/init.d/AdGuardHome install_check || fail 'DNS upgrade fixture was not ready'
+dns_core=$(core_pid)
+dns_monitor=$(monitor_pid)
+dns_query_monitor=$(monitor_pid querylog_monitor)
+touch "$root/tmp/dns-restart-failure"
+if "$apk" --root "$root" --arch x86_64 --allow-untrusted --network=no \
+	--repositories-file /dev/null --sync=no add "$temporary/package-2.apk" > "$temporary/failed-upgrade.log" 2>&1; then
+	fail 'APK reported success while DNS withdrawal failed'
+fi
+grep -q 'Unable to withdraw DNS takeover' "$temporary/failed-upgrade.log" || fail 'upgrade did not reach DNS withdrawal'
+[[ -n $dns_core && $(core_pid) == "$dns_core" && -n $dns_monitor && $(monitor_pid) == "$dns_monitor" &&
+   -n $dns_query_monitor && $(monitor_pid querylog_monitor) == "$dns_query_monitor" ]] ||
+	fail 'failed DNS withdrawal lost the supervised listener or a monitor'
+[[ $(run /sbin/uci get adguardhome.luci.managed_dnsmasq_upstream) == 53335 &&
+   -f $root/var/run/luci-app-adguardhome-yaml/install-incomplete ]] || fail 'failed upgrade dropped DNS recovery state'
+rm "$root/tmp/dns-restart-failure"
+run /etc/init.d/AdGuardHome stop || fail 'DNS recovery did not complete after restart was repaired'
+if run /sbin/uci -q get adguardhome.luci.managed_dnsmasq_upstream; then fail 'DNS recovery marker remained'; fi
+run_apk add "$temporary/package-3.apk"
+run /etc/init.d/AdGuardHome install_check || fail 'repaired DNS upgrade did not start'
+run /etc/init.d/AdGuardHome stop || fail 'recovered DNS service did not stop'
+printf 'ok - failed DNS withdrawal preserves the real core and both monitors, then recovers on upgrade\n'
+
 # Enable the existing installation, then upgrade with actual pre/post scripts.
 # The old core is stopped, replaced by the real coordinator and verified once.
 run /sbin/uci set adguardhome.config.enabled=1
@@ -246,7 +278,7 @@ run /etc/init.d/AdGuardHome start > "$temporary/start.log" 2>&1 || fail 'enabled
 run /etc/init.d/AdGuardHome install_check || fail 'enabled fixture failed verification'
 [[ -f $root/tmp/luci-app-adguardhome-memory/state ]] || fail 'enabled fixture fell back from RAM'
 sha256sum "$root/etc/AdGuardHome/AdGuardHome.yaml" > "$temporary/upgrade-yaml.sha256"
-run_apk add "$temporary/package-2.apk"
+run_apk add "$temporary/package-4.apk"
 run /etc/init.d/AdGuardHome install_check || fail 'enabled upgrade failed verification'
 run /etc/init.d/adguardhome running || fail 'enabled upgrade lost the core'
 [[ -L $root/etc/rc.d/S18AdGuardHome && ! -L $root/etc/rc.d/S19adguardhome ]] || fail 'enabled upgrade boot links are wrong'
@@ -303,9 +335,24 @@ printf 'ok - native forced RPC apply replaces core and monitor, writes RAM data 
 run /etc/init.d/AdGuardHome stop > "$temporary/stop.log" 2>&1 || fail 'fixture did not stop'
 run /sbin/uci set adguardhome.config.enabled=0
 run /sbin/uci commit adguardhome
-run_apk add "$temporary/package-3.apk"
-run /etc/init.d/AdGuardHome install_check || fail 'disabled upgrade failed verification'
+mkdir "$root/etc/EmptyWork"
+apply_settings 0 0 /etc/EmptyWork
+[[ $(run /sbin/uci get adguardhome.config.work_dir) == /etc/EmptyWork ]] || fail 'disabled directory switch failed'
+run_apk add "$temporary/package-5.apk"
+[[ ! -e $root/etc/EmptyWork/AdGuardHome.yaml && ! -e $root/etc/uci-defaults/40_luci-AdGuardHome &&
+   ! -e $root/var/run/luci-app-adguardhome-yaml/removing ]] || fail 'empty disabled upgrade seeded YAML or left a maintenance gate'
 ! run /etc/init.d/adguardhome running || fail 'disabled upgrade started the core'
+run /sbin/uci set adguardhome.config.enabled=1
+run /sbin/uci commit adguardhome
+run /etc/init.d/AdGuardHome start || fail 'first enabled start after empty upgrade failed'
+[[ -s $root/etc/EmptyWork/AdGuardHome.yaml ]] || fail 'first enabled start did not seed YAML'
+run /etc/init.d/AdGuardHome install_check || fail 'new workdir failed startup verification'
+run /etc/init.d/AdGuardHome stop || fail 'new workdir did not stop'
+run /sbin/uci set adguardhome.config.enabled=0
+run /sbin/uci commit adguardhome
+apply_settings 0 0 /etc/AdGuardHome
+run /etc/init.d/AdGuardHome install_check || fail 'disabled upgrade failed verification'
+! run /etc/init.d/adguardhome running || fail 'restoring disabled workdir started the core'
 [[ -L $root/etc/rc.d/S18AdGuardHome ]] || fail 'disabled upgrade lost coordinator boot links'
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'disabled upgrade changed user YAML'
 printf 'ok - native disabled upgrade keeps core stopped and coordinator enabled\n'

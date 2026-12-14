@@ -33,10 +33,10 @@ cp -P "$root"/usr/lib/*.so* "$base/lib/"
 probe() {
 	setpriv --reuid=853 --regid=853 --clear-groups \
 		"$base/lib/ld-musl-x86_64.so.1" --library-path "$base/lib" \
-		"$base/ucode" -L "$base/modules" "$base/guard.uc" "$1" "$work" "$target" "${2:-}"
+		"$base/ucode" -L "$base/modules" "$base/guard.uc" "$1" "$work" "$target" "${2:-}" "${3:-}"
 }
 plan() {
-	find "$data" -mindepth 1 -printf '%P\0' | probe plan "$data"
+	find "$data" -mindepth 1 -printf '%P\0' | probe plan "$data" "${1:-online}"
 }
 guard() {
 	local budget=
@@ -53,6 +53,49 @@ config() {
 config ''
 current=querylog.json
 old=querylog.json.1
+# A byte-identical sparse target needs no allocation with checksum rsync.
+# Keep the full estimate online. Only a stopped, short budget may request a
+# second comparison, and no log can be removed before it completes.
+write "$data/stats.db" 6144
+truncate -s 6M "$target/stats.db"
+chown 853:853 "$target/stats.db"
+for name in "$current" "$old"; do
+	write "$data/$name" 512
+	write "$target/$name" 512
+done
+[[ $(plan) == '6144 .' && $(plan stopped) == 'sparse 6144 .' ]]
+[[ -z $(probe save "$(plan stopped)") ]]
+write "$target/fill" 2048
+[[ $(probe save "$(plan stopped)") == verify-sparse ]]
+[[ $(plan verify) == '0 .' && -z $(probe save "$(plan verify)") ]]
+[[ -s $target/$current && -s $target/$old ]]
+# A single different byte after a long NUL prefix defeats equality, even
+# when the file sizes and mtimes match.
+printf x | dd of="$data/stats.db" bs=1 seek=6291455 conv=notrunc status=none
+touch -r "$target/stats.db" "$data/stats.db"
+[[ $(plan verify) == '6144 .' ]]
+if probe save "$(plan verify)" 2>/dev/null; then echo 'changed sparse data undercounted' >&2; exit 1; fi
+[[ ! -e $target/$current && ! -e $target/$old && -s $data/$current && -s $data/$old ]]
+rm "$target/stats.db" "$target/fill" "$data/stats.db"
+echo 'ok - equal sparse files rechecked only under stopped write-back pressure'
+# The online preflight reclaims the least useful log first. Keep writing
+# the current log and the database when that one removal is sufficient.
+write "$data/$old" 1024
+write "$data/$current" 1024
+write "$data/stats.db" 128
+write "$data/fill" 5120
+online_decision=$(probe save "$(plan)" online)
+[[ -z $online_decision ]]
+[[ ! -e $data/$old && -s $data/$current && -s $data/stats.db ]]
+# No amount of log reclamation can make up for unrelated RAM pressure.
+# Do not start an optional transfer, and leave the persistent data alone.
+write "$data/$current" 256
+write "$data/$old" 128
+write "$data/fill" 7424
+if probe save "$(plan)" online 2>/dev/null; then echo 'unsafe live transfer allowed' >&2; exit 1; fi
+[[ ! -e $data/$current && ! -e $data/$old && -s $data/stats.db ]]
+rm "$data/fill"
+echo 'ok - live copy proceeds after rotated cleanup, unresolved pressure blocks optional transfer'
 write "$data/$current" 2048
 write "$data/$old" 2048
 write "$data/stats.db" 128

@@ -106,7 +106,11 @@ done
 	memory_suspend_data_bindings() { record unmount; [ "$FAILURE" != unmount ]; }
 	memory_restore_official_persistent_paths() { record restore-paths; [ "$FAILURE" != restore-paths ]; }
 	memory_reactivate_after_deactivation_failure() { record reactivate; }
-	memory_remove_active_tree() { record remove-tree; [ "$FAILURE" != remove-tree ]; }
+	memory_remove_active_tree() {
+		record remove-tree
+		[ "$FAILURE" != remove-tree ] && [ -f "$MEMORY_STATE_FILE.retired" ] &&
+			rm "$MEMORY_STATE_FILE.retired" && rmdir "$MEMORY_RUNTIME_DIR"
+	}
 	memory_private_state_file() { record state-identity; [ "$FAILURE" != state-identity ]; }
 	memory_runtime_dir_valid() { record directory-identity; [ "$FAILURE" != directory-identity ]; }
 	memory_discard_incomplete_runtime_locked() { :; }

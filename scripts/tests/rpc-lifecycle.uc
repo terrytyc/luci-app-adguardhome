@@ -7,8 +7,18 @@ let methods = loadfile('/tmp/rpc.uc', { raw_mode: true })()['luci.adguardhome'];
 const JOBS = '/var/run/luci-app-adguardhome-yaml';
 function check(value, message) { if (!value) die(message); }
 function call(name, args) { return methods[name].call({ args: args || {} }); }
+function reject_other_methods(token, method) {
+	for (let other in [ 'get_yaml_update', 'get_settings_update', 'get_memory_writeback' ]) {
+		if (other == method)
+			continue;
+		let wrong = call(other, { token });
+		check(!!wrong.error && !wrong.state && !wrong.ok,
+			`${other} accepted a token for ${method}`);
+	}
+}
 function wait(submit, method, handoff) {
 	check(submit.accepted, sprintf('Submission failed: %J', submit));
+	reject_other_methods(submit.token, method);
 	let released = false;
 	for (let i = 0; i < 500; i++) {
 		let timer = uloop.timer(10, function() { uloop.end(); });
@@ -21,6 +31,7 @@ function wait(submit, method, handoff) {
 			released = true;
 		}
 		if (result.state == 'done') {
+			reject_other_methods(submit.token, method);
 			check(!handoff || released, 'The worker lock handoff was not exercised');
 			return result;
 		}
@@ -52,6 +63,7 @@ for (let mode in ['success', 'failure', 'success', 'exit', 'success', 'handoff']
 		'The current completed result must remain readable');
 	if (previous) check(call('get_settings_update', { token: previous }).state == 'done',
 		'A second submission hid the previous terminal result');
+	if (previous) reject_other_methods(previous, 'get_settings_update');
 	check(length(lsdir(JOBS)) <= 10, 'Too many archived results');
 	check(length(lsdir('/proc/self/fd')) == descriptors, `${mode}: leaked descriptor`);
 	previous = submit.token;

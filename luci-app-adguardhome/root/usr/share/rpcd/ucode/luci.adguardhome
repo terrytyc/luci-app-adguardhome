@@ -732,6 +732,12 @@ function parse_yaml_job_state(content) {
 	    length(content) > YAML_JOB_STATE_LIMIT)
 		return null;
 
+	// Legacy records can be recovered and pruned, but never reused or
+	// reported through a public status method without a verified kind.
+	let suffix = match(content, /:(yaml|settings|writeback)\n$/);
+	let kind = suffix ? suffix[1] : null;
+	if (suffix)
+		content = substr(content, 0, length(content) - length(suffix[0])) + '\n';
 	let fields = match(content,
 		/^(pending|failure|indeterminate):([0-9a-f]{64}):([0-9a-f]{64})(:(restored|recovery|unverified))?\n$/);
 	if (fields) {
@@ -739,6 +745,7 @@ function parse_yaml_job_state(content) {
 		    (fields[1] == 'indeterminate' && fields[5] != 'restored')))
 			return null;
 		return {
+			kind,
 			state: fields[1],
 			expected_hash: fields[2],
 			candidate_hash: fields[3],
@@ -750,6 +757,7 @@ function parse_yaml_job_state(content) {
 		/^running:([1-9][0-9]*):([0-9a-f]{64}):([0-9a-f]{64})\n$/);
 	if (fields)
 		return {
+			kind,
 			state: 'running',
 			pid: fields[1],
 			expected_hash: fields[2],
@@ -760,6 +768,7 @@ function parse_yaml_job_state(content) {
 		/^success:([0-9a-f]{64}):([01]):([0-9a-f]{64}):([0-9a-f]{64})\n$/);
 	if (fields)
 		return {
+			kind,
 			state: 'success',
 			sha256: fields[1],
 			restarted: fields[2] == '1',
@@ -863,8 +872,8 @@ function write_yaml_job(token, content, create_only) {
 	return valid;
 }
 
-function write_new_yaml_job(token, expected_hash, candidate_hash) {
-	return write_yaml_job(token, `pending:${expected_hash}:${candidate_hash}\n`, true);
+function write_new_yaml_job(token, expected_hash, candidate_hash, kind) {
+	return write_yaml_job(token, `pending:${expected_hash}:${candidate_hash}:${kind}\n`, true);
 }
 
 function replace_yaml_job(token, content) {
@@ -925,8 +934,11 @@ function scan_yaml_jobs(clean_temporary) {
 		return { error: 'YAML update state is unavailable' };
 
 	for (let name in entries) {
-		if (name == 'update.lock')
+		if (name == 'update.lock') {
+			if (!root_private_lock_file(lstat(YAML_JOB_LOCK)))
+				return { error: 'YAML update lock is unsafe' };
 			continue;
+		}
 		let archived = yaml_archive_entry(name);
 		if (archived) {
 			// Only the next writer needs archive metadata for pruning.
@@ -983,11 +995,12 @@ function mark_yaml_job_indeterminate(item) {
 	if (!item || !item.token || !item.record)
 		return false;
 
+	let suffix = item.record.kind ? `:${item.record.kind}` : '';
 	return replace_yaml_job(item.token,
-			`indeterminate:${item.record.expected_hash}:${item.record.candidate_hash}\n`);
+			`indeterminate:${item.record.expected_hash}:${item.record.candidate_hash}${suffix}\n`);
 }
 
-function prepare_yaml_job(token, expected_hash, candidate_hash) {
+function prepare_yaml_job(token, expected_hash, candidate_hash, kind) {
 	let lock = open_yaml_job_lock();
 	let jobs = scan_yaml_jobs(!!lock.file);
 	if (jobs.error) {
@@ -1001,7 +1014,7 @@ function prepare_yaml_job(token, expected_hash, candidate_hash) {
 
 	let exact_active = null;
 	for (let item in jobs.active)
-		if (item.record.expected_hash == expected_hash &&
+		if (item.record.kind == kind && item.record.expected_hash == expected_hash &&
 		    item.record.candidate_hash == candidate_hash)
 			exact_active = item;
 
@@ -1020,7 +1033,7 @@ function prepare_yaml_job(token, expected_hash, candidate_hash) {
 	if (length(jobs.active)) {
 		let marked = true;
 		for (let item in jobs.active)
-			marked = remove_yaml_stage(item.token, null) &&
+			marked = ((item.record.kind && item.record.kind != 'yaml') || remove_yaml_stage(item.token, null)) &&
 				mark_yaml_job_indeterminate(item) && marked;
 		close_yaml_job_lock(lock);
 		if (!marked)
@@ -1046,7 +1059,8 @@ function prepare_yaml_job(token, expected_hash, candidate_hash) {
 		sequence++;
 		let archived = yaml_archive_entry(`.done-${sequence}-${item.token}`);
 		if (!archived || item.token == token ||
-		    (item.record.state == 'indeterminate' && !remove_yaml_stage(item.token, null)) ||
+		    (item.record.state == 'indeterminate' && (!item.record.kind || item.record.kind == 'yaml') &&
+		     !remove_yaml_stage(item.token, null)) ||
 		    lstat(archived.path) || !rename(yaml_job_path(item.token), archived.path)) {
 			close_yaml_job_lock(lock);
 			return { error: 'Unable to archive completed YAML update state' };
@@ -1059,13 +1073,14 @@ function prepare_yaml_job(token, expected_hash, candidate_hash) {
 			return { error: 'Unable to clean completed YAML update state' };
 		}
 
-	if (!write_new_yaml_job(token, expected_hash, candidate_hash)) {
+	if (!write_new_yaml_job(token, expected_hash, candidate_hash, kind)) {
 		close_yaml_job_lock(lock);
 		return { error: 'Unable to create YAML update state' };
 	}
 
 	return {
 		token,
+		kind,
 		reused: false,
 		lock: lock.file,
 		lock_descriptor: lock.descriptor,
@@ -1080,20 +1095,20 @@ function finish_yaml_process(token, expected_hash, candidate_hash, stage, origin
 	let record = read_yaml_job(token);
 	if (record && (record.state == 'pending' || record.state == 'running'))
 		replace_yaml_job(token,
-			`indeterminate:${expected_hash}:${candidate_hash}\n`);
+			`indeterminate:${expected_hash}:${candidate_hash}:yaml\n`);
 
 	remove_yaml_stage(token, original, stage);
 	close_yaml_job_lock(lock);
 }
 
 function finish_settings_process(token, expected_hash, candidate_hash,
-								 held_lock) {
+								 held_lock, kind) {
 	let lock = { file: held_lock };
 	if (!lock.file)
 		return;
 
 	let record = read_yaml_job(token);
-	let exact = record && record.expected_hash == expected_hash &&
+	let exact = record && record.kind == kind && record.expected_hash == expected_hash &&
 		record.candidate_hash == candidate_hash;
 	let authenticated_terminal = exact && (
 		record.state == 'failure' || record.state == 'indeterminate' ||
@@ -1106,7 +1121,7 @@ function finish_settings_process(token, expected_hash, candidate_hash,
 	// authenticated pending/running record, make the outcome indeterminate.
 	if (!authenticated_terminal)
 		replace_yaml_job(token,
-			`indeterminate:${expected_hash}:${candidate_hash}\n`);
+			`indeterminate:${expected_hash}:${candidate_hash}:${kind}\n`);
 	close_yaml_job_lock(lock);
 }
 
@@ -1115,7 +1130,7 @@ function start_settings_process(job, expected_hash, candidate_hash, args) {
 	try {
 		let child = uloop.process(YAML_UPDATE_COMMAND, args,
 			{ PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, function() {
-				finish_settings_process(token, expected_hash, candidate_hash, job.lock);
+				finish_settings_process(token, expected_hash, candidate_hash, job.lock, job.kind);
 			});
 		// Keep the parent descriptor until the callback, including the short
 		// child-exit handoff. Settings, YAML and write-back share this lock.
@@ -1150,7 +1165,7 @@ function update_settings(enabled, work_dir, verbose, redirect,
 	let token = random_token();
 	if (!token)
 		return { error: 'Unable to allocate a settings update token' };
-	let job = prepare_yaml_job(token, expected_revision, candidate.revision);
+	let job = prepare_yaml_job(token, expected_revision, candidate.revision, 'settings');
 	if (job.error)
 		return job;
 	if (job.reused && force_restart)
@@ -1181,15 +1196,17 @@ function memory_writeback(expected_revision) {
 	let current = settings_snapshot();
 	if (!current || current.revision != expected_revision)
 		return { error: 'Settings changed since the page was loaded' };
+	// Only the locked worker may call procd synchronously. It verifies the
+	// committed revision, active RAM generation and service before copying.
 	if (!current.enabled || !current.run_from_memory ||
 	    !valid_work_dir(current.work_dir) ||
-	    !memory_state_active(current.work_dir) || !service_running())
+	    !memory_state_active(current.work_dir))
 		return { error: 'RAM data is not currently running' };
 	let token = random_token();
 	let candidate_hash = sha256(`memory_writeback:${expected_revision}`);
 	if (!token || !candidate_hash)
 		return { error: 'Unable to allocate a write-back token' };
-	let job = prepare_yaml_job(token, expected_revision, candidate_hash);
+	let job = prepare_yaml_job(token, expected_revision, candidate_hash, 'writeback');
 	if (job.error)
 		return job;
 	if (job.reused)
@@ -1220,7 +1237,7 @@ function update_yaml(content, expected_revision, verified_yaml) {
 	let candidate_hash = sha256(content);
 	if (!path || !expected_hash || !token || !candidate_hash)
 		return { error: 'YAML configuration is unavailable' };
-	let job = prepare_yaml_job(token, expected_hash, candidate_hash);
+	let job = prepare_yaml_job(token, expected_hash, candidate_hash, 'yaml');
 	if (job.error)
 		return job;
 	if (job.reused)
@@ -1368,10 +1385,11 @@ function update_yaml(content, expected_revision, verified_yaml) {
 
 function update_job_status(token, settings) {
 	let writeback = settings == 'writeback';
+	let kind = writeback ? 'writeback' : settings ? 'settings' : 'yaml';
 	let title = writeback ? 'Write-back' : settings ? 'Settings' : 'YAML';
 	let label = writeback ? 'write-back' : settings ? 'settings' : 'YAML';
 	let record = read_yaml_job(token);
-	if (!record)
+	if (!record || record.kind != kind)
 		return { error: `${title} update job is unavailable` };
 
 	// Serialize terminal observation with both the worker and
@@ -1388,7 +1406,7 @@ function update_job_status(token, settings) {
 
 	if (lock)
 		record = read_yaml_job(token);
-	if (!record) {
+	if (!record || record.kind != kind) {
 		close_yaml_job_lock(lock);
 		return { error: `${title} update job is unavailable` };
 	}
@@ -1401,7 +1419,7 @@ function update_job_status(token, settings) {
 			return { error: `Unable to recover interrupted ${label} update state` };
 		}
 		record = read_yaml_job(token);
-		if (!record) {
+		if (!record || record.kind != kind) {
 			close_yaml_job_lock(lock);
 			return { error: `${title} update job is unavailable` };
 		}
@@ -1941,26 +1959,49 @@ function probe_overview(config, redirect, running) {
 	}
 }
 
-function overview_info(snapshot) {
-	// Take one UCI/service snapshot per request.  A non-blocking job lock keeps
-	// endpoint probes out of an apply transaction (and its rc.common lock).
-	// YAML is always freshly read; no state is cached between page polls.
+// Jobs are published by atomic rename. Concurrent directory changes can
+// invalidate a scan; simply omit the probe then. Normal polling must never
+// take the writer lock, even briefly, or a completed job can look running.
+function overview_generation(recover) {
+	let jobs = scan_yaml_jobs(false);
+	if (jobs.error || jobs.maintenance)
+		return null;
+	if (!length(jobs.active)) {
+		let generation = 'idle:';
+		for (let item in jobs.terminal)
+			generation += item.token;
+		return generation;
+	}
+	if (!recover)
+		return null;
+
+	// Only recover an orphan after confirming its state under the lock.
+	// This read ACL must never remove YAML stages.
 	let lock = open_yaml_job_lock();
+	if (!lock.file)
+		return null;
+	let recovered = false;
+	try {
+		jobs = scan_yaml_jobs(false);
+		recovered = !jobs.error && !jobs.maintenance;
+		if (recovered)
+			for (let item in jobs.active)
+				recovered = mark_yaml_job_indeterminate(item) && recovered;
+	}
+	catch (error) { recovered = false; }
+	return close_yaml_job_lock(lock) && recovered ? overview_generation(false) : null;
+}
+
+function overview_info(snapshot) {
 	let result = {
 		status: { running: null, memory_requested: false, memory_active: false },
 		config: { dns_port: null, web: null },
 	};
 	try {
+		let generation = ensure_yaml_job_directory() ? overview_generation(true) : null;
 		let configuration = configuration_state();
 		result.status = service_status(configuration, snapshot);
-		let jobs = lock.file ? scan_yaml_jobs(false) : null;
-		let can_probe = !!jobs && !jobs.error && !jobs.maintenance;
-		// A free exclusive lock proves these workers are gone.  Recover only
-		// private task records here; this read ACL must never remove YAML stages.
-		if (can_probe)
-			for (let item in jobs.active)
-				can_probe = mark_yaml_job_indeterminate(item) && can_probe;
-		can_probe = can_probe &&
+		let can_probe = generation != null &&
 			(result.status.running === true || configuration.redirect == 'none');
 		let config = config_info(read_yaml(configuration, false)?.content);
 		result.config.dns_port = config.dns_port;
@@ -1968,7 +2009,9 @@ function overview_info(snapshot) {
 		if (can_probe && (config.dns_port || config.https || config.http)) {
 			let probe = probe_overview(config, configuration.redirect,
 				result.status.running === true);
-			if (probe) {
+			// The shell separately takes its integration read lock. Discard
+			// its result if any task started or finished during the probe.
+			if (probe && overview_generation(false) == generation) {
 				result.status.dns_integration = probe.integration;
 				if (result.status.running === true)
 					result.config.web = probe.https && config.https
@@ -1977,10 +2020,6 @@ function overview_info(snapshot) {
 		}
 	}
 	catch (error) { }
-	if (!close_yaml_job_lock(lock)) {
-		result.config.web = null;
-		result.status.dns_integration = 'unknown';
-	}
 	return result;
 }
 
@@ -2021,6 +2060,25 @@ function core_version() {
 	return substr(version, 0, MAX_VERSION_LENGTH);
 }
 
+// uloop.task can leave standard descriptors closed, including stderr on
+// OpenWrt 25.12. Reserve those slots only in the worker so neither a job
+// lock nor a subprocess pipe is mistaken for stdin, stdout or stderr.
+function worker_read(read, snapshot) {
+	let reserved = [];
+	for (let fd = 0; fd < 3; fd++) {
+		if (lstat(`/proc/self/fd/${fd}`))
+			continue;
+		let file = open('/dev/null', 'r+');
+		if (!file || file.fileno() != fd)
+			return null;
+		push(reserved, file);
+	}
+	let result = read(snapshot);
+	for (let file in reserved)
+		file.close();
+	return result;
+}
+
 // Run slow probes outside rpcd's event loop. rpcd starts its own response
 // timer only after we return a deferred handle. Bound the child as well.
 function deferred_read(request, read, overview) {
@@ -2049,7 +2107,7 @@ function deferred_read(request, read, overview) {
 				return;
 			let running = rc || type(state) != 'object' ? null :
 				state?.[SERVICE_NAME]?.instances?.[INSTANCE_NAME]?.running === true;
-			child = uloop.task(() => read({ running: running }), finish, no_input);
+			child = uloop.task(() => worker_read(read, { running: running }), finish, no_input);
 		});
 	}
 	else {
@@ -2062,7 +2120,7 @@ function deferred_read(request, read, overview) {
 			pending = connection?.defer('session', 'access', {}, function() {});
 		}
 		if (pending)
-			child = uloop.task(read, finish, no_input);
+			child = uloop.task(() => worker_read(read), finish, no_input);
 	}
 	if (!pending) {
 		if (connection)

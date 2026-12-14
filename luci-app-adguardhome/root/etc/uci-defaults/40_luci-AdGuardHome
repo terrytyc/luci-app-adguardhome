@@ -356,8 +356,12 @@ managed_config_is_valid() {
 		return 1
 	valid_managed_work_dir "$work" || return 1
 	[ "$config" = "$work/AdGuardHome.yaml" ] || return 1
-	bounded_regular_file "$config" || return 1
 	enabled="$(uci -q get "$UCI_CONFIG.$OFFICIAL_SECTION.enabled")" || return 1
+	# A disabled installation can switch to an empty workdir. The coordinator
+	# seeds its YAML only on first enabled start. Never accept a dangling link.
+	if [ "$enabled" != 0 ] || [ -e "$config" ] || [ -L "$config" ]; then
+		bounded_regular_file "$config" || return 1
+	fi
 	verbose="$(uci -q get "$UCI_CONFIG.$OFFICIAL_SECTION.verbose")" || return 1
 	redirect="$(uci -q get "$UCI_CONFIG.$LUCI_SECTION.redirect")" || return 1
 	memory="$(uci -q get "$UCI_CONFIG.$LUCI_SECTION.run_from_memory")" ||

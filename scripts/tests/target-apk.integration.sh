@@ -183,6 +183,15 @@ done
 	[ "$(uci get adguardhome.config.verbose)" = 1 ] &&
 	[ "$(uci get adguardhome.luci.redirect)" = none ] || fail 'Settings did not commit'
 echo 'ok - writer session submitted and polled an actual settings update'
+wrong_method() {
+	local reply
+	reply=$(ubus -t 1 call luci.adguardhome "$1" "{\"token\":\"$2\"}")
+	[ -n "$(jsonfilter -s "$reply" -e '@.error')" ] &&
+		[ -z "$(jsonfilter -s "$reply" -e '@.state')" ] ||
+		fail "Wrong status endpoint $1 accepted a token"
+}
+wrong_method get_yaml_update "$token"
+wrong_method get_memory_writeback "$token"
 
 # Exercise the exact target tools and dependency versions with RAM enabled.
 uci set adguardhome.config.enabled=1
@@ -195,10 +204,69 @@ status=$(ubus -t 5 call luci.adguardhome get_overview)
 [ "$(jsonfilter -s "$status" -e '@.status.running')" = true ] &&
 	[ "$(jsonfilter -s "$status" -e '@.status.memory_active')" = true ] ||
 	fail 'Target RPC did not report the running RAM service'
+[ "$(jsonfilter -s "$status" -e '@.status.dns_integration')" = none ] &&
+	[ "$(jsonfilter -s "$status" -e '@.config.web.scheme')" = http ] &&
+	[ "$(jsonfilter -s "$status" -e '@.config.web.port')" = 3000 ] ||
+	fail "Deferred overview missed the live DNS mode or management listener: $status"
+
+# Pause only the shell probe in this private root. Do not replace its output,
+# the RPC module, the settings token or the worker that copies RAM data.
+coordinator=/etc/init.d/AdGuardHome
+awk '
+	/^overview_status\(\) \(/ {
+		print
+		print "\t: >/tmp/probe-entered"
+		print "\t/usr/bin/flock -s -w 5 8 8</tmp/probe-gate || exit 2"
+		next
+	}
+	{ print }
+' "$coordinator" >/tmp/probe-script
+chmod 0755 /tmp/probe-script
+exec 9<>/tmp/probe-gate
+/usr/bin/flock -x 9
+mount -o bind /tmp/probe-script "$coordinator"
+ubus -t 5 call luci.adguardhome get_overview 9>&- >/tmp/probe-response &
+probing=$!
+sleep 1
+[ -e /tmp/probe-entered ] && [ ! -s /tmp/probe-response ] || fail 'Probe gate did not engage'
+umount "$coordinator"
+[ "$(ubus -t 1 call luci.adguardhome get_settings_update "{\"token\":\"$token\"}" |
+	jsonfilter -e '@.state')" = done ] || fail 'Overview regressed a completed job'
+revision=$(ubus -t 1 call luci.adguardhome get_settings | jsonfilter -e '@.revision')
+kill -STOP "$supervisor"
+reply=$(ubus -t 1 call luci.adguardhome memory_writeback "{\"revision\":\"$revision\"}") ||
+	fail 'Manual write-back blocked rpcd waiting for procd'
+wb=$(jsonfilter -s "$reply" -e '@.token')
+[ "${#wb}" = 32 ] || fail "Overview blocked submission: $reply"
+exec 9>&-
+ubus -t 1 call luci.adguardhome get_settings >/dev/null || fail 'Write-back stalled settings'
+ubus -t 1 call session list >/dev/null || fail 'Write-back stalled sessions'
+wrong_method get_settings_update "$wb"
+wrong_method get_yaml_update "$wb"
+kill -CONT "$supervisor"
+wait "$probing"
+[ "$(jsonfilter -i /tmp/probe-response -e '@.status.dns_integration')" = unknown ] ||
+	fail 'A probe overlapping a write published stale status'
+i=0
+while [ "$i" -lt 15 ]; do
+	reply=$(ubus -t 2 call luci.adguardhome get_memory_writeback "{\"token\":\"$wb\"}")
+	[ "$(jsonfilter -s "$reply" -e '@.state')" != done ] || break
+	i=$((i + 1))
+	sleep 1
+done
+[ "$(jsonfilter -s "$reply" -e '@.ok')" = true ] || fail "Write-back did not recover: $reply"
+wrong_method get_settings_update "$wb"
+wrong_method get_yaml_update "$token"
+[ "$(ubus -t 5 call luci.adguardhome get_overview | jsonfilter -e '@.config.web.port')" = 3000 ] ||
+	fail 'Management listener was not restored after write-back'
+echo 'ok - live overview, concurrent submission, typed tokens and asynchronous RAM preflight'
 file=/etc/AdGuardHome/data/test-writeback
 disk=/tmp/luci-app-adguardhome-memory/backing-data/test-writeback
 # Verify pending UCI cannot redirect the pressure check away from the live
-# data mount. Only the isolated namespace observes the simulated low RAM.
+# data mount. Keep the integration lock busy, as during a long write-back.
+# Only the isolated namespace observes the simulated low RAM.
+exec 9>>/var/lock/AdGuardHome-integration.lock
+/usr/bin/flock -x -w 5 9 || fail 'Could not hold the integration lock'
 printf 'MemTotal: 131072 kB\nMemAvailable: 512 kB\n' >/tmp/low-memory
 log=/etc/AdGuardHome/data/querylog.json
 echo probe >"$log.1"
@@ -212,8 +280,18 @@ while [ -e "$log.1" ] && [ "$attempt" -lt 42 ]; do
 done
 umount /proc/meminfo
 uci revert adguardhome.config.work_dir
-[ ! -e "$log.1" ] || fail 'Live query log guard missed low memory during pending UCI'
-echo 'ok - monitor relieved RAM pressure with an unrelated pending UCI change'
+[ ! -e "$log.1" ] || fail 'Live query log guard stalled behind the integration lock or pending UCI'
+exec 9>&-
+# The unlink may complete just before the monitor emits its syslog record.
+attempt=0
+while :; do
+	reply=$(ubus -t 2 call luci.adguardhome get_log '{"source":"plugin","lines":100}')
+	jsonfilter -s "$reply" -e '@.log' | grep -Fq "Low space: removed $log.1" && break
+	attempt=$((attempt + 1))
+	[ "$attempt" -lt 4 ] || fail 'Low-space cleanup missing from the plugin log'
+	sleep 1
+done
+echo 'ok - low RAM cleanup under integration lock with pending UCI, confirmed in plugin log'
 echo live >"$file"
 chown 853:853 "$file"
 [ ! -e "$disk" ] || fail 'RAM write reached disk without a checkpoint'

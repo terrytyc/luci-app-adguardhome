@@ -52,10 +52,12 @@ config_list_foreach() {
 		"$3" "$value"
 	done
 }
-load_dnsmasq_section() {
-	config_load dhcp
-	DNSMASQ_SECTION=main
-	DNSMASQ_UCI=dhcp.main
+config_foreach() {
+	local id
+	[ "$2" = dnsmasq ] || return 1
+	for id in $(uci -X show dhcp | sed -n 's/^dhcp\.\([^.]*\)=dnsmasq$/\1/p'); do
+		"$1" "$id"
+	done
 }
 reload_service_if_present() { :; }
 refresh_managed_config_snapshot() { [ "${TEST_SNAPSHOT_FAIL:-0}" != 1 ]; }
@@ -203,18 +205,19 @@ uci revert firewall
 # until the live rule is disabled. Every failure remains retryable, with no
 # transaction delta that could hide the stanza from the next cleanup.
 (
-	uci() {
+	dns_uci() {
 		case "$*" in
-			"-q set firewall.$FIREWALL_SECTION.enabled=0")
+			"set firewall.$FIREWALL_SECTION.enabled=0")
 				[ "$TEST_FW_FAILURE" != set ] || return 1 ;;
-			'-q commit firewall')
-				TEST_FW_COMMITS=$((TEST_FW_COMMITS + 1))
-				[ "$TEST_FW_FAILURE:$TEST_FW_COMMITS" != disable-commit:1 ] &&
-					[ "$TEST_FW_FAILURE:$TEST_FW_COMMITS" != delete-commit:2 ] || return 1 ;;
-			"-q delete firewall.$FIREWALL_SECTION")
+			"delete firewall.$FIREWALL_SECTION")
 				[ "$TEST_FW_FAILURE" != delete ] || return 1 ;;
 		esac
-		uci_actual "$@"
+		uci_actual -q -c "$dns_private_dir" "$1" "$dns_private_dir/$2"
+	}
+	mv() {
+		[ "$TEST_FW_FAILURE:$TEST_FW_RELOADS" != disable-commit:0 ] &&
+			[ "$TEST_FW_FAILURE:$TEST_FW_RELOADS" != delete-commit:1 ] || return 1
+		command mv "$@"
 	}
 	reload_service_if_present() {
 		[ "$*" = '/etc/init.d/firewall reload' ] || return 1
@@ -227,7 +230,7 @@ uci revert firewall
 		TEST_FW_FAILURE=""
 		seed_config
 		TEST_FW_FAILURE="$failure"
-		TEST_FW_COMMITS=0 TEST_FW_RELOADS=0 TEST_FW_LIVE=1
+		TEST_FW_RELOADS=0 TEST_FW_LIVE=1
 		if clear_firewall_redirect; then
 			printf 'firewall cleanup ignored %s failure\n' "$failure" >&2
 			exit 1
@@ -340,6 +343,7 @@ fi
 			TYPE) actual=dnsmasq ;;
 			server_LENGTH) actual=1 ;;
 			server) actual="$loaded_servers" ;;
+			luci_adguardhome_owner) actual="$(uci -q get dhcp.main.luci_adguardhome_owner || true)" ;;
 			*) return 1 ;;
 		esac
 		eval "$1=\$actual"
@@ -373,6 +377,105 @@ fi
 		[ -z "$(uci changes dhcp)" ] && [ -z "$(uci changes adguardhome)" ]
 	done
 )
+
+# A third-party edit arriving after the guard must never be committed or
+# reverted. Inject it both inside the private copy and across slower barriers.
+(
+	for conflict in stage reload replace; do
+		seed_config
+		dns_uci() {
+			if [ "$conflict:$1" = stage:set ]; then
+				uci set firewall.defaults.forward=ACCEPT
+			fi
+			uci_actual -q -c "$dns_private_dir" "$1" "$dns_private_dir/$2"
+		}
+		reload_service_if_present() {
+			case "$conflict" in
+				reload) uci set firewall.defaults.forward=ACCEPT ;;
+				replace)
+					uci set "firewall.$FIREWALL_SECTION.name=Foreign"
+					uci commit firewall ;;
+			esac
+		}
+		if clear_firewall_redirect; then exit 1; fi
+		if [ "$conflict" = replace ]; then
+			[ "$(uci get "$UCI_CONFIG_DIRECTORY/firewall.$FIREWALL_SECTION.name")" = Foreign ]
+		else
+			[ "$(uci get "$UCI_CONFIG_DIRECTORY/firewall.defaults.forward")" = REJECT ]
+			[ "$(uci changes firewall)" = "firewall.defaults.forward='ACCEPT'" ]
+			uci revert firewall
+			conflict=none
+			clear_firewall_redirect
+		fi
+	done
+)
+(
+	seed_config
+	clear_managed_dnsmasq_upstream
+	memory_durability_barrier() { uci set dhcp.lan.start=222; }
+	if set_dnsmasq_upstream; then exit 1; fi
+	[ "$(uci changes dhcp)" = "dhcp.lan.start='222'" ]
+	[ "$(uci get "$UCI_CONFIG_DIRECTORY/dhcp.lan.start")" = 100 ]
+	if uci -q get dhcp.main.server; then exit 1; fi
+	uci revert dhcp
+	memory_durability_barrier() { :; }
+	set_dnsmasq_upstream
+	reload_service_if_present() { uci set adguardhome.luci.redirect=none; }
+	if clear_managed_dnsmasq_upstream; then exit 1; fi
+	[ "$(uci changes adguardhome)" = "adguardhome.luci.redirect='none'" ]
+	if uci -q get "$UCI_CONFIG_DIRECTORY/adguardhome.luci.redirect"; then exit 1; fi
+	[ "$(uci get adguardhome.luci.managed_dnsmasq_upstream)" = 53335 ]
+	uci revert adguardhome
+	reload_service_if_present() { :; }
+	clear_managed_dnsmasq_upstream
+)
+
+# The token follows renamed/reordered instances. Never apply an old noresolv
+# value to a replacement, even when it is the only remaining dnsmasq section.
+for identity in replacement retry renamed copied-server; do
+	printf "config dnsmasq 'main'\n option noresolv '0'\n" | uci import dhcp
+	printf "config luci 'luci'\n" | uci import adguardhome
+	set_dnsmasq_upstream
+	[ "$(uci get dhcp.main.luci_adguardhome_owner)" = "$(uci get adguardhome.luci.managed_dnsmasq_owner)" ]
+	case "$identity" in
+		replacement|copied-server)
+			uci delete dhcp.main
+			uci set dhcp.new=dnsmasq
+			uci set dhcp.new.noresolv=1
+			uci add_list dhcp.new.server=192.0.2.1
+			[ "$identity" != copied-server ] || uci add_list 'dhcp.new.server=127.0.0.1#53335'
+			uci commit dhcp
+			original="$(cksum <"$test_tmp/config/dhcp")"
+			if [ "$identity" = replacement ]; then
+				clear_managed_dnsmasq_upstream
+			else
+				if clear_managed_dnsmasq_upstream; then exit 1; fi
+				[ "$(uci get adguardhome.luci.managed_dnsmasq_upstream)" = 53335 ]
+			fi
+			[ "$(cksum <"$test_tmp/config/dhcp")" = "$original" ]
+			;;
+		retry|renamed)
+			uci set dhcp.new=dnsmasq
+			uci set dhcp.new.noresolv=1
+			uci reorder dhcp.new=0
+			uci rename dhcp.main=moved
+			uci commit dhcp
+			if [ "$identity" = retry ]; then
+				reload_service_if_present() { return 1; }
+				if clear_managed_dnsmasq_upstream; then exit 1; fi
+				if uci -q get dhcp.moved.server; then exit 1; fi
+				[ "$(uci get adguardhome.luci.managed_dnsmasq_upstream)" = 53335 ]
+			fi
+			reload_service_if_present() { :; }
+			clear_managed_dnsmasq_upstream
+			[ "$(uci get dhcp.new.noresolv)" = 1 ]
+			[ "$(uci get dhcp.moved.noresolv)" = 0 ]
+			if uci -q get dhcp.moved.luci_adguardhome_owner ||
+			   uci -q get adguardhome.luci.managed_dnsmasq_owner ||
+			   uci -q get adguardhome.luci.managed_dnsmasq_upstream; then exit 1; fi
+			;;
+	esac
+done
 
 # The real settings loader must tell monitoring that an ordinary pending edit
 # is busy, without stopping a healthy core or touching DNS/the user's delta.

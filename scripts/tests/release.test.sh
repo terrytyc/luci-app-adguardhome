@@ -274,7 +274,7 @@ case "$1" in
 				mkdir -p "$4/www/luci-static/resources/adguardhome"
 				css='.adguardhome-view .adguardhome-editor{padding:.75rem}'
 				if grep -qx '# payload-yaml-gutter: valid' "$5"; then
-					css='.adguardhome-view .adguardhome-editor{left:var(--adguardhome-yaml-gutter);width:calc(100% - var(--adguardhome-yaml-gutter));padding:.75rem}'
+					css='.adguardhome-view .adguardhome-yaml-viewport{left:var(--adguardhome-yaml-gutter);width:calc(100% - var(--adguardhome-yaml-gutter))}.adguardhome-view .adguardhome-editor{width:100%;padding:.75rem}'
 				fi
 				printf '%s\n' "$css" >"$4/www/luci-static/resources/adguardhome/style.css" ;;
 		esac ;;

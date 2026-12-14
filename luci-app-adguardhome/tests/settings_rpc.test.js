@@ -240,7 +240,7 @@ const startSource = extractFunction('start_settings_process');
 assert.doesNotMatch(updateSource, /\blaunched\b/,
 	'settings must not retain an unreachable post-launch catch branch');
 assert.match(updateSource,
-	/prepare_yaml_job\(token, expected_revision, candidate\.revision\)/,
+	/prepare_yaml_job\(token, expected_revision, candidate\.revision, 'settings'\)/,
 	'settings and YAML transactions must share one job lock');
 assert.doesNotMatch(updateSource, /candidate\.revision == current\.revision|unchanged/,
 	'every Save & Apply must reach the coordinator even when values are unchanged');
@@ -281,7 +281,7 @@ assert.doesNotMatch(finishSettingsSource,
 	/settings_snapshot|service_running|exitcode|\.code|\.signal|settings_process_succeeded/,
 	'the callback may only trust the init-written authenticated terminal record');
 assert.match(finishSettingsSource,
-	/^function finish_settings_process\(token, expected_hash, candidate_hash,\s*held_lock\)/,
+	/^function finish_settings_process\(token, expected_hash, candidate_hash,\s*held_lock, kind\)/,
 	'the callback signature must not accept a process wait status');
 
 const expectedHash = '1'.repeat(64);
@@ -364,10 +364,11 @@ for (const [ enabled, location ] of [ [ true, legacyWorkDir ], [ false, '/etc/co
 launchSandbox.sha256 = sandbox.sha256;
 launchSandbox.valid_work_dir = sandbox.api.valid_work_dir;
 launchSandbox.memory_state_active = () => true;
-launchSandbox.service_running = () => true;
+launchSandbox.service_running = () => assert.fail('manual write-back must leave procd queries to the worker');
 launchSandbox.settings_snapshot = () => ({ ...snapshot, run_from_memory: true });
 let writebackJob;
-launchSandbox.prepare_yaml_job = (jobToken, expected, hash) => {
+launchSandbox.prepare_yaml_job = (jobToken, expected, hash, kind) => {
+	assert.equal(kind, 'writeback');
 	writebackJob = [ jobToken, expected, hash ];
 	return { token: jobToken, lock: {}, lock_descriptor: 193 };
 };
@@ -397,9 +398,7 @@ for (const revision of [ '', null, 'bad', expectedHash ])
 launchSandbox.memory_state_active = () => false;
 assert.ok(launchSandbox.writeback(snapshot.revision).error);
 launchSandbox.memory_state_active = () => true;
-launchSandbox.service_running = () => false;
-assert.ok(launchSandbox.writeback(snapshot.revision).error);
-launchSandbox.service_running = () => true;
+assert.equal(launchSandbox.writeback(snapshot.revision).accepted, true);
 launchSandbox.settings_snapshot = () => snapshot;
 assert.ok(launchSandbox.writeback(snapshot.revision).error);
 launchSandbox.prepare_yaml_job = () => ({ token, lock: {}, lock_descriptor: 193 });
@@ -438,6 +437,7 @@ vm.runInContext(`${finishSettingsSource}\nthis.finish = finish_settings_process;
 	finishSandbox, { filename: rpcPath });
 
 record = {
+	kind: 'settings',
 	state: 'success',
 	sha256: candidateHash,
 	expected_hash: expectedHash,
@@ -445,32 +445,33 @@ record = {
 };
 replacements = [];
 closes = 0;
-finishSandbox.finish(token, expectedHash, candidateHash, {});
+finishSandbox.finish(token, expectedHash, candidateHash, {}, 'settings');
 assert.deepEqual(replacements, [],
 	'a valid init-written success terminal must survive callback completion');
 assert.equal(closes, 1);
 
 record = {
+	kind: 'settings',
 	state: 'running',
 	expected_hash: expectedHash,
 	candidate_hash: candidateHash,
 };
 replacements = [];
 closes = 0;
-finishSandbox.finish(token, expectedHash, candidateHash, {});
+finishSandbox.finish(token, expectedHash, candidateHash, {}, 'settings');
 assert.deepEqual(replacements, [{
 	token,
-	content: `indeterminate:${expectedHash}:${candidateHash}\n`,
+	content: `indeterminate:${expectedHash}:${candidateHash}:settings\n`,
 }], 'a killed coordinator without a terminal marker must be indeterminate');
 assert.equal(closes, 1);
 
 record = null;
 replacements = [];
 closes = 0;
-finishSandbox.finish(token, expectedHash, candidateHash, {});
+finishSandbox.finish(token, expectedHash, candidateHash, {}, 'writeback');
 assert.deepEqual(replacements, [{
 	token,
-	content: `indeterminate:${expectedHash}:${candidateHash}\n`,
+	content: `indeterminate:${expectedHash}:${candidateHash}:writeback\n`,
 }], 'a missing terminal marker must never become success');
 assert.equal(closes, 1);
 assert.match(source, /get_settings:\s*\{/);
@@ -522,7 +523,7 @@ const jobSandbox = {
 	},
 	replace_yaml_job(jobToken, content) {
 		assert.equal(jobToken, token);
-		assert.equal(content, `indeterminate:${expectedHash}:${candidateHash}\n`);
+		assert.equal(content, `indeterminate:${expectedHash}:${candidateHash}:${jobFixture.record.kind}\n`);
 		jobFixture.recoveries++;
 		if (jobFixture.recoverySucceeds)
 			jobFixture.record = { ...jobFixture.record, state: 'indeterminate' };
@@ -534,10 +535,11 @@ vm.runInContext(extractFunction('mark_yaml_job_indeterminate') + '\n' +
 extractFunction('update_job_status') + '\nthis.query = update_job_status;',
 jobSandbox, { filename: rpcPath });
 
+let currentKind = 'yaml';
 function resetJob(state) {
 	Object.assign(jobFixture, {
 		record: state ? {
-			state, expected_hash: expectedHash, candidate_hash: candidateHash,
+			state, kind: currentKind, expected_hash: expectedHash, candidate_hash: candidateHash,
 			sha256: candidateHash, restarted: true,
 		} : null,
 		lockAvailable: true, lockError: null, recoverySucceeds: true,
@@ -547,6 +549,7 @@ function resetJob(state) {
 }
 
 for (const settings of [ false, true ]) {
+	currentKind = settings ? 'settings' : 'yaml';
 	const query = token => jobSandbox.query(token, settings);
 	const label = settings ? 'settings' : 'YAML';
 	const title = settings ? 'Settings' : 'YAML';
@@ -613,12 +616,14 @@ for (const settings of [ false, true ]) {
 	assert.equal(query(token).error, `Unable to release ${label} update lock`);
 }
 
+currentKind = 'yaml';
 resetJob('running');
 jobFixture.stageRemovalSucceeds = false;
 assert.match(jobSandbox.query(token, false).error, /Unable to recover interrupted YAML/);
 assert.equal(jobFixture.recoveries, 0, 'failed stage cleanup must retain the pending recovery record');
 
 for (const state of [ 'success', 'failure', 'running', 'indeterminate' ]) {
+	currentKind = 'writeback';
 	resetJob(state);
 	jobFixture.record.restarted = false;
 	const result = jobSandbox.query(token, 'writeback');
@@ -644,8 +649,8 @@ const writeFixture = {};
 const jobDirectory = '/var/run/luci-app-adguardhome-yaml';
 const jobPath = `${jobDirectory}/${token}`;
 const temporaryPath = `${jobDirectory}/.${token}.rpcd-${'4'.repeat(32)}`;
-const pending = `pending:${expectedHash}:${candidateHash}\n`;
-const terminal = `indeterminate:${expectedHash}:${candidateHash}\n`;
+const pending = `pending:${expectedHash}:${candidateHash}:yaml\n`;
+const terminal = `indeterminate:${expectedHash}:${candidateHash}:yaml\n`;
 function resetWrites() {
 	Object.assign(writeFixture, {
 		directory: true, entries: new Map(), ensureCalls: 0,
@@ -673,7 +678,7 @@ const writeSandbox = {
 	type: value => Array.isArray(value) ? 'array' : typeof value,
 	length: value => value.length,
 	match: (value, expression) => value.match(expression),
-	substr: (value, start) => value.substr(start),
+	substr: (value, start, count) => value.substr(start, count),
 	push: (values, value) => values.push(value),
 	config_path: () => writeFixture.pathUnavailable ? null : '/etc/AdGuardHome/AdGuardHome.yaml',
 	random_token: () => '4'.repeat(32),
@@ -752,11 +757,11 @@ for (const read of [ () => writeSandbox.api.read_yaml_job(token), () => writeSan
 
 resetWrites();
 writeFixture.directory = false;
-assert.equal(writeSandbox.api.write_new_yaml_job(token, expectedHash, candidateHash), true);
+assert.equal(writeSandbox.api.write_new_yaml_job(token, expectedHash, candidateHash, 'yaml'), true);
 assert.equal(writeFixture.ensureCalls, 1, 'only creation may establish the private job directory');
 assert.equal(writeFixture.entries.get(jobPath), pending);
 assert.equal(writeFixture.entries.has(temporaryPath), false);
-assert.equal(writeSandbox.api.write_new_yaml_job(token, expectedHash, candidateHash), false,
+assert.equal(writeSandbox.api.write_new_yaml_job(token, expectedHash, candidateHash, 'yaml'), false,
 	'create-only must refuse an existing job record');
 assert.equal(writeFixture.entries.get(jobPath), pending);
 assert.equal(writeSandbox.api.replace_yaml_job(token, terminal), true);
@@ -770,7 +775,7 @@ for (const [state, reason, message] of [
 	[ 'indeterminate', 'unverified', /result could not be confirmed/ ],
 ]) {
 	resetWrites();
-	const content = `${state}:${expectedHash}:${candidateHash}${reason ? ':' + reason : ''}\n`;
+	const content = `${state}:${expectedHash}:${candidateHash}${reason ? ':' + reason : ''}:yaml\n`;
 	writeFixture.entries.set(jobPath, content);
 	const result = writeSandbox.api.update_job_status(token, false);
 	assert.equal(result.state, 'done');
@@ -799,7 +804,7 @@ assert.equal(writeFixture.entries.size, 0);
 
 for (const operation of [ 'create', 'replace' ]) {
 	const write = () => operation === 'create'
-		? writeSandbox.api.write_new_yaml_job(token, expectedHash, candidateHash)
+		? writeSandbox.api.write_new_yaml_job(token, expectedHash, candidateHash, 'yaml')
 		: writeSandbox.api.replace_yaml_job(token, terminal);
 	for (const failure of [ 'partial-write', 'flush', 'close', 'rename', 'throw' ]) {
 		resetWrites();
@@ -833,10 +838,17 @@ console.log('shared atomic job writer creation/replacement policy tests passed')
 resetWrites();
 writeFixture.entries.set(jobPath, pending);
 writeFixture.busy = true;
-const reused = writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash);
+for (const other of [ 'settings', 'writeback' ]) {
+	assert.match(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, other).error,
+		/in progress/, 'matching digests cannot alias a different operation');
+	assert.match(writeSandbox.api.update_job_status(token, other === 'settings' ? true : other).error,
+		/unavailable/, 'wrong status method must not observe an active task');
+	assert.equal(writeFixture.entries.get(jobPath), pending);
+}
+const reused = writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml');
 assert.equal(reused.token, token);
 assert.equal(reused.reused, true);
-writeFixture.entries.set(jobPath, `success:${candidateHash}:1:${expectedHash}:${candidateHash}\n`);
+writeFixture.entries.set(jobPath, `success:${candidateHash}:1:${expectedHash}:${candidateHash}:yaml\n`);
 writeFixture.busy = false;
 const firstObserver = writeSandbox.api.update_job_status(token, false);
 assert.equal(firstObserver.ok, true);
@@ -844,29 +856,52 @@ assert.deepEqual(writeSandbox.api.update_job_status(reused.token, false), firstO
 	'two callers sharing a real stored token must both read its terminal result');
 assert.equal(writeFixture.entries.has(jobPath), true);
 
+// Upgrades can encounter untyped tasks from a still running older worker.
+// Never relabel those results or reuse their token, even with identical hashes.
+for (const state of [ 'pending', 'running:123' ]) {
+	resetWrites();
+	const legacy = `${state}:${expectedHash}:${candidateHash}\n`;
+	writeFixture.entries.set(jobPath, legacy);
+	writeFixture.busy = true;
+	for (const method of [ false, true, 'writeback' ])
+		assert.match(writeSandbox.api.update_job_status(token, method).error, /unavailable/);
+	assert.match(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml').error, /in progress/);
+	assert.equal(writeFixture.entries.get(jobPath), legacy);
+	writeFixture.busy = false;
+	assert.match(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml').error, /interrupted/);
+	assert.match(writeFixture.entries.get(jobPath), /^indeterminate:/);
+	assert.equal(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml').reused, false);
+	assert.match(writeSandbox.api.update_job_status(token, false).error, /unavailable/);
+}
+
 resetWrites();
 writeFixture.entries.set(`${jobDirectory}/removing`, '');
 const maintenance = writeSandbox.api.prepare_yaml_job(
-	'5'.repeat(32), expectedHash, candidateHash);
+	'5'.repeat(32), expectedHash, candidateHash, 'yaml');
 assert.match(maintenance.error, /package maintenance/);
 assert.equal(writeFixture.entries.size, 1, 'maintenance must not create a pending job');
 assert.equal(writeFixture.lockCloses, 1);
 
 for (const settings of [ false, true, 'writeback' ]) {
+	const kind = settings === 'writeback' ? 'writeback' : settings ? 'settings' : 'yaml';
 	for (const terminalState of [
-		`success:${candidateHash}:1:${expectedHash}:${candidateHash}\n`,
-		`failure:${expectedHash}:${candidateHash}\n`,
-		`indeterminate:${expectedHash}:${candidateHash}\n`,
+		`success:${candidateHash}:1:${expectedHash}:${candidateHash}:${kind}\n`,
+		`failure:${expectedHash}:${candidateHash}:${kind}\n`,
+		`indeterminate:${expectedHash}:${candidateHash}:${kind}\n`,
 	]) {
 		resetWrites();
 		writeFixture.entries.set(jobPath, terminalState);
 		const completed = writeSandbox.api.update_job_status(token, settings);
+		assert.equal(completed.state, 'done');
+		const wrongKind = settings ? false : 'writeback';
+		assert.match(writeSandbox.api.update_job_status(token, wrongKind).error, /unavailable/);
 		assert.deepEqual(writeSandbox.api.update_job_status(token, settings), completed,
 			'the current result remains readable after a repeated query');
 		const nextToken = '5'.repeat(32);
 		assert.equal(writeSandbox.api.prepare_yaml_job(
-			nextToken, candidateHash, '6'.repeat(64)).reused, false);
+			nextToken, candidateHash, '6'.repeat(64), 'yaml').reused, false);
 		writeFixture.busy = true;
+		assert.match(writeSandbox.api.update_job_status(token, wrongKind).error, /unavailable/);
 		assert.deepEqual(writeSandbox.api.update_job_status(token, settings), completed,
 			'another submission must not hide the previous completed task while its worker holds the lock');
 		assert.equal(writeFixture.entries.has(jobPath), false);
@@ -885,7 +920,7 @@ writeFixture.pathUnavailable = true;
 writeFixture.entries.set(jobPath, terminal);
 const offlineStage = `${activeYaml}.luci-${token}`;
 writeFixture.entries.set(offlineStage, 'underlying storage must stay untouched');
-assert.equal(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash).reused, false,
+assert.equal(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml').reused, false,
 	'an interrupted task must not block settings recovery while its disk is offline');
 assert.equal(writeFixture.entries.has(offlineStage), true,
 	'offline cleanup must not remove a same-named file in the underlying filesystem');
@@ -898,7 +933,7 @@ for (const retained of [ 1, 15, 16 ]) {
 		writeFixture.entries.set(`${jobDirectory}/${oldToken}`, terminal);
 	const oldStage = `${activeYaml}.luci-${oldTokens[0]}`;
 	writeFixture.entries.set(oldStage, 'orphaned stage');
-	assert.equal(writeSandbox.api.prepare_yaml_job(token, expectedHash, candidateHash).reused, false);
+	assert.equal(writeSandbox.api.prepare_yaml_job(token, expectedHash, candidateHash, 'yaml').reused, false);
 	assert.equal(writeFixture.entries.has(oldStage), false,
 		'orphaned YAML stages must be cleaned by the next write, before its workdir can change');
 	assert.equal(writeFixture.entries.get(activeYaml), 'active YAML must survive');
@@ -911,11 +946,11 @@ for (const retained of [ 1, 15, 16 ]) {
 resetWrites();
 writeFixture.entries.set(jobPath, terminal);
 writeFixture.failure = 'flush';
-assert.ok(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash).error);
+assert.ok(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml').error);
 assert.equal(writeSandbox.api.update_job_status(token, false).indeterminate, true,
 	'failure to create a new pending record must not lose the previous result');
 writeFixture.failure = '';
-assert.ok(writeSandbox.api.prepare_yaml_job(token, expectedHash, candidateHash).error,
+assert.ok(writeSandbox.api.prepare_yaml_job(token, expectedHash, candidateHash, 'yaml').error,
 	'a reused token must not shadow its own archive');
 writeFixture.entries.set(`${jobDirectory}/.done-1-${token}`, pending);
 assert.match(writeSandbox.api.update_job_status(token, false).error, /unavailable/,
@@ -924,7 +959,7 @@ assert.match(writeSandbox.api.update_job_status(token, false).error, /unavailabl
 resetWrites();
 for (let index = 1; index <= 12; index++) {
 	const next = index.toString(16).repeat(32);
-	assert.equal(writeSandbox.api.prepare_yaml_job(next, expectedHash, candidateHash).reused, false);
+	assert.equal(writeSandbox.api.prepare_yaml_job(next, expectedHash, candidateHash, 'yaml').reused, false);
 	assert.equal(writeSandbox.api.replace_yaml_job(next, terminal), true);
 	assert.equal(writeFixture.entries.size, Math.min(9, index));
 	writeFixture.entries = new Map([ ...writeFixture.entries ].reverse());
@@ -937,7 +972,7 @@ resetWrites();
 writeFixture.entries.set(jobPath, terminal);
 const oversizedStage = `${activeYaml}.luci-${token}`;
 writeFixture.entries.set(oversizedStage, 'x'.repeat(512 * 1024 + 1));
-assert.ok(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash).error);
+assert.ok(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml').error);
 assert.equal(writeFixture.entries.has(oversizedStage), true, 'unsafe stage files must never be removed');
 assert.equal(writeFixture.entries.get(jobPath), terminal, 'failed cleanup must retain the recovery record');
 assert.equal(writeFixture.lockCloses, 1);

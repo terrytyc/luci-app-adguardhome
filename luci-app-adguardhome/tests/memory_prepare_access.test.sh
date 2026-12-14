@@ -59,6 +59,7 @@ run_bounded() {
 		shift 3
 		if [ "$operation" = AGHDataScan ]; then
 			printf '%s\n' "$4" >>"$test_tmp/scans"
+			[ "${TEST_FAIL_RETIRE:-0}" != 1 ] || [ "$4" != "$MEMORY_WORK_DIR" ] || return 125
 			[ "${TEST_FAIL_SCAN:-0}" != 1 ] || [ "$4" != "$MEMORY_DATA_DIR" ] || return 1
 		fi
 		[ "$operation" != AGHMemoryCheck ] || printf '%s\n' "$4" >>"$test_tmp/scans"
@@ -281,6 +282,63 @@ remove_prepared
 		remove_prepared
 		[ "$(cat "$persistent_work_dir/data/saved")" = 'RAM update' ]
 	done
+)
+
+# If official path restoration cannot allocate scratch space, restore the
+# original pair without depending on a fresh scan or rewriting the record.
+(
+	set_fixture restore-failed
+	seed_data
+	memory_prepare_runtime_locked
+	chown 853:853 "$persistent_work_dir"
+	state_inode="$(stat -c %i "$MEMORY_STATE_FILE")"
+	memory_restore_official_persistent_paths() {
+		run_bounded() { return 125; }
+		return 1
+	}
+	if memory_deactivate_locked; then exit 1; fi
+	[ "$(stat -c %i "$MEMORY_STATE_FILE")" = "$state_inode" ]
+	[ "$MEMORY_MOUNTS_SUSPENDED" = 0 ]
+	memory_state_load light
+	memory_bindings_valid "$persistent_work_dir"
+)
+
+# A final scan can fail after the copied data and official paths are durable.
+# A new wrapper invocation must authenticate the retired state and finish
+# without replaying an outdated RAM copy. Missing binds alone never suffice.
+(
+	set_fixture retired
+	seed_data
+	memory_prepare_runtime_locked
+	chown 853:853 "$persistent_work_dir"
+	printf 'RAM update\n' >"$MEMORY_DATA_DIR/saved"
+	TEST_FAIL_RETIRE=1
+	if memory_deactivate_locked; then exit 1; fi
+	[ -f "$MEMORY_STATE_FILE.retired" ] && [ ! -e "$MEMORY_STATE_FILE" ]
+	[ "$(cat "$persistent_work_dir/data/saved")" = 'RAM update' ]
+	[ "$(cat "$MEMORY_DATA_DIR/saved")" = 'RAM update' ]
+	MEMORY_MOUNTS_SUSPENDED=0 MEMORY_STATE_VALIDATED=0 MEMORY_ACTIVE=0 TEST_FAIL_RETIRE=0
+	mv "$MEMORY_STATE_FILE.retired" "$MEMORY_STATE_FILE"
+	memory_discard_incomplete_runtime_locked "$persistent_work_dir"
+	rc=0; memory_state_load light || rc=$?
+	[ "$rc" = 2 ]
+	mv "$MEMORY_STATE_FILE" "$MEMORY_STATE_FILE.retired"
+	# A foreign mount, even a bind of the same inode, and a replaced data
+	# directory are both unsafe. Neither can authorize retirement.
+	/bin/mount -o bind "$persistent_work_dir/data" "$persistent_work_dir/data"
+	if memory_discard_incomplete_runtime_locked "$persistent_work_dir"; then exit 1; fi
+	path_is_exact_mountpoint "$persistent_work_dir/data"
+	/bin/umount "$persistent_work_dir/data"
+	mv "$persistent_work_dir/data" "$persistent_work_dir/old-data"
+	mkdir "$persistent_work_dir/data"
+	if memory_discard_incomplete_runtime_locked "$persistent_work_dir"; then exit 1; fi
+	[ -f "$MEMORY_DATA_DIR/saved" ] && [ -f "$MEMORY_STATE_FILE.retired" ]
+	rmdir "$persistent_work_dir/data"
+	mv "$persistent_work_dir/old-data" "$persistent_work_dir/data"
+	printf 'new disk state\n' >"$persistent_work_dir/data/saved"
+	memory_discard_incomplete_runtime_locked "$persistent_work_dir"
+	[ ! -e "$MEMORY_RUNTIME_DIR" ]
+	[ "$(cat "$persistent_work_dir/data/saved")" = 'new disk state' ]
 )
 
 # Failed copies restore the original parent access and remove only unpublished

@@ -10,6 +10,8 @@
 // ponytail: keep large files on the native textarea instead of rebuilding a full syntax DOM.
 const MAX_HIGHLIGHT_LENGTH = 128 * 1024;
 const MAX_HIGHLIGHT_LINES = 5000;
+// WebKit can give one very long line different widths in a textarea and pre.
+const MAX_HIGHLIGHT_LINE_LENGTH = 32 * 1024;
 
 const callGetYaml = rpc.declare({
 	object: 'luci.adguardhome',
@@ -116,13 +118,19 @@ function highlightYamlLine(line) {
 	const commentOffset = yamlCommentOffset(line);
 	const content = commentOffset < 0 ? line : line.slice(0, commentOffset);
 	const comment = commentOffset < 0 ? '' : line.slice(commentOffset);
-	const mapping = content.includes(':') && content.match(/^(\s*(?:-\s+)?)([^:#][^:]*?)(\s*:\s*)([\s\S]*)$/);
+	// Split once. Backtracking over spaces before a later colon (e.g. a URL)
+	// used to freeze input even below the highlighting size limit.
+	const colon = content.indexOf(':');
+	const prefix = content.match(/^\s*(?:-\s+)?/)[0];
+	const key = colon > prefix.length ? content.slice(prefix.length, colon).trimEnd() : '';
+	const mapping = key && key[0] !== '#';
 	const sequence = mapping ? null : content.match(/^(\s*-\s+)([\s\S]*)$/);
 	let highlighted;
 
 	if (mapping) {
-		highlighted = escapeHtml(mapping[1]) + yamlToken('key', mapping[2]) +
-			escapeHtml(mapping[3]) + highlightYamlScalar(mapping[4]);
+		highlighted = escapeHtml(prefix) + yamlToken('key', key) +
+			escapeHtml(content.slice(prefix.length + key.length, colon + 1)) +
+			highlightYamlScalar(content.slice(colon + 1));
 	} else if (sequence) {
 		highlighted = escapeHtml(sequence[1]) + highlightYamlScalar(sequence[2]);
 	} else {
@@ -159,7 +167,7 @@ function yamlTextOrigin(element) {
 function yamlTextWidthsMatch(editor, layer, editorStyle, layerStyle) {
 	const typography = [ 'fontFamily', 'fontSize', 'fontStyle', 'fontWeight', 'fontStretch',
 		'fontFeatureSettings', 'fontVariationSettings', 'letterSpacing', 'wordSpacing',
-		'lineHeight', 'tabSize', 'textIndent', 'textTransform' ];
+		'lineHeight', 'tabSize', 'textIndent', 'textTransform', 'textAlign', 'direction' ];
 	if (typography.some(key => editorStyle[key] !== layerStyle[key]))
 		return false;
 
@@ -174,11 +182,17 @@ function yamlTextWidthsMatch(editor, layer, editorStyle, layerStyle) {
 	for (const key of typography)
 		input.style[key] = editorStyle[key];
 	const row = E('span', { class: 'adguardhome-yaml-line active', style: hidden + 'width:max-content;' });
-	row.innerHTML = highlightYamlLine(sample);
 	try {
 		editor.before(input);
 		layer.append(row);
-		return Math.abs(input.scrollWidth - row.offsetWidth) <= 1;
+		for (const text of [ sample, 'address: example.test', 'enabled: false' ]) {
+			input.value = text;
+			row.innerHTML = highlightYamlLine(text);
+			if (Math.abs(input.scrollWidth - row.offsetWidth) > 1 ||
+			    Math.abs(row.offsetHeight - parseFloat(editorStyle.lineHeight)) > 1)
+				return false;
+		}
+		return true;
 	} finally {
 		row.remove();
 		input.remove();
@@ -213,9 +227,7 @@ return view.extend({
 		this.yamlPath = result.path;
 		this.loadedYaml = result.content;
 		this.yamlPageHide?.();
-		const mobile = window.matchMedia?.('(max-width: 700px), (any-pointer: coarse)');
-		const useMobile = () => mobile?.matches === true || window.navigator?.maxTouchPoints > 0;
-		this.yamlMobile = useMobile();
+		this.operationBusy = false;
 		this.yamlMisaligned = false;
 		this.yamlStylesLoaded = false;
 		let layoutFrame = null;
@@ -226,12 +238,8 @@ return view.extend({
 				layoutFrame = null;
 				if (!operation.isPageActive(pageScope))
 					return;
-				const nextMobile = useMobile();
-				if (this.yamlMobile !== nextMobile) {
-					this.yamlMobile = nextMobile;
-					this.refreshYamlEditor();
-				} else
-					this.checkYamlAlignment();
+				this.measureYamlGutter();
+				this.checkYamlAlignment();
 			});
 		};
 		const beforeUnload = event => {
@@ -247,7 +255,7 @@ return view.extend({
 			window.removeEventListener('resize', checkLayout);
 			window.removeEventListener('orientationchange', checkLayout);
 			window.document?.fonts?.removeEventListener('loadingdone', checkLayout);
-			mobile?.removeEventListener?.('change', checkLayout);
+			resizeObserver?.disconnect();
 			if (layoutFrame != null)
 				window.cancelAnimationFrame(layoutFrame);
 		};
@@ -255,11 +263,10 @@ return view.extend({
 		window.addEventListener('resize', checkLayout);
 		window.addEventListener('orientationchange', checkLayout);
 		window.document?.fonts?.addEventListener('loadingdone', checkLayout);
-		mobile?.addEventListener?.('change', checkLayout);
 		this.editorNotice = E('p', { class: 'alert-message error', role: 'status', hidden: true });
 		this.draftStatus = E('span', { class: 'adguardhome-yaml-draft', role: 'status', hidden: true }, _('Unsaved changes'));
 		this.highlightNotice = E('span', { hidden: true }, [
-			_('Syntax highlighting is disabled for large files; editing and validation are unchanged.'), ' ',
+			_('Syntax highlighting is off for large files or very long lines. Editing and validation remain available.'), ' ',
 		]);
 		this.yamlLineNumbers = E('pre', {
 			class: 'adguardhome-yaml-lines',
@@ -285,12 +292,22 @@ return view.extend({
 			keyup: () => this.updateActiveYamlLine(),
 			select: () => this.updateActiveYamlLine(),
 		}, [ result.content ]);
-		this.yamlEditorFrame = E('div', { class: 'adguardhome-yaml-editor' }, [
-			this.yamlLineNumbers,
+		// Both layers start at x=0 in a separate viewport. The gutter never
+		// contributes to the native textarea's padding or scroll offset.
+		this.yamlViewport = E('div', { class: 'adguardhome-yaml-viewport' }, [
 			this.yamlHighlight,
 			this.yamlEditor,
 		]);
+		this.yamlEditorFrame = E('div', { class: 'adguardhome-yaml-editor' }, [
+			this.yamlLineNumbers,
+			this.yamlViewport,
+		]);
+		const resizeObserver = window.ResizeObserver ? new window.ResizeObserver(checkLayout) : null;
+		resizeObserver?.observe(this.yamlEditorFrame);
 		this.yamlLineCount = null;
+		this.yamlLineHeight = 21;
+		this.yamlVisibleLines = 64;
+		this.yamlFirstLine = 0;
 		this.yamlLines = null;
 		this.yamlPlainText = null;
 		this.refreshYamlEditor();
@@ -519,28 +536,22 @@ return view.extend({
 		const cursor = Number.isInteger(this.yamlEditor.selectionStart)
 			? this.yamlEditor.selectionStart
 			: 0;
-		const native = this.yamlMobile || this.yamlMisaligned;
-		const lines = native || content.length > MAX_HIGHLIGHT_LENGTH ? null : content.split('\n');
-		const plainText = lines == null || lines.length > MAX_HIGHLIGHT_LINES;
+		const lines = this.yamlMisaligned || content.length > MAX_HIGHLIGHT_LENGTH ? null : content.split('\n');
+		const count = lines ? lines.length : yamlActiveLine(content, content.length) + 1;
+		const plainText = lines == null || lines.length > MAX_HIGHLIGHT_LINES ||
+			(content.length > MAX_HIGHLIGHT_LINE_LENGTH && lines.some(line => line.length > MAX_HIGHLIGHT_LINE_LENGTH));
 		const activeLine = plainText ? 0 : yamlActiveLine(content, cursor);
 
 		const left = this.yamlEditor.scrollLeft, top = this.yamlEditor.scrollTop;
 		const switching = plainText !== this.yamlPlainText;
-		if (switching || (!plainText && lines.length !== this.yamlLineCount)) {
-			this.yamlLineNumbers.textContent = plainText
-				? ''
-				: Array.from({ length: lines.length }, (_, index) => index + 1).join('\n');
+		if (count !== this.yamlLineCount) {
 			this.yamlEditorFrame.style.setProperty('--adguardhome-yaml-gutter',
-				plainText ? '0px' : `max(3rem, calc(${String(lines.length).length}ch + 1rem))`);
-			this.yamlLineCount = plainText ? null : lines.length;
+				`max(2.25rem, calc(${String(count).length}ch + 1rem))`);
+			this.yamlLineCount = count;
+			this.yamlFirstLine = 0;
 		}
 		this.yamlEditorFrame.classList.toggle('adguardhome-yaml-plain', plainText);
-		this.yamlEditorFrame.classList.toggle('adguardhome-yaml-mobile', this.yamlMobile);
-		// An older cached stylesheet may lack both native-mode rules.
-		if (switching)
-			this.yamlLineNumbers.hidden = plainText;
-		this.yamlEditor.style.fontSize = this.yamlMobile ? '16px' : '';
-		this.highlightNotice.hidden = native || !plainText;
+		this.highlightNotice.hidden = this.yamlMisaligned || !plainText;
 		if (!plainText)
 			this.renderYamlLines(lines, activeLine);
 		else if (switching)
@@ -578,9 +589,42 @@ return view.extend({
 		this.activeYamlLine = activeLine;
 	},
 
+	measureYamlGutter() {
+		if (!this.yamlEditor.isConnected || !this.yamlStylesLoaded)
+			return;
+		// Stale stylesheets predate the separate viewport. Keep text visible
+		// without relying on their old transparent overlay or mobile rules.
+		if (!this.yamlMisaligned && window.getComputedStyle(this.yamlViewport).position === 'static') {
+			this.yamlEditorFrame.style.fontSize = '16px';
+			this.yamlMisaligned = true;
+			this.refreshYamlEditor();
+		}
+		const height = parseFloat(window.getComputedStyle(this.yamlEditor).lineHeight);
+		if (height > 0) {
+			this.yamlLineHeight = height;
+			this.yamlVisibleLines = Math.ceil(this.yamlEditor.clientHeight / height) + 1;
+		}
+		this.syncYamlEditorScroll();
+	},
+
 	syncYamlEditorScroll(left = this.yamlEditor.scrollLeft, top = this.yamlEditor.scrollTop) {
-		this.yamlLineNumbers.style.transform = `translateY(${-top}px)`;
-		this.yamlHighlight.style.transform = `translate(${-left}px, ${-top}px)`;
+		// Bound line-number text for newline-heavy files. Keep a buffer on
+		// both sides so ordinary scrolling only updates the transform.
+		const total = this.yamlLineCount;
+		const windowed = total > MAX_HIGHLIGHT_LINES;
+		const size = windowed ? this.yamlVisibleLines + 64 : total;
+		const offset = windowed ? Math.max(0, Math.floor(top / this.yamlLineHeight)) : 0;
+		const start = windowed ? Math.max(0, Math.floor(offset / 32) * 32 - 32) : 0;
+		const end = Math.min(total, start + size);
+		if (this.yamlFirstLine !== start + 1 || this.yamlLastLine !== end) {
+			this.yamlFirstLine = start + 1;
+			this.yamlLastLine = end;
+			this.yamlLineNumbers.textContent = Array.from({ length: end - start },
+				(_, i) => start + i + 1).join('\n');
+		}
+		this.yamlLineNumbers.style.transform = `translateY(${start * this.yamlLineHeight - top}px)`;
+		if (!this.yamlPlainText)
+			this.yamlHighlight.style.transform = `translate(${-left}px, ${-top}px)`;
 	},
 
 	invalidateYamlEditor(reason = _('The YAML configuration is unavailable.')) {

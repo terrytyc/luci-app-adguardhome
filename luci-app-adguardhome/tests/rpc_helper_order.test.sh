@@ -42,7 +42,7 @@ function lstat(path) { return {}; }
 function unlink(path) { die('Offline stage cleanup must not unlink a file'); }
 function root_private_directory(metadata) { return true; }
 function root_private_file(metadata) { return true; }
-function readfile(path, limit) { return `pending:${HASH}:${HASH}\n`; }
+function readfile(path, limit) { return `pending:${HASH}:${HASH}:settings\n`; }
 function replace_yaml_job(token, content) { result = content; return true; }
 function close_yaml_job_lock(lock) { closed = !!lock.file; return true; }
 UCODE
@@ -54,21 +54,21 @@ UCODE
 	cat >> "$test_file" <<'UCODE'
 uloop.init();
 let child = uloop.process('/bin/true', [], {}, function() {
-	finish_settings_process(TOKEN, HASH, HASH, {});
+	finish_settings_process(TOKEN, HASH, HASH, {}, 'settings');
 	finished = true;
 	uloop.end();
 });
 if (!child) die('Unable to start native child callback check');
 let timeout = uloop.timer(2000, function() { die('Native child callback did not finish'); });
 uloop.run();
-if (!finished || !closed || result != `indeterminate:${HASH}:${HASH}\n`)
+if (!finished || !closed || result != `indeterminate:${HASH}:${HASH}:settings\n`)
 	die('Native job callback failed to publish its result and release the lock');
 if (!remove_yaml_stage(TOKEN, null) || remove_yaml_stage('../invalid', null))
 	die('Offline stage cleanup must allow settings recovery while validating the token');
 for (let item in [ [ 'failure', 'restored' ], [ 'indeterminate', 'recovery' ],
                   [ 'indeterminate', 'unverified' ] ]) {
-	let record = parse_yaml_job_state(`${item[0]}:${HASH}:${HASH}:${item[1]}\n`);
-	if (!record || record.state != item[0] || record.reason != item[1])
+	let record = parse_yaml_job_state(`${item[0]}:${HASH}:${HASH}:${item[1]}:yaml\n`);
+	if (!record || record.kind != 'yaml' || record.state != item[0] || record.reason != item[1])
 		die('Native parser lost the confirmed YAML failure reason');
 }
 for (let state in [ 'pending', 'failure', 'indeterminate' ])

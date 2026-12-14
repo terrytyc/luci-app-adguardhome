@@ -143,8 +143,11 @@ assert.match(css, /\.adguardhome-yaml-editor::before\s*\{[^}]*z-index:\s*1;[^}]*
 	'the fixed gutter must paint its neutral tint over the opaque editor background');
 assert.match(css, /\.adguardhome-yaml-line\s*\{[^}]*display:\s*block;[^}]*background:\s*transparent/);
 assert.match(css, /\.adguardhome-yaml-line\.active\s*\{[^}]*background:\s*rgba\(80, 120, 220, \.08\)/);
-assert.match(css, /\.adguardhome-view \.adguardhome-editor\s*\{[^}]*left:\s*var\(--adguardhome-yaml-gutter\);[^}]*width:\s*calc\(100% - var\(--adguardhome-yaml-gutter\)\);[^}]*padding:\s*\.75rem;/,
-	'the native caret must share the highlight origin after SDK CSS compression');
+assert.match(css, /\.adguardhome-yaml-viewport\s*\{[^}]*left:\s*var\(--adguardhome-yaml-gutter\);[^}]*width:\s*calc\(100% - var\(--adguardhome-yaml-gutter\)\);[^}]*overflow:\s*hidden/,
+	'only the shared text viewport should be offset by the gutter');
+assert.match(css, /\.adguardhome-yaml-highlight,\s*\.adguardhome-view \.adguardhome-editor\s*\{[^}]*left:\s*0;/,
+	'the textarea and highlight must share a zero origin');
+assert.match(css, /\.adguardhome-view \.adguardhome-editor\s*\{[^}]*width:\s*100%;[^}]*padding:\s*\.75rem;/);
 assert.doesNotMatch(css, /padding[^:]*:[^;]*calc\([^;]*--adguardhome-yaml-gutter/,
 	'the SDK compressor cannot preserve a calculated gutter in padding');
 assert.match(css, /\.adguardhome-editor\s*\{[^}]*color:\s*transparent;[^}]*caret-color:\s*var\(--primary-color-high,\s*var\(--primary,\s*#3b6fd8\)\);[^}]*-webkit-text-fill-color:\s*transparent/,
@@ -152,10 +155,10 @@ assert.match(css, /\.adguardhome-editor\s*\{[^}]*color:\s*transparent;[^}]*caret
 assert.doesNotMatch(css, /caret-color:\s*(?:inherit|currentColor|transparent)\s*;/i,
 	'the caret must not resolve to the transparent textarea text color');
 assert.match(css, /\.adguardhome-yaml-plain \.adguardhome-yaml-highlight\s*\{[^}]*display:\s*none/);
-assert.match(css, /\.adguardhome-yaml-plain \.adguardhome-editor\s*\{[^}]*left:\s*0;[^}]*width:\s*100%;[^}]*color:\s*inherit;[^}]*-webkit-text-fill-color:\s*currentColor/,
+assert.match(css, /\.adguardhome-yaml-plain \.adguardhome-editor\s*\{[^}]*color:\s*inherit;[^}]*-webkit-text-fill-color:\s*currentColor/,
 	'native text must be readable across the entire editor');
-assert.match(css, /\.adguardhome-yaml-plain::before,[^{}]*\.adguardhome-yaml-plain \.adguardhome-yaml-lines,[^{}]*\{\s*display:\s*none/);
-assert.match(css, /\.adguardhome-yaml-mobile \.adguardhome-editor\s*\{\s*font-size:\s*16px/);
+assert.doesNotMatch(css, /\.adguardhome-yaml-plain \.adguardhome-yaml-lines/);
+assert.match(css, /@media \(max-width: 700px\), \(any-pointer: coarse\)\s*\{\s*\.adguardhome-view \.adguardhome-yaml-editor\s*\{\s*font-size:\s*16px/);
 assert.match(css, /\.adguardhome-yaml-plain \.adguardhome-editor::selection\s*\{[^}]*-webkit-text-fill-color:\s*currentColor/,
 	'native selected text must not inherit the transparent overlay selection style');
 assert.match(css, /@media\s*\(forced-colors:\s*active\)[\s\S]*\.adguardhome-editor\s*\{[^}]*color:\s*CanvasText;[^}]*caret-color:\s*CanvasText;[^}]*-webkit-text-fill-color:\s*CanvasText/,

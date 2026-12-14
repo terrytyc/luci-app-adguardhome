@@ -10,7 +10,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
 
-for name in official_socket_snapshot official_owns_socket \
+for name in official_core_pids official_socket_snapshot official_owns_socket \
 	official_owns_ipv4_reachable_socket official_memory_data_mount_visible \
 	dns_port_listening dns_ipv6_listening web_listening read_settings runtime_settings_match; do
 	eval "$(function_body "$init_file" "$name")"
@@ -85,6 +85,61 @@ fi
 # Keep one real procfs smoke check, then substitute only the /proc status root
 # to exercise disappearing/malformed parents and the original 64-level bound.
 descendant_body="$(function_body "$init_file" pid_is_supervised_descendant)"
+(
+	# UCI already points at B, but procd still runs A until a successful
+	# reload. Only the actual supervised process can authorize log cleanup.
+	eval "$descendant_body"
+	eval "$(function_body "$init_file" querylog_check_running)"
+	eval "$(function_body "$init_file" memory_verify_running_mount)"
+	CORE_BINARY="$(readlink "/proc/$$/exe")"
+	running="$test_tmp/A"
+	persistent_work_dir="$test_tmp/B"
+	MEMORY_RUNTIME_DIR="$test_tmp/runtime"
+	MEMORY_DATA_DIR="$MEMORY_RUNTIME_DIR/data"
+	MEMORY_BACKING_DATA_MOUNT="$MEMORY_RUNTIME_DIR/backing"
+	mkdir -p "$running/data" "$persistent_work_dir/data" "$MEMORY_DATA_DIR"
+	: >"$running/AdGuardHome.yaml"
+	: >"$persistent_work_dir/AdGuardHome.yaml"
+	ubus() {
+		if [ -n "${JSONFILTER_BINARY:-}" ]; then
+			printf '{"adguardhome":{"instances":{"core":{"running":true,"pid":%s,"command":["%s","--work-dir","%s"]}}}}\n' \
+				"$$" "$CORE_BINARY" "$running"
+		else
+			printf '%s\n' "$$" "$CORE_BINARY" --work-dir "$running"
+		fi
+	}
+	if [ -z "${JSONFILTER_BINARY:-}" ]; then jsonfilter() { cat; }; fi
+	pidof() { printf '%s\n' "$$"; }
+	official_pid() { printf '%s\n' "$$"; }
+	validate_managed_work_dir_namespace() { [ "$1" = "$running" ]; }
+	validate_work_dir_mount_dependency() { [ "${missing_mount:-0}" != 1 ]; }
+	querylog_guard() { printf '%s\n' "$*"; }
+	[ "$(querylog_check_running)" = "disk $running" ]
+	[ "$(querylog_check_running live)" = "live $running $$" ]
+	missing_mount=1
+	if querylog_check_running live; then exit 1; fi
+	missing_mount=0
+	MEMORY_DATA_DIR="$running/data"
+	memory_state_load() { MEMORY_STATE_PERSISTENT_WORK_DIR="$running"; }
+	[ "$(querylog_check_running)" = "ram $running $MEMORY_BACKING_DATA_MOUNT" ]
+	[ "$(querylog_check_running live)" = "live $running $$" ]
+	# Disappearance after discovery blocks just this pass. A positively
+	# verified different directory must still block even future stopped copies.
+	MEMORY_ACTIVE=1 MEMORY_BACKING_WORK_DIR="$running"
+	memory_runtime_dir_valid() { return 0; }
+	log_error() { :; }
+	sleep 0 &
+	gone=$!
+	wait "$gone"
+	official_socket_snapshot() { OFFICIAL_SOCKET_PIDS="$gone"; }
+	if memory_verify_running_mount "$$"; then exit 1; fi
+	[ ! -e "$MEMORY_RUNTIME_DIR/mount-mismatch" ]
+	official_socket_snapshot() { OFFICIAL_SOCKET_PIDS="$$"; }
+	memory_verify_running_mount "$$"
+	MEMORY_DATA_DIR="$MEMORY_RUNTIME_DIR/data"
+	if memory_verify_running_mount "$$"; then exit 1; fi
+	[ -f "$MEMORY_RUNTIME_DIR/mount-mismatch" ]
+)
 (
 	eval "$descendant_body"
 	real_parent="$(awk '$1 == "PPid:" { print $2; exit }' "/proc/$$/status")"

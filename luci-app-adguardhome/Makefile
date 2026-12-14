@@ -243,7 +243,17 @@ if [ -e /etc/init.d/AdGuardHome ] || [ -L /etc/init.d/AdGuardHome ]; then
 	if [ -f /etc/init.d/AdGuardHome ] && [ ! -L /etc/init.d/AdGuardHome ] &&
 	   [ -x /etc/init.d/AdGuardHome ]; then
 		run_bounded 180 5 /etc/init.d/AdGuardHome stop >/dev/null 2>&1 || {
-			grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome && coordinator_retry=1
+			if grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome; then
+				# A failed stop can mean a resolver still points at the live
+				# core. The old coordinator must finish DNS withdrawal before
+				# deleting any procd instance or sweeping foreign processes.
+				if grep -q '^clear_recorded_integration_locked()' /etc/init.d/AdGuardHome &&
+				   ! run_bounded 180 5 /etc/init.d/AdGuardHome do_redirect 0 >/dev/null 2>&1; then
+					echo "Unable to withdraw DNS takeover; retaining the supervised AdGuard Home service." >&2
+					exit 1
+				fi
+				coordinator_retry=1
+			fi
 			echo "Old AdGuard Home stop failed; clearing remaining core processes." >&2
 		}
 	fi

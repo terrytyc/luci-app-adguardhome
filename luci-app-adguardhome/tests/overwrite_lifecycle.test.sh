@@ -70,6 +70,26 @@ runtime_overwrite="$(printf '%s\n' "$overwrite_block" |
 }
 [ "$(cat "$stop_marker")" = stop ]
 
+# A coordinator refusing to retire a live DNS route must abort preinst before
+# the service sweep. Successful stops never run a second DNS cleanup.
+cat >"$coordinator" <<'SH'
+#!/bin/sh
+stop_wrapper_locked() { return 1; }
+clear_recorded_integration_locked() { return 1; }
+printf '%s\n' "$*" >>"$stop_marker"
+exit 1
+SH
+: >"$stop_marker"
+if (
+	run_bounded() { shift 2; "$@"; }
+	eval "$runtime_overwrite"
+) 2>"$test_tmp/stop-error"; then
+	printf 'preinst continued after the coordinator refused DNS withdrawal\n' >&2
+	exit 1
+fi
+grep -q 'Unable to withdraw DNS takeover' "$test_tmp/stop-error"
+[ "$(cat "$stop_marker")" = "$(printf 'stop\ndo_redirect 0')" ]
+
 managed_block="$(sed -n \
 	'/^if \[ "$(uci -q get "$UCI_CONFIG.$LUCI_SECTION")" = luci \]; then$/,/^fi$/p' \
 	"$defaults")"

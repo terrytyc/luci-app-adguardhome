@@ -17,7 +17,7 @@ const functions = [
 	'same_inode', 'read_yaml', 'credentials_info', 'update_credentials', 'reset_yaml',
 	'yaml_scalar', 'yaml_config_values', 'yaml_section_value',
 	'valid_port', 'yaml_bool', 'valid_dns_name', 'http_port', 'yaml_material_value',
-	'tls_material_complete', 'config_info', 'probe_overview', 'overview_info', 'deferred_read',
+	'tls_material_complete', 'config_info', 'probe_overview', 'overview_generation', 'overview_info', 'worker_read', 'deferred_read',
 	'root_private_directory', 'root_private_temporary_file', 'root_private_lock_file', 'yaml_archive_entry', 'scan_yaml_jobs',
 	'parse_yaml_job_state', 'mark_yaml_job_indeterminate',
 ].map(extractFunction).join('\n')
@@ -39,7 +39,7 @@ function reset() {
 		badInode: false, badDevice: false, badSize: false, fileCloseSucceeds: true,
 		hashUnavailable: false, connectionUnavailable: false, serviceFailure: false,
 		emptyService: false,
-		probeCalls: [], probeFailure: null, probeOutput: null, probeCloses: 0,
+		probeCalls: [], probeFailure: null, probeOutput: null, probeCloses: 0, duringProbe: null,
 	});
 }
 reset();
@@ -56,6 +56,8 @@ const sandbox = {
 	INSTANCE_NAME: 'adguardhome', YAML_UPDATE_COMMAND: '/etc/init.d/AdGuardHome',
 	MAX_CONFIG_LENGTH: 512 * 1024,
 	YAML_JOB_DIRECTORY: '/var/run/luci-app-adguardhome-yaml',
+	YAML_JOB_LOCK: '/var/run/luci-app-adguardhome-yaml/update.lock',
+	ensure_yaml_job_directory: () => true,
 	YAML_MAINTENANCE_MARKER: '/var/run/luci-app-adguardhome-yaml/removing',
 	YAML_JOB_STATE_LIMIT: 256,
 	TEMPLATE_DIRECTORY: '/usr/share/luci-app-adguardhome',
@@ -155,11 +157,16 @@ const sandbox = {
 	},
 	lsdir(pathname) {
 		assert.equal(pathname, '/var/run/luci-app-adguardhome-yaml');
-		assert.equal(fixture.locked, true, 'job state must only be queried while holding the lock');
 		fixture.jobChecks++;
+		if (fixture.unsafeLock)
+			return [ 'update.lock' ];
+		if (fixture.busy && !fixture.jobEntries.length)
+			return [ '1'.repeat(32) ];
 		return fixture.jobEntries;
 	},
 	read_yaml_job_file(pathname) {
+		if (fixture.busy && pathname.endsWith('1'.repeat(32)))
+			return { state: 'running' };
 		return fixture.jobRecords[pathname.slice(pathname.lastIndexOf('/') + 1)] ?? null;
 	},
 	replace_yaml_job(token, content) {
@@ -177,7 +184,8 @@ const sandbox = {
 		return fixture.closeSucceeds;
 	},
 	popen(command, mode) {
-		assert.equal(fixture.locked, true, 'the combined probe must hold the task lock');
+		assert.equal(fixture.locked, false, 'overview must not block new jobs or hide terminal results');
+		fixture.duringProbe?.();
 		assert.equal(mode, 'r');
 		const args = command.match(/^\/etc\/init\.d\/AdGuardHome overview_status (\d+) (none|redirect|dnsmasq-upstream|unknown) (\d+) (\d+) 2>\/dev\/null$/);
 		assert.ok(args, 'the shell command may contain only validated ports and a fixed mode');
@@ -211,6 +219,29 @@ const methodsSource = source.slice(source.indexOf('const methods = {'),
 vm.runInContext(`${functions}\n${methodsSource}\nthis.rpc = methods; this.overview = overview_info;`,
 	sandbox, { filename: rpcPath });
 
+// uloop workers may inherit any subset of the standard descriptors.
+for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
+	const reserved = [], closed = [];
+	const worker = vm.runInNewContext(`(${extractFunction('worker_read')
+		.replace('for (let file in reserved)', 'for (let file of reserved)')})`, {
+		lstat: name => !missing.includes(Number(path.basename(name))),
+		push: sandbox.push,
+		open(name, mode) {
+			assert.equal(name, '/dev/null');
+			assert.equal(mode, 'r+');
+			const fd = missing[reserved.length];
+			reserved.push(fd);
+			return { fileno: () => fd, close: () => closed.push(fd) };
+		},
+	});
+	assert.equal(worker(snapshot => {
+		assert.deepEqual(reserved, missing);
+		assert.deepEqual(closed, []);
+		return snapshot;
+	}, 42), 42);
+	assert.deepEqual(closed, missing);
+}
+
 let result = sandbox.overview();
 assert.equal(sandbox.rpc.get_version.call().plugin_version, '3.0.0-r6');
 assert.equal(result.status.running, true);
@@ -225,9 +256,9 @@ assert.equal(fixture.cursors, 1, 'status and YAML path must share one UCI cursor
 assert.equal(fixture.serviceCalls, 1, 'status and endpoint gate must share one service lookup');
 assert.equal(fixture.reads, 1, 'the YAML must be read once per request');
 assert.equal(fixture.hashes, 0, 'overview must not calculate an unused YAML revision');
-assert.equal(fixture.locks, 1);
-assert.equal(fixture.closes, 1);
-assert.equal(fixture.jobChecks, 1);
+assert.equal(fixture.locks, 0, 'idle polls never contend with writers');
+assert.equal(fixture.closes, 0);
+assert.equal(fixture.jobChecks, 2, 'compare the job generation before and after probing');
 assert.deepEqual(fixture.probes, [ 3000 ]);
 assert.equal(fixture.probeCalls.length, 1, 'Web and DNS status must use one init process');
 assert.deepEqual(Array.from(fixture.integrationProbes[0]), [ '53335', 'dnsmasq-upstream' ]);
@@ -293,8 +324,8 @@ fixture.yaml += 'tls:\n  enabled: true\n  server_name: router.example.com\n' +
 result = sandbox.overview();
 assert.deepEqual(fixture.probes, [ 1029, 3000 ], 'HTTPS failure may fall back to HTTP');
 assert.equal(result.config.web.scheme, 'http');
-assert.equal(fixture.locks, 1, 'fallback must reuse the same task lock');
-assert.equal(fixture.jobChecks, 1, 'fallback must not rescan task records');
+assert.equal(fixture.locks, 0, 'fallback must not take the task lock');
+assert.equal(fixture.jobChecks, 2, 'fallback shares the same pair of task observations');
 assert.equal(fixture.serviceCalls, 1, 'fallback must not re-query the core service');
 assert.equal(fixture.probeCalls.length, 1, 'HTTPS, HTTP fallback and DNS must share one init process');
 
@@ -344,7 +375,7 @@ for (const gate of [ 'busy', 'unsafeLock', 'stopped' ]) {
 	assert.equal(result.config.dns_port, 53335, `${gate}: YAML DNS port remains available`);
 	assert.equal(result.config.web, null, `${gate}: no endpoint should be advertised`);
 	assert.deepEqual(fixture.probes, [], `${gate}: rc.common must not be invoked`);
-	assert.equal(fixture.closes, 1);
+	assert.equal(fixture.closes, 0, 'no acquired job lock needs releasing');
 }
 
 const jobToken = 'a'.repeat(32);
@@ -359,6 +390,8 @@ for (const state of [ 'pending', 'running' ]) {
 	assert.equal(fixture.jobRecords[jobToken].state, 'indeterminate',
 		'recovery must never infer transaction success from current service state');
 	assert.deepEqual(fixture.recoveries, [ jobToken ]);
+	assert.equal(fixture.locks, 1);
+	assert.equal(fixture.closes, 1, 'orphan recovery releases its lock before probing');
 	assert.equal(sandbox.overview().config.web.port, 3000);
 	assert.deepEqual(fixture.recoveries, [ jobToken ], 'later polls must preserve the terminal record');
 }
@@ -399,6 +432,19 @@ for (const gate of [ 'busy', 'unsafeLock', 'maintenance', 'unsafe-marker', 'unsa
 }
 
 reset();
+for (const changed of [ 'maintenance', 'pending', 'running', 'success', 'failure', 'indeterminate' ]) {
+	reset();
+	fixture.duringProbe = () => {
+		fixture.jobEntries = [ changed === 'maintenance' ? 'removing' : jobToken ];
+		fixture.jobRecords[jobToken] = orphan(changed);
+	};
+	const raced = sandbox.overview();
+	assert.equal(raced.config.web, null, changed);
+	assert.equal(raced.status.dns_integration, 'unknown', changed);
+	assert.equal(fixture.locks, 0, 'never claim an in-flight transaction as an orphan on the second scan');
+	assert.deepEqual(fixture.recoveries, []);
+}
+reset();
 fixture.jobEntries = [ temporary ];
 fixture.temporaryMetadata = { type: 'file', uid: 0, gid: 0, mode: 0o600, nlink: 1, size: 0 };
 assert.equal(sandbox.overview().config.web.port, 3000,
@@ -417,10 +463,12 @@ fixture.throwRead = true;
 result = sandbox.overview();
 assert.equal(result.status.running, true, 'a failed YAML read must retain the measured service status');
 assert.equal(result.config.web, null);
-assert.equal(fixture.closes, 1, 'an exception must not leak the job lock');
+assert.equal(fixture.locks, 0, 'an exception must not leak the job lock');
 
 reset();
 fixture.closeSucceeds = false;
+fixture.jobEntries = [ jobToken ];
+fixture.jobRecords[jobToken] = orphan('running');
 assert.equal(sandbox.overview().config.web, null, 'failed lock cleanup must hide the endpoint');
 
 for (const failure of [ 'badInode', 'badDevice', 'badSize', 'fileCloseSucceeds' ]) {
@@ -496,7 +544,8 @@ let submissions = 0;
 sandbox.config_path = () => { pathReads++; return fixture.configFile; };
 sandbox.index = (value, text) => value.indexOf(text);
 sandbox.random_token = () => 'a'.repeat(32);
-sandbox.prepare_yaml_job = (token, expected) => {
+sandbox.prepare_yaml_job = (token, expected, candidate, kind) => {
+	assert.equal(kind, 'yaml', 'editor and account jobs share the YAML status method');
 	submissions++;
 	assert.equal(expected, rawHash, 'the worker needs the raw content digest');
 	return { error: 'path checked' };
@@ -528,4 +577,4 @@ fixture.yaml += '# external edit\n';
 assert.match(sandbox.update_yaml('dns: {}\n', originalHash).error, /changed/);
 assert.equal(submissions, 2, 'neither stale content nor a different path with identical bytes may stage an update');
 
-console.log('single-snapshot overview RPC and locked endpoint probe tests passed');
+console.log('single-snapshot overview RPC, concurrent probes and descriptor safety tests passed');

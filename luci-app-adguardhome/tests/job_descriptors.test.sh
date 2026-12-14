@@ -94,14 +94,54 @@ for stage_fd in 187 193; do (
 	fi
 )
 
-# The new RAM task shares the real private-state and inherited-FD protocol.
-# Only settings/process discovery and the data copy are replaced here.
+# Exercise the actual public worker wrappers, descriptor setup, private
+# records and lock acquisition. Stub out the underlying service operations.
 for name in yaml_job_hash_valid yaml_job_token_valid yaml_job_runtime_is_private \
 	yaml_job_file_is_private yaml_job_pending_matches write_yaml_job_state \
+	close_integration_lock_descriptor run_yaml_locked cleanup_yaml_job_stage \
+	yaml_update_job_locked yaml_update_job \
 	memory_writeback_locked_command memory_writeback_job_locked memory_writeback_job; do
 	eval "$(function_body "$test_tmp/init.expanded" "$name")"
 done
-for scenario in bad-lock pending candidate stale hash-failure inactive stopped \
+
+# YAML authenticates the pending record twice, before touching descriptors
+# and again under the integration lock. Neither may inherit an ambient kind.
+for kind in settings writeback untyped yaml; do (
+	expected=1111111111111111111111111111111111111111111111111111111111111111
+	candidate=3333333333333333333333333333333333333333333333333333333333333333
+	token=44444444444444444444444444444444
+	stage="$test_tmp/AdGuardHome.yaml.luci-$token"
+	state_file="$test_tmp/$token"
+	pending="pending:$expected:$candidate"
+	[ "$kind" = untyped ] || pending="$pending:$kind"
+	printf '%s\n' "$pending" >"$state_file"
+	chmod 0600 "$state_file"
+	cp "$test_tmp/stage" "$stage"
+	yaml_update_locked() {
+		[ "/proc/self/fd/$4" -ef "$3" ] &&
+			[ "$(cat "$state_file")" = "running:$$:$1:$2:yaml" ] || return 1
+		YAML_TARGET_REVISION="$2"
+	}
+	yaml_bound_target_matches() { return 0; }
+	active_config_hash() { printf '%s\n' "$YAML_TARGET_REVISION"; }
+	official_running() { return 0; }
+	finalize_yaml_update_process() { :; }
+	rc=0
+	(
+		JOB_KIND=settings
+		exec 3<>"$test_tmp/update.lock" 4<"$stage"
+		/usr/bin/flock -n -x 3 || exit 1
+		yaml_update_job "$expected" "$candidate" "$stage" 4 3 "$token"
+	) || rc=$?
+	if [ "$kind" = yaml ]; then
+		[ "$rc" = 0 ] && [ ! -e "$stage" ] &&
+			[ "$(cat "$state_file")" = "success:$candidate:1:$expected:$candidate:yaml" ] || exit 1
+	else
+		[ "$rc" = 1 ] && [ -f "$stage" ] && [ "$(cat "$state_file")" = "$pending" ] || exit 1
+	fi
+); done
+
+for scenario in bad-lock pending wrong-kind untyped candidate stale hash-failure inactive stopped \
 	copy-failure reporting-failure success; do (
 	expected=1111111111111111111111111111111111111111111111111111111111111111
 	other=3333333333333333333333333333333333333333333333333333333333333333
@@ -109,8 +149,10 @@ for scenario in bad-lock pending candidate stale hash-failure inactive stopped \
 	candidate="$(printf 'memory_writeback:%s' "$expected" | sha256sum)"
 	candidate="${candidate%% *}"
 	[ "$scenario" != candidate ] || candidate="$other"
-	pending="pending:${expected}:${candidate}"
-	[ "$scenario" != pending ] || pending="pending:${other}:${candidate}"
+	pending="pending:${expected}:${candidate}:writeback"
+	[ "$scenario" != pending ] || pending="pending:${other}:${candidate}:writeback"
+	[ "$scenario" != wrong-kind ] || pending="pending:${expected}:${candidate}:settings"
+	[ "$scenario" != untyped ] || pending="pending:${expected}:${candidate}"
 	state_file="$test_tmp/$token"
 	events="$test_tmp/writeback-events"
 	printf '%s\n' "$pending" >"$state_file"
@@ -147,20 +189,20 @@ for scenario in bad-lock pending candidate stale hash-failure inactive stopped \
 	rc=0
 	memory_writeback_job "$expected" "$candidate" "$token" "$lock_fd" || rc=$?
 	case "$scenario" in
-		bad-lock|pending|candidate)
+		bad-lock|pending|wrong-kind|untyped|candidate)
 			[ "$rc" != 0 ] && [ ! -s "$events" ] || exit 1
 			[ "$(cat "$state_file")" = "$pending" ]
 			;;
 		success)
 			[ "$rc" = 0 ] && [ "$(grep -c '^copy$' "$events")" = 1 ] || exit 1
-			[ "$(cat "$state_file")" = "success:${candidate}:0:${expected}:${candidate}" ]
+			[ "$(cat "$state_file")" = "success:${candidate}:0:${expected}:${candidate}:writeback" ]
 			;;
 		reporting-failure)
 			[ "$rc" != 0 ] && [ "$(grep -c '^copy$' "$events")" = 1 ] || exit 1
-			grep -Eq "^running:[1-9][0-9]*:${expected}:${candidate}$" "$state_file"
+			grep -Eq "^running:[1-9][0-9]*:${expected}:${candidate}:writeback$" "$state_file"
 			;;
 		*)
-			[ "$rc" = 1 ] && [ "$(cat "$state_file")" = "failure:${expected}:${candidate}" ] || exit 1
+			[ "$rc" = 1 ] && [ "$(cat "$state_file")" = "failure:${expected}:${candidate}:writeback" ] || exit 1
 			if [ "$scenario" = copy-failure ]; then
 				[ "$(grep -c '^copy$' "$events")" = 1 ]
 			else

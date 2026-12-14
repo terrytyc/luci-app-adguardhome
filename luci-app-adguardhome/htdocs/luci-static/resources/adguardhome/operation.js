@@ -20,7 +20,7 @@ return baseclass.extend({
 	_bfcacheReloading: false,
 
 	stylesheet() {
-		return L.resource('adguardhome/style.css') + '?v=77f549b388cc';
+		return L.resource('adguardhome/style.css') + '?v=91a69bcaffa7';
 	},
 
 	_installPageShowGuard() {

@@ -100,4 +100,21 @@ PROBE=success
 [ "$(run_locked querylog_guard save /work /backing)" = '. 2' ]
 assert_released
 exec 187>&-
+# Even with the integration lock held indefinitely, pressure relief must
+# reach the running service and close its own inherited rc.common lock.
+(
+	exec 1000>"$fixture/rc.lock"
+	/usr/bin/flock -x 1000
+	exec 188>"$INTEGRATION_LOCK"
+	/usr/bin/flock -x 188
+	run_locked() { exit 93; }
+	querylog_check_running() {
+		[ "$1" = live ] || exit 94
+		/usr/bin/flock -n "$fixture/rc.lock" /bin/true || exit 95
+		echo live >"$fixture/live"
+		exit 0
+	}
+	querylog_monitor
+)
+[ "$(cat "$fixture/live")" = live ]
 printf 'ok - no-file query log deadline, lock isolation and monitor recovery\n'

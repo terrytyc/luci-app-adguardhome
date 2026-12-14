@@ -32,4 +32,8 @@ for (const prefix of ['', 'key: ', '- ']) {
 	assert.equal(vm.runInContext('highlightYamlLine(line)', context, { timeout: 1000 }), expected);
 }
 
+context.line = "- 'rule" + ' '.repeat(80000) + "https://example.invalid/'";
+assert.equal(vm.runInContext('highlightYamlLine(line)', context, { timeout: 1000 })
+	.replace(/<[^>]+>/g, ''), context.line.replaceAll("'", '&#39;'));
+
 console.log('YAML scalar whitespace, escaping and bounded highlighting tests passed');

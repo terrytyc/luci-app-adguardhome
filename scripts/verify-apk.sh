@@ -137,11 +137,14 @@ version_file=$main_root/usr/share/luci-app-adguardhome/version
 # Check the shipped CSS, since SDK compression can change valid source padding.
 awk 'BEGIN { RS = "}" }
 	{ gsub(/[[:space:]]/, "") }
-	/^\.adguardhome-view\.adguardhome-editor\{/ {
+	/^\.adguardhome-view\.adguardhome-yaml-viewport\{/ {
 		if (index($0, "left:var(--adguardhome-yaml-gutter)") &&
-		    index($0, "width:calc(100%-var(--adguardhome-yaml-gutter))")) found = 1
+		    index($0, "width:calc(100%-var(--adguardhome-yaml-gutter))")) viewport = 1
 	}
-	END { exit !found }
+	/^\.adguardhome-view\.adguardhome-editor\{/ {
+		if (index($0, "width:100%") && !index($0, "--adguardhome-yaml-gutter")) editor = 1
+	}
+	END { exit !(viewport && editor) }
 ' "$main_root/www/luci-static/resources/adguardhome/style.css" ||
 	die 'main APK YAML caret and highlight gutter are misaligned'
 

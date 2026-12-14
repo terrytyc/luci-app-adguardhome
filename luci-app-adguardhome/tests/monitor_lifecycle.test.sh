@@ -88,8 +88,11 @@ procd_open_service() {
 	TX_TRIGGERS=""
 }
 procd_open_instance() {
-	[ "$*" = monitor ] && [ -z "$TX_DEFINITION" ] || return 1
-	TX_DEFINITION=monitor
+	case "$1" in
+		monitor) [ -z "$TX_DEFINITION" ] || return 1; TX_DEFINITION=monitor ;;
+		querylog_monitor) [ -n "$TX_DEFINITION" ] || return 1; TX_DEFINITION="$TX_DEFINITION;$1" ;;
+		*) return 1 ;;
+	esac
 }
 procd_set_param() { TX_DEFINITION="${TX_DEFINITION}|$*"; }
 procd_close_instance() { return 0; }
@@ -141,6 +144,7 @@ TEST_ENABLED=1
 orchestrate_core_locked
 read_monitor_state
 expected="monitor|command $initscript monitor|stdout 1|stderr 1|respawn 3600 5 0|term_timeout 5"
+expected="$expected;querylog_monitor|command $initscript querylog_monitor|stdout 1|stderr 1|respawn 3600 5 0|term_timeout 5"
 [ "$LIVE_DEFINITION" = "$expected" ]
 [ "$MONITOR_STARTS:$MONITOR_PID:$CORE_STARTS" = 1:1:1 ]
 orchestrate_core_locked

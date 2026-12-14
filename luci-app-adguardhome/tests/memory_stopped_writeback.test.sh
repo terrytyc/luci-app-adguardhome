@@ -61,16 +61,26 @@ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 	eval "$remove_body"
 	MEMORY_STATE_FILE="$temporary/cli-state"
 	MEMORY_RUNTIME_DIR="$temporary/cli-runtime"
+	printf 'v4\n' >"$MEMORY_STATE_FILE"
+	memory_private_state_file() { [ -f "$1" ]; }
+	memory_runtime_dir_valid() { :; }
+	tree_is_mount_free() { :; }
+	adguard_uid_process_exists() { return 1; }
 	mkdir -p "$MEMORY_WORK_DIR/data"
 	printf 'keep\n' >"$MEMORY_WORK_DIR/data/value"
 	memory_copy_stopped_data_locked() { printf 'copy\n' >>"$events"; }
 	memory_suspend_data_bindings() { MEMORY_MOUNTS_SUSPENDED=1; }
 	memory_restore_official_persistent_paths() { return 0; }
-	memory_active_tree_valid() { printf 'full-tree\n' >>"$events"; return 1; }
+	memory_state_load() {
+		[ "$1" = full ] && [ -f "$temporary/cli-state.retired" ] || return 1
+		printf 'full-tree\n' >>"$events"
+		return 1
+	}
 	: >"$events"
 	if memory_cleanup_locked_command; then exit 1; fi
 	[ "$(cat "$events")" = "$(printf 'load:light\ncopy\nfull-tree')" ]
 	[ "$(cat "$MEMORY_WORK_DIR/data/value")" = keep ]
+	[ -f "$MEMORY_STATE_FILE.retired" ] && [ ! -e "$MEMORY_STATE_FILE" ]
 )
 
 (

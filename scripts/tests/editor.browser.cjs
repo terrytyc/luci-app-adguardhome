@@ -4,6 +4,7 @@
 // Run with Node + Playwright. AGH_BROWSERS defaults to webkit,msedge.
 // Optional AGH_ARGON_DIR contains argon-base.css and argon-admin.css.
 // AGH_LEGACY_CSS and AGH_APK_CSS accept local, unmodified style.css files.
+// AGH_APK_RESOURCES optionally tests the corresponding packaged JS too.
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const path = require('node:path');
@@ -24,14 +25,14 @@ const argon = process.env.AGH_ARGON_DIR ? [ 'argon-base.css', 'argon-admin.css' 
 const styles = [
 	[ 'source', css ],
 	[ 'legacy', process.env.AGH_LEGACY_CSS ? read(process.env.AGH_LEGACY_CSS)
-		: css + '\n.adguardhome-view .adguardhome-editor { left: 0; width: 100%; }' ],
+		: css + '\n.adguardhome-view .adguardhome-yaml-highlight { left: 3rem; }' ],
 ];
 if (process.env.AGH_APK_CSS)
 	styles.push([ 'apk', read(process.env.AGH_APK_CSS) ]);
 
 // Exercise the real load, render, input and stylesheet callbacks. Only LuCI
 // helpers and the read RPC are stubbed. All requests stay inside Playwright.
-async function mount(page, stylesheet) {
+async function mount(page, stylesheet, label) {
 	const requests = [];
 	await page.route('**/*', route => {
 		const url = new URL(route.request().url());
@@ -80,7 +81,10 @@ async function mount(page, stylesheet) {
 		window.frame = () => new Promise(resolve => requestAnimationFrame(resolve));
 		await window.frame();
 		await window.frame();
-	}, sources);
+	}, label === 'apk' && process.env.AGH_APK_RESOURCES ? {
+		view: read(path.join(process.env.AGH_APK_RESOURCES, 'view/adguardhome/yaml.js')),
+		operation: read(path.join(process.env.AGH_APK_RESOURCES, 'adguardhome/operation.js')),
+	} : sources);
 	assert.deepEqual(requests, [ '?v=' + version ]);
 }
 
@@ -90,14 +94,18 @@ async function checkMode(page, native, mobile) {
 		const computed = getComputedStyle(editor);
 		return {
 			native: app.yamlPlainText,
-			gutter: gutter.getBoundingClientRect().width > 0 || !!gutter.textContent,
+			gutter: gutter.getBoundingClientRect().width > 0 && !!gutter.textContent,
+			gap: editor.getBoundingClientRect().left - gutter.getBoundingClientRect().right,
+			rowHeight: getComputedStyle(gutter).lineHeight === computed.lineHeight,
 			highlight: layer.getBoundingClientRect().width > 0 || !!layer.childElementCount,
 			visible: ![ computed.color, computed.webkitTextFillColor ].includes('rgba(0, 0, 0, 0)'),
 			font: parseFloat(computed.fontSize),
 		};
 	});
 	assert.equal(mode.native, native);
-	assert.equal(mode.gutter, !native);
+	assert.equal(mode.gutter, true);
+	assert.ok(Math.abs(mode.gap) <= 1, 'the gutter must end where native editing starts');
+	assert.equal(mode.rowHeight, true);
 	assert.equal(mode.highlight, !native);
 	assert.equal(mode.visible, native);
 	if (mobile)
@@ -124,6 +132,13 @@ async function checkCaret(page, mobile) {
 			const range = document.createRange();
 			range.selectNodeContents(app.yamlHighlight.children[9]);
 			const box = range.getBoundingClientRect();
+			const gutter = app.yamlLineNumbers.firstChild;
+			const tenth = gutter.data.indexOf('\n10\n') + 1;
+			range.setStart(gutter, tenth);
+			range.setEnd(gutter, tenth + 2);
+			const number = range.getBoundingClientRect();
+			if (Math.abs(number.top - box.top) > 1 || number.right > editor.getBoundingClientRect().left)
+				throw new Error('Line ten must be aligned with the highlighted row, outside the editable area');
 			return { x: box.right + 1, y: box.top + box.height / 2 };
 		}
 		const glyph = document.createElement('span');
@@ -145,6 +160,27 @@ async function checkCaret(page, mobile) {
 		await page.mouse.click(point.x, point.y);
 	await page.keyboard.insertText('X');
 	assert.equal(await page.evaluate(() => app.yamlEditor.value.split('\n')[9]), '    port: 6060X');
+	await page.evaluate(() => app.reloadYaml());
+}
+
+async function checkLimits(page) {
+	const result = await page.evaluate(async () => {
+		const { yamlEditor: editor, yamlLineNumbers: gutter } = app;
+		const states = [];
+		for (const text of [ 'x'.repeat(32768), 'x'.repeat(32769), 'a\n'.repeat(9999) + 'end', 'short: true' ]) {
+			editor.value = text;
+			app.refreshYamlEditor();
+			editor.scrollTop = editor.scrollHeight;
+			await window.frame();
+			await window.frame();
+			const labels = gutter.textContent.split('\n');
+			if (labels.length > 200 || gutter.getBoundingClientRect().width === 0)
+				throw new Error('Expected a visible, bounded line-number column');
+			states.push([ app.yamlPlainText, labels.at(-1), app.yamlHighlight.childElementCount ]);
+		}
+		return states;
+	});
+	assert.deepEqual(result, [ [ false, '1', 1 ], [ true, '1', 0 ], [ true, '10000', 0 ], [ false, '1', 1 ] ]);
 	await page.evaluate(() => app.reloadYaml());
 }
 
@@ -262,6 +298,9 @@ async function run(name) {
 					'.adguardhome-editor { letter-spacing: 1px !important; }',
 					'.adguardhome-yaml-highlight { font-family: sans-serif !important; }',
 					'.adguardhome-yaml-key { letter-spacing: 2px !important; }',
+					'.adguardhome-yaml-scalar { letter-spacing: 4px !important; }',
+					'.adguardhome-yaml-line { line-height: 30px !important; }',
+					'.adguardhome-editor { text-align: right !important; }',
 				])
 					scenarios.push([ 1280, 860, false, override ]);
 			}
@@ -272,11 +311,13 @@ async function run(name) {
 				const errors = [];
 				page.on('pageerror', error => errors.push(error.message));
 				console.log(JSON.stringify({ label, width, hash: hash(stylesheet), override }));
-				await mount(page, stylesheet);
-				const native = mobile || label === 'legacy';
+				await mount(page, stylesheet, label);
+				const native = label === 'legacy';
 				await checkMode(page, native, mobile);
-				if (!native && !override)
+				if (!native && !override && !mobile)
 					await benchmark(page);
+				if (!native && !override)
+					await checkLimits(page);
 				if (!override)
 					await checkCaret(page, mobile);
 				await checkDraft(page, mobile, native, override);
