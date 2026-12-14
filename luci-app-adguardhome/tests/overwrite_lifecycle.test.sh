@@ -201,6 +201,9 @@ export managed_log
 [ "$(cat "$managed_log")" = "$(printf 'validated\nkept\nrefreshed')" ]
 
 eval "$(function_body "$init_file" install_check)"
+eval "$(function_body "$init_file" installation_complete)"
+YAML_JOB_RUNTIME_DIR="$test_tmp"
+disabled_integration_clean() { [ "$scenario" != disabled_dns ]; }
 eval "$(function_body "$init_file" log_error)"
 logger() { printf '%s\n' "$*" >>"$test_tmp/check-log"; }
 open_integration_read_lock() { [ "$lock_ready" = 1 ]; }
@@ -213,12 +216,15 @@ official_memory_data_mount_visible() { [ "$memory_visible" = 1 ]; }
 dns_port_listening() { [ "$dns_ready:$memory_visible" = 1:1 ]; }
 integration_status_locked() { [ "$1:$2" = 53335:none ]; return "$integration_rc"; }
 redirect_mode=none
-for scenario in disabled disabled_running ready lock settings yaml no_core no_monitor no_memory no_listener no_integration invalid_integration; do
+for scenario in disabled disabled_running disabled_ram disabled_dns ready lock settings yaml no_core no_monitor no_memory no_listener no_integration invalid_integration; do
+	MEMORY_ACTIVE=0
 	service_enabled=1 core_running=1 dns_ready=1 integration_rc=0 expected=0
 	lock_ready=1 settings_ready=1 yaml_ready=1 memory_visible=1 reason=''
 	case "$scenario" in
 		disabled) service_enabled=0 core_running=0 ;;
 		disabled_running) service_enabled=0 reason='the disabled core is still running' ;;
+		disabled_ram) service_enabled=0 core_running=0 MEMORY_ACTIVE=1 reason='disabled service has pending RAM data; run /etc/init.d/AdGuardHome stop to finish recovery' ;;
+		disabled_dns) service_enabled=0 core_running=0 reason='disabled service has unresolved DNS integration; check DHCP and firewall, then run /etc/init.d/AdGuardHome stop' ;;
 		lock) lock_ready=0 reason='unable to acquire the integration lock within 30 seconds' ;;
 		settings) settings_ready=0 reason='unable to read valid service settings and runtime paths' ;;
 		yaml) yaml_ready=0 reason='unable to read a valid DNS port from the active YAML' ;;
@@ -281,9 +287,12 @@ done
 	[ "$rc" = 1 ]
 )
 
-start_body="$(function_body "$init_file" start_service)"
-printf '%s\n' "$start_body" |
-	grep -Fq '/etc/uci-defaults/40_luci-AdGuardHome' || {
+ln -s missing "$test_tmp/install-incomplete"
+if install_check 2>"$test_tmp/check-error"; then exit 1; fi
+grep -q 'incomplete installation' "$test_tmp/check-error"
+rm "$test_tmp/install-incomplete"
+function_body "$init_file" start_service | grep -Fq 'installation_complete' &&
+	function_body "$init_file" installation_complete | grep -Fq '/etc/uci-defaults/40_luci-AdGuardHome' || {
 	printf 'start no longer blocks incomplete first-install initialization\n' >&2
 	exit 1
 }

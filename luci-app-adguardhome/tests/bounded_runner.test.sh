@@ -56,8 +56,8 @@ for expanded in "${temp_dir}/init.expanded" "${temp_dir}/defaults.expanded"; do
 		exit 1
 	fi
 done
-[ "$(grep -Fc '$(AdGuardHome/RunBounded)' "$makefile")" = 2 ] || {
-	printf 'preinst and prerm must embed the shared helper\n' >&2
+[ "$(grep -Fc '$(AdGuardHome/RunBounded)' "$makefile")" = 3 ] || {
+	printf 'preinst, its legacy stop adapter and prerm must embed the shared helper\n' >&2
 	exit 1
 }
 grep -Fq 'include $(ADGUARDHOME_SOURCE_DIR)scripts/run-bounded.mk' "$makefile"
@@ -185,6 +185,29 @@ if ps -eo args= 2>/dev/null |
 	printf 'successful run left its watchdog sleep running\n' >&2
 	exit 1
 fi
+
+# Race immediate command completion with timer startup. Each worker uses
+# an independent lock. No inherited pipe or lock may survive a return.
+short_race() {
+	local lock="$temp_dir/race.$1" count=0 output
+	while [ "$count" -lt "${AGH_BOUNDED_ROUNDS:-20}" ]; do
+		exec 199>"$lock"
+		flock -n 199 || return 1
+		output="$(run_bounded 913 1 /bin/echo done)" || return 1
+		[ "$output" = done ] || return 1
+		exec 199>&-
+		count=$((count + 1))
+	done
+	flock -n "$lock" /bin/true
+}
+workers=""
+for n in 1 2 3 4; do
+	short_race "$n" &
+	workers="$workers $!"
+done
+for worker in $workers; do
+	wait "$worker" || { echo "watchdog retained a lock" >&2; exit 1; }
+done
 
 expect_rc 124 run_bounded 1 1 /bin/sleep 10
 

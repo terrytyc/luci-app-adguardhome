@@ -36,7 +36,7 @@ probe() {
 		"$base/ucode" -L "$base/modules" "$base/guard.uc" "$1" "$work" "$target" "${2:-}" "${3:-}"
 }
 plan() {
-	find "$data" -mindepth 1 -printf '%P\0' | probe plan "$data" "${1:-online}"
+	probe plan "$data" "${1:-online}"
 }
 guard() {
 	local budget=
@@ -60,8 +60,7 @@ old=querylog.json.1
 # files across the interpreter's second-resolution timestamp boundary.
 timed_plan() {
 	local previous=$1
-	shift
-	printf '%s\0' "${@:-rule.txt}" | setpriv --reuid=853 --regid=853 --clear-groups \
+	setpriv --reuid=853 --regid=853 --clear-groups \
 		"$base/lib/ld-musl-x86_64.so.1" --library-path "$base/lib" \
 		"$base/ucode" -L "$base/modules" "$base/guard.uc" plan "$work" "$target" "$data" online "$previous"
 }
@@ -86,8 +85,7 @@ touch -r "$data/rule.txt" "$target/rule.txt"
 [[ $(timed_plan "$(cut -d'|' -f2 <<<"$second")") != *'|rule.txt' ]]
 rm "$data/rule.txt" "$target/rule.txt"
 echo 'ok - scheduled cache checks both files and rejects same-size restored-mtime edits'
-# Supply the input in both orders. Only the largest 32 pairs may be
-# remembered, and equal-size ties should not churn with directory order.
+# Only the largest 32 pairs may be remembered, with stable equal-size ties.
 for dir in "$data" "$target"; do mount -o remount,size=40m "$dir"; done
 rules=(rule{01..32}.txt)
 for name in "${rules[@]}" big.txt; do
@@ -95,9 +93,9 @@ for name in "${rules[@]}" big.txt; do
 	cp --sparse=never -p "$data/$name" "$target/"
 done
 sleep 2
-first=$(timed_plan 0 "${rules[@]}" big.txt)
+first=$(timed_plan 0)
 sleep 1
-second=$(timed_plan "$(cut -d'|' -f2 <<<"$first")" big.txt "${rules[@]}")
+second=$(timed_plan "$(cut -d'|' -f2 <<<"$first")")
 skipped=$(cut -d'|' -f3 <<<"$second")
 [[ $skipped == 'big.txt rule01.txt '* && $skipped != *rule32.txt* && $(wc -w <<<"$skipped") == 32 ]]
 for dir in "$data" "$target"; do
@@ -115,6 +113,49 @@ write "$target/$current" 1025
 write "$target/$current" 1026
 [[ -z $(probe save "$(plan)" online) ]]
 rm "$data/$current" "$target/$current"
+# A fresh ordinary file needs an inode even with plenty of free blocks.
+# The extra file on disk must survive, and an unwritable destination never
+# authorizes cleanup. Verify both the decision and a real copy with it.
+(
+	mount -t tmpfs -o size=8m,nr_inodes=4,uid=853,gid=853,mode=700 tmpfs "$target"
+	trap 'umount "$target"' EXIT
+	for name in "$current" "$old"; do
+		write "$data/$name" 128
+		cp -p "$data/$name" "$target/"
+	done
+	write "$target/extra" 4
+	write "$data/ordinary" 4
+	[[ $(df -Pi "$target" | awk 'END {print $4}') = 0 ]]
+	mount -o remount,ro "$target"
+	if plan 2>/dev/null; then echo 'read-only backing accepted' >&2; exit 1; fi
+	[[ -s "$target/$old" && -s "$target/$current" ]]
+	mount -o remount,rw "$target"
+	budget=$(plan)
+	[[ $budget == 'inodes 4 .' && $(probe save "$budget" online) == '. 1' ]]
+	[[ ! -e "$target/$old" && -s "$target/$current" ]]
+	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse --inplace \
+		--no-whole-file --fsync --exclude="/$old" -- "$data/" "$target/"
+	cmp "$data/ordinary" "$target/ordinary"
+	[[ -s "$target/extra" && -s "$target/$current" && ! -e "$target/$old" ]]
+	rm "$data/$current" "$data/$old" "$data/ordinary"
+)
+echo 'ok - exhausted backing inodes release only the rotation, read-only targets retain both'
+# The apparent length of identical sparse logs should not force their
+# removal. Changing a byte defeats equality even across a long NUL prefix.
+for name in "$current" "$old"; do
+	for dir in "$data" "$target"; do
+		truncate -s 8M "$dir/$name"
+		echo y >>"$dir/$name"
+		chown 853:853 "$dir/$name"
+	done
+done
+[[ $(probe save "$(plan)" online) == '. 2' && -s "$target/$old" && -s "$target/$current" ]]
+printf x | dd of="$data/$old" bs=1 seek=8388608 conv=notrunc status=none
+[[ $(probe save "$(plan)" online) == '. 2' && ! -e "$target/$old" && -s "$target/$current" ]]
+rm "$data/$old"
+[[ $(probe save "$(plan stopped)" stopped) == '. 3' && -s "$target/$current" ]]
+rm "$data/$current" "$target/$current"
+echo 'ok - sparse log omissions require equal contents and never outlive one transfer'
 # After EBUSY the final stopped copy sees disk at work/data. The original
 # RAM binding must still protect ordinary data without refilling a rotation.
 (
@@ -187,6 +228,7 @@ echo 'ok - detached final copy rechecks RAM identity and YAML before omitting re
 	[[ $result == *'||big.db '* && ${#result} -lt 65536 && $result != '0 .||'* ]]
 	[[ -z $(probe save "${result%%|*}" verify-online) ]]
 	truncate -s 9M "$data/impossible"
+	chown 853:853 "$data/impossible"
 	if plan verify-online 2>"$base/insufficient"; then exit 1; fi
 	grep -q 'Insufficient space even after all eligible sparse file savings' "$base/insufficient"
 	rm "$data/impossible"
@@ -312,7 +354,12 @@ truncate -s 128K "$target/stats.db"
 [[ $(plan) == '384 .' ]]
 write "$target/stats.db" 128
 [[ $(plan) == '256 .' ]]
-if printf 'stats.db' | probe plan "$data" 2>/dev/null; then echo 'partial input accepted' >&2; exit 1; fi
+ln -s "$data/stats.db" "$data/filters/.1.txt987"
+if plan 2>/dev/null; then echo 'unsafe download symlink accepted' >&2; exit 1; fi
+unlink "$data/filters/.1.txt987"
+chmod 0400 "$data/stats.db"
+if plan 2>/dev/null; then echo 'read-only source accepted' >&2; exit 1; fi
+chmod 0600 "$data/stats.db"
 stale=$(plan)
 config "$base/external"
 if probe save "$stale" 2>/dev/null; then echo 'stale plan accepted' >&2; exit 1; fi

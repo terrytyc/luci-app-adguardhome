@@ -169,13 +169,14 @@ assert.doesNotMatch(overview, /ui\.changes\.apply\(|operation\.markApplyPending\
 	'the settings page must not invoke a second global LuCI apply');
 
 const coreStart = overview.indexOf('const coreSection = map.section(');
-const renderStart = overview.indexOf('const rendered = await map.render();');
-assert.ok(coreStart >= 0 && renderStart > coreStart,
+const sectionEnd = overview.indexOf('\n\t},', coreStart);
+assert.ok(coreStart >= 0 && sectionEnd > coreStart);
+assert.match(overview, /if \(settings\)\s*this\.addSettingsSection\(map\);\s*const rendered = await map\.render\(\);/,
 	'the settings form must define its single visible section before rendering');
 assert.doesNotMatch(overview, /const luciSection = map\.section\(/,
 	'plugin options must not require a second visible settings section');
 
-const coreBlock = overview.slice(coreStart, renderStart);
+const coreBlock = overview.slice(coreStart, sectionEnd);
 for (const option of [ 'enabled', 'work_dir', 'verbose' ])
 	assert.ok(coreBlock.includes(`'${option}'`),
 		`official option ${option} must be rendered from config`);

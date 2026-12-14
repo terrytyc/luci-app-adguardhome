@@ -2,7 +2,7 @@
 // Run as the core account, including in emergencies when /tmp cannot
 // accommodate a snapshot, watchdog marker or a second copy of the log.
 'use strict';
-import { error, lstat, mkstemp, open, readfile, stat, popen, stdin, unlink } from 'fs';
+import { access, error, lstat, mkstemp, open, opendir, readfile, stat, popen, unlink } from 'fs';
 
 const FILES = [ 'querylog.json.1', 'querylog.json' ];
 
@@ -145,8 +145,8 @@ function on_tmp_volume(path) {
 // Target BusyBox lacks df -i and stat. fs.mkstemp immediately unlinks its
 // empty file, so closing the descriptor returns the inode without a marker.
 // A permission, quota or read-only error never authorizes log deletion.
-function inode_pressure() {
-	let f = mkstemp('/tmp/.agh-inode.XXXXXX');
+function inode_pressure(target) {
+	let f = mkstemp((target || '/tmp') + '/.agh-inode.XXXXXX');
 	if (f) {
 		f.close();
 		return false;
@@ -154,6 +154,8 @@ function inode_pressure() {
 	let reason = error();
 	if (reason == 'No space left on device')
 		return true;
+	if (target)
+		die('Cannot check target inode allocation: ' + reason + '\n');
 	warn('Cannot check /tmp inode allocation: ' + reason + '\n');
 	return false;
 }
@@ -179,11 +181,12 @@ function file_growth(src, dst, block) {
 	return size > used ? size - used : 0;
 }
 
-function growth(from, dest, first, block) {
+function growth(from, dest, first, block, equal) {
 	let bytes = 0;
 	if (from) {
 		for (let i = first; i < length(FILES); i++)
-			bytes += file_growth(log_stat(from, FILES[i]), log_stat(dest, FILES[i]), block);
+			if (!equal?.[i])
+				bytes += file_growth(log_stat(from, FILES[i]), log_stat(dest, FILES[i]), block);
 	}
 	return (bytes + 1023) / 1024;
 }
@@ -342,39 +345,88 @@ function verify_sparse_candidates(list, source, backing, key, block, bytes, skip
 	return bytes;
 }
 
-// Consume the existing walk's NUL stream. Only the managed log pair is
-// accounted for separately. A slash cannot be a relative filename.
+// Walk and plan in the same lowered process and deadline. Read one entry at
+// a time, without find/xargs (find can fail before a vanished download ever
+// reaches its exclusion). Keep a handle per ancestor, never a file manifest.
+function walk(source, backing, visit) {
+	let old = ' ' + (getenv('AGH_OLD_IDS') || '') + ' ';
+	let root = lstat(source);
+	if (root?.type != 'directory' || !same_entry(source, root))
+		die('Invalid RAM source\n');
+	let stack = [];
+	function enter(prefix, st, paired) {
+		let dir = opendir(source + '/' + prefix);
+		if (!dir || !same_entry('/proc/self/fd/' + dir.fileno() + '/.', st))
+			die('RAM directory missing or changed\n');
+		push(stack, { prefix, dir, st, paired });
+	}
+	enter('', root, true);
+	while (length(stack)) {
+		let parent = stack[length(stack) - 1], leaf = parent.dir.read();
+		if (leaf == null) {
+			if (parent.dir.error() || !parent.dir.close() ||
+			    !same_entry(source + '/' + parent.prefix + '.', parent.st))
+				die('Incomplete RAM directory scan\n');
+			pop(stack);
+			continue;
+		}
+		if (leaf == '.' || leaf == '..')
+			continue;
+		let name = parent.prefix + leaf, path = source + '/' + name;
+		let src = lstat(path);
+		if (parent.prefix == 'filters/' && match(leaf, /^\.[0-9]+\.txt[0-9]+$/)) {
+			if (src?.type == 'file' || (!src && error() == 'No such file or directory'))
+				continue;
+		}
+		if (!src || (src.type != 'file' && src.type != 'directory') ||
+		    src.dev.major != root.dev.major || src.dev.minor != root.dev.minor)
+			die('Invalid or missing RAM data entry\n');
+		if (src.type == 'file' && parent.prefix == 'filters/' && length(old) > 2) {
+			let id = match(leaf, /^([0-9]+)\.txt\.old$/);
+			if (id && index(old, ' ' + id[1] + ' ') >= 0)
+				continue;
+		}
+		// A read-only mode copied by rsync -p would prevent the next save.
+		if (!access(path, src.type == 'directory' ? 'rwx' : 'rw'))
+			die('RAM data lacks required access\n');
+		let dst = parent.paired ? lstat(backing + '/' + name) : null;
+		if (parent.paired && !dst && error() != 'No such file or directory')
+			die('Unable to inspect write-back destination\n');
+		if (dst && dst.type != 'file' && dst.type != 'directory')
+			die('Unsafe write-back destination\n');
+		visit(name, src, dst);
+		if (src.type == 'directory')
+			enter(name + '/', src, dst?.type == 'directory');
+	}
+}
+
+// Only the managed log pair is accounted for separately. A slash cannot be
+// a relative filename. Report a conflict only after a complete, safe walk.
 function plan(source, backing, key, block, phase) {
-	let bytes = 0, name, conflict = false, sparse = false;
+	let bytes = 0, conflict = false, sparse = false, creating = false;
 	let prefix = key == '.' ? '' : key + '/';
 	let online = phase == 'online' || phase == 'verify-online';
 	let cache = online && ARGV[5] ? scheduled_cache(ARGV[5], source, backing) : null;
 	let skip = [], now = time();
 	let candidates = null;
-	while ((name = stdin.read('\u0000')) != null) {
-		if (substr(name, -1) != '\u0000')
-			die('Incomplete RAM file list\n');
-		name = substr(name, 0, length(name) - 1);
-		if (name == '/') {
+	walk(source, backing, (name, src, dst) => {
+		if (dst && dst.type != src.type) {
 			conflict = true;
-			continue;
+			return;
 		}
 		let log = name == prefix + FILES[0] || name == prefix + FILES[1];
 		if (conflict || (log && !cache))
-			continue;
-		let src = lstat(source + '/' + name);
-		let dst = lstat(backing + '/' + name);
-		if (cache && src)
+			return;
+		if (cache)
 			remember_pair(cache, name, src, dst);
 		if (log)
-			continue;
-		if (!src || (src.type != 'file' && src.type != 'directory') ||
-		    (dst && dst.type != src.type))
-			die('RAM data changed during write-back preflight\n');
+			return;
+		if (!dst)
+			creating = true;
 		let amount = file_growth(src, dst, block);
 		if (amount && src.type == 'file' && dst && src.size == dst.size) {
 			if (phase == 'verify' && sparse_equal(source + '/' + name, backing + '/' + name, src, dst))
-				continue;
+				return;
 			// Live: only omit a stable pair for this one copy, with an exact,
 			// anchored rsync exclusion. A concurrent edit cannot consume the
 			// unbudgeted holes; the next pass checks it again. Never cache it.
@@ -390,10 +442,12 @@ function plan(source, backing, key, block, phase) {
 				sparse = true;
 		}
 		bytes += amount;
-	}
+	});
 	if (!conflict && candidates)
 		bytes = verify_sparse_candidates(candidates, source, backing, key, block, bytes, skip);
-	print(conflict ? 'conflict' : (sparse ? 'sparse ' : '') + ((bytes + 1023) / 1024) + ' ' + key);
+	let full = creating && !conflict && inode_pressure(backing);
+	print(conflict ? 'conflict' : (full ? 'inodes ' : '') +
+		(sparse ? 'sparse ' : '') + ((bytes + 1023) / 1024) + ' ' + key);
 	if (cache)
 		for (let row in cache.largest) {
 			push(cache.next, row.pair);
@@ -429,7 +483,7 @@ function report_cleanup(file) {
 	warn(message);
 }
 
-function protect(dir, memory, from, fallback, required, block, live, check_inodes) {
+function protect(dir, memory, from, fallback, required, block, live, check_inodes, need_inode) {
 	let volume = dir;
 	if (!directory(dir)) {
 		// A missing destination has no files of its own to unlink. Estimate
@@ -442,16 +496,38 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 	}
 	if (!from && !lstat(dir + '/' + FILES[0]) && !lstat(dir + '/' + FILES[1]))
 		return 0;
-	let skip = 0;
+	let skip = 0, equal = [];
 	let original = lstat(volume);
 	for (let i = 0; i < length(FILES); i++) {
 		let disk = space(volume);
 		let ram = memory ? memory_headroom() : null;
 		if (disk == null)
 			die('Unable to check query log filesystem\n');
-		if (disk >= required + growth(from, dir, i, block) && (ram == null || ram >= 0) &&
-		    !(check_inodes && on_tmp_volume(volume) && inode_pressure()))
-			break;
+		if (disk >= required && (ram == null || ram >= 0) &&
+		    !(check_inodes && on_tmp_volume(volume) && inode_pressure())) {
+			let extra = growth(from, dir, i, block, equal);
+			// Check equal sparse logs only if their worst-case allocation
+			// would otherwise force deletion. Omit each verified pair for
+			// this transfer only, so a concurrent change cannot fill a hole.
+			if (from && disk < required + extra) {
+				for (let j = i; j < length(FILES); j++) {
+					let name = FILES[j], a = log_stat(from, name), b = log_stat(dir, name);
+					if (a && b && !equal[j] && a.size == b.size && a.mode == b.mode &&
+					    file_growth(a, b, block) && sparse_equal(from + '/' + name, dir + '/' + name, a, b))
+						equal[j] = true;
+				}
+				extra = growth(from, dir, i, block, equal);
+			}
+			if (disk >= required + extra) {
+				let creating = need_inode;
+				if (from)
+					for (let j = i; j < length(FILES); j++)
+						if (log_stat(from, FILES[j]) && !log_stat(dir, FILES[j]))
+							creating = true;
+				if (!creating || !inode_pressure(fallback))
+					break;
+			}
+		}
 		// When the disk itself still has headroom, don't sacrifice backups
 		// for a transfer that even deleting both logs cannot accommodate.
 		// Actual pressure still takes precedence over a pending write-back.
@@ -487,8 +563,16 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 			report_cleanup(file);
 		}
 	}
-	if (from && skip == length(FILES))
+	if (from && skip == length(FILES)) {
 		require_space(volume, required);
+		if (need_inode && inode_pressure(fallback))
+			die('Insufficient free inodes for RAM write-back\n');
+	}
+	// 1 = rotated, 2 = both, 3 = verified current only.
+	if (equal[0] && !skip)
+		skip = 1;
+	if (equal[1] && skip < 2)
+		return skip ? 2 : 3;
 	return skip;
 }
 
@@ -601,8 +685,12 @@ function main(mode, work, backing, arg) {
 		plan(arg, backing, key, block, ARGV[4]);
 		return;
 	}
-	let required = 0;
+	let required = 0, need_inode = false;
 	if (mode == 'save') {
+		if (index(arg || '', 'inodes ') == 0) {
+			need_inode = true;
+			arg = substr(arg, 7);
+		}
 		let fields = match(arg || '', /^(sparse )?(\d+) (.+)$/);
 		if (!fields || fields[3] != key)
 			die('Missing RAM preflight or changed query log directory\n');
@@ -614,12 +702,14 @@ function main(mode, work, backing, arg) {
 			if (free == null)
 				die('Unable to check RAM write-back filesystem\n');
 			let logs = internal ? growth(path, backing + substr(path, length(data)), 0, block) : 0;
-			if (free < required + logs)
+			if (need_inode || free < required + logs)
 				print('verify-sparse\n');
 			return;
 		}
 		if (!internal) {
 			require_space(backing, required);
+			if (need_inode && inode_pressure(backing))
+				die('Insufficient free inodes for RAM write-back\n');
 			return;
 		}
 	}
@@ -629,7 +719,7 @@ function main(mode, work, backing, arg) {
 	if (mode == 'disk' || mode == 'live' || !internal)
 		return;
 	let target = backing + substr(path, length(data));
-	let skip = protect(target, false, saving ? path : null, backing, required, block);
+	let skip = protect(target, false, saving ? path : null, backing, required, block, null, false, need_inode);
 	// With a growing current log, the normal rsync -c sender hashes the
 	// entire source before the size difference already forces a transfer.
 	// Use a forced, verified delta for that file only. No prefix is trusted.

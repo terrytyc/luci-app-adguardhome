@@ -173,6 +173,8 @@ for scenario in bad-lock pending wrong-kind untyped candidate stale hash-failure
 	official_running() { [ "$scenario" != stopped ]; }
 	log_error() { printf 'log:%s\n' "$*" >>"$events"; }
 	memory_copy_live_data_locked() {
+		[ "$1:$2" = 1:loaded ] || return 1
+		[ "$scenario" != stopped ] || return 2
 		printf 'copy\n' >>"$events"
 		[ "$scenario" != copy-failure ] || return 1
 		[ "$scenario" != reporting-failure ] || YAML_JOB_RUNTIME_DIR="$test_tmp/unavailable"

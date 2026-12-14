@@ -152,6 +152,7 @@ async function getOverview(scope, poll = false) {
 		return {
 			status: {
 				running: typeof result?.status?.running === 'boolean' ? result.status.running : null,
+				pendingUci: result?.status?.pending_uci === true,
 				querylogPaused: result?.status?.querylog_paused === true,
 				memoryRequested: result?.status?.memory_requested === true,
 				memoryActive: result?.status?.memory_active === true,
@@ -270,6 +271,7 @@ function buildManagementURL(endpoint) {
 function overviewDisplayValues({ status, config }) {
 	return {
 		running: status.running,
+		pendingUci: status.pendingUci === true,
 		querylogPaused: status.querylogPaused === true,
 		storage: status.running == null ? 'unknown' : status.memoryActive ? 'memory'
 			: status.memoryRequested ? (status.running ? 'fallback' : 'pending') : 'persistent',
@@ -453,32 +455,38 @@ return view.extend({
 		const pageScope = operation.createPageScope();
 		this.pageScope = pageScope;
 		try {
+			let settingsError = null;
 			const result = await Promise.all([
-				getSettings(pageScope),
+				getSettings(pageScope).catch(error => {
+					if (operation.isPageInactiveError(error))
+						throw error;
+					settingsError = errorMessage(error);
+					return null;
+				}),
 				getOverview(pageScope),
 				getVersions(pageScope),
 			]);
-			return [ ...result, pageScope ];
+			return [ ...result, pageScope, settingsError ];
 		} catch (error) {
 			return operation.abandonInactiveLoad(error);
 		}
 	},
 
-	async render([settings, overview, versions, pageScope]) {
+	async render([settings, overview, versions, pageScope, settingsError]) {
 		if (!operation.isPageActive(pageScope))
 			return operation.abandonInactiveLoad(operation.pageInactiveError());
 
 		let displayed = overviewDisplayValues(overview);
 		this.memoryWritebackAvailable = displayed.running === true && displayed.storage === 'memory';
 		const map = new form.JSONMap(
-			settingsMapData(settings),
+			settings ? settingsMapData(settings) : { _status: {} },
 			_('AdGuard Home'),
 			_('The core is provided and updated by the official adguardhome package. Default web login: admin / admin.'),
 		);
 		// JSONMap deliberately skips the UCI ACL probe performed by form.Map.
 		// Derive its read-only state from the menu ACL so read-only sessions do
 		// not receive editable controls or enabled page action buttons.
-		map.readonly = !L.hasViewPermission();
+		map.readonly = !settings || !L.hasViewPermission();
 
 		const statusContainer = E('span', {}, renderServiceStatus(displayed.running, displayed.querylogPaused));
 		const storageContainer = E('span', {}, renderStorageStatus(displayed.storage));
@@ -486,6 +494,9 @@ return view.extend({
 		const dnsIntegrationContainer = E('span', {}, renderDnsIntegration(displayed.dnsIntegration));
 		const managementContainer = E('span', { class: 'adguardhome-management' },
 			renderManagementLink(displayed.management));
+		const pendingNotice = E('p', { class: 'alert-message warning' },
+			_('Pending UCI changes detected. This page uses committed settings. DNS status may be unavailable until pending changes are applied or reverted.'));
+		pendingNotice.hidden = !displayed.pendingUci;
 
 		const statusSection = map.section(form.TypedSection, '_status', _('Overview'));
 		statusSection.anonymous = true;
@@ -503,8 +514,90 @@ return view.extend({
 			].map(([label, value]) => E('div', {}, [
 				E('dt', {}, label), E('dd', {}, value),
 			]))),
+			pendingNotice,
+			...(settings ? [] : [ E('div', { class: 'alert-message warning' }, [
+				E('p', {}, _('Settings unavailable. Saving is disabled.')),
+				E('p', {}, _(settingsError)),
+				E('button', {
+					class: 'cbi-button cbi-button-action',
+					type: 'button',
+					click: () => window.location.reload(),
+				}, _('Retry')),
+			]) ]),
 		]);
 
+		this.settingsMap = settings ? map : null;
+		this.committedSettings = settings;
+		if (settings)
+			this.addSettingsSection(map);
+
+		const rendered = await map.render();
+		if (!operation.isPageActive(pageScope))
+			return operation.abandonInactiveLoad(operation.pageInactiveError());
+
+		if (typeof this.statusPollCallback === 'function')
+			poll.remove(this.statusPollCallback);
+
+		let statusRequestId = 0;
+		const removeStatusPoll = () => {
+			poll.remove(statusPollCallback);
+			if (this.statusPollCallback === statusPollCallback)
+				this.statusPollCallback = null;
+		};
+		const statusPollCallback = async (force = false) => {
+			if (!operation.isPageActive(pageScope)) {
+				removeStatusPoll();
+				return;
+			}
+			if (document.hidden || this.settingsSubmission || this.memoryWritebackBusy || this.credentialsPreparing)
+				return;
+
+			const requestId = ++statusRequestId;
+			let current = null;
+			try {
+				current = await getOverview(pageScope, force !== true);
+			} catch (error) {
+				if (operation.isPageInactiveError(error)) {
+					removeStatusPoll();
+					return;
+				}
+				throw error;
+			}
+			if (!operation.isPageActive(pageScope)) {
+				removeStatusPoll();
+				return;
+			}
+			if (this.settingsSubmission || this.memoryWritebackBusy || this.credentialsPreparing || requestId !== statusRequestId)
+				return;
+
+			const next = overviewDisplayValues(current);
+			pendingNotice.hidden = !next.pendingUci;
+			if (next.running !== displayed.running || next.querylogPaused !== displayed.querylogPaused)
+				dom.content(statusContainer, renderServiceStatus(next.running, next.querylogPaused));
+			if (next.storage !== displayed.storage)
+				dom.content(storageContainer, renderStorageStatus(next.storage));
+			if (next.dnsPort !== displayed.dnsPort)
+				dom.content(dnsPortContainer, next.dnsPort);
+			if (next.dnsIntegration !== displayed.dnsIntegration)
+				dom.content(dnsIntegrationContainer, renderDnsIntegration(next.dnsIntegration));
+			if (next.management !== displayed.management)
+				dom.content(managementContainer, renderManagementLink(next.management));
+			displayed = next;
+			this.memoryWritebackAvailable = next.running === true && next.storage === 'memory';
+			this.updateMemoryWritebackButton();
+		};
+		this.statusPollCallback = statusPollCallback;
+		poll.add(statusPollCallback, POLL_INTERVAL);
+
+		return pageScope.attach(E('div', { class: 'adguardhome-view' }, [
+			E('link', { rel: 'stylesheet', href: operation.stylesheet() }),
+			rendered,
+			E('p', { class: 'adguardhome-version adguardhome-help' }, [
+				`${_('Plugin version')}: ${versions.plugin} · ${_('Core version')}: ${versions.core}` ]),
+		]));
+	},
+
+	addSettingsSection(map) {
 		const coreSection = map.section(
 			form.NamedSection,
 			CORE_SECTION_NAME,
@@ -513,7 +606,8 @@ return view.extend({
 		);
 		coreSection.addremove = false;
 
-		let option = coreSection.option(form.Flag, 'enabled', _('Enable'));
+		const enable = coreSection.option(form.Flag, 'enabled', _('Enable'));
+		let option = enable;
 		option.default = '0';
 		option.rmempty = false;
 
@@ -526,7 +620,10 @@ return view.extend({
 		option.default = DEFAULT_WORK_DIR;
 		option.placeholder = DEFAULT_WORK_DIR;
 		option.rmempty = false;
-		option.validate = validateWorkDir;
+		const directory = option;
+		directory.validate = (section, value) => validateWorkDir(section, value,
+			enable.formvalue(section) === '0' && value === this.committedSettings?.workDir);
+		enable.onchange = (_event, section) => directory.triggerValidation(section);
 
 		option = coreSection.option(form.Flag, 'verbose', _('Verbose logging'));
 		option.default = '0';
@@ -592,73 +689,12 @@ return view.extend({
 			this.updateMemoryWritebackButton();
 			return this.credentialsButton;
 		};
+	},
 
-		this.settingsMap = map;
-		this.committedSettings = settings;
-
-		const rendered = await map.render();
-		if (!operation.isPageActive(pageScope))
-			return operation.abandonInactiveLoad(operation.pageInactiveError());
-
-		if (typeof this.statusPollCallback === 'function')
-			poll.remove(this.statusPollCallback);
-
-		let statusRequestId = 0;
-		const removeStatusPoll = () => {
-			poll.remove(statusPollCallback);
-			if (this.statusPollCallback === statusPollCallback)
-				this.statusPollCallback = null;
-		};
-		const statusPollCallback = async (force = false) => {
-			if (!operation.isPageActive(pageScope)) {
-				removeStatusPoll();
-				return;
-			}
-			if (document.hidden || this.settingsSubmission || this.memoryWritebackBusy || this.credentialsPreparing)
-				return;
-
-			const requestId = ++statusRequestId;
-			let current = null;
-			try {
-				current = await getOverview(pageScope, force !== true);
-			} catch (error) {
-				if (operation.isPageInactiveError(error)) {
-					removeStatusPoll();
-					return;
-				}
-				throw error;
-			}
-			if (!operation.isPageActive(pageScope)) {
-				removeStatusPoll();
-				return;
-			}
-			if (this.settingsSubmission || this.memoryWritebackBusy || this.credentialsPreparing || requestId !== statusRequestId)
-				return;
-
-			const next = overviewDisplayValues(current);
-			if (next.running !== displayed.running || next.querylogPaused !== displayed.querylogPaused)
-				dom.content(statusContainer, renderServiceStatus(next.running, next.querylogPaused));
-			if (next.storage !== displayed.storage)
-				dom.content(storageContainer, renderStorageStatus(next.storage));
-			if (next.dnsPort !== displayed.dnsPort)
-				dom.content(dnsPortContainer, next.dnsPort);
-			if (next.dnsIntegration !== displayed.dnsIntegration)
-				dom.content(dnsIntegrationContainer, renderDnsIntegration(next.dnsIntegration));
-			if (next.management !== displayed.management)
-				dom.content(managementContainer, renderManagementLink(next.management));
-			displayed = next;
-			this.memoryWritebackAvailable = next.running === true && next.storage === 'memory';
-			this.updateMemoryWritebackButton();
-		};
-		this.statusPollCallback = statusPollCallback;
-		poll.add(statusPollCallback, POLL_INTERVAL);
-
-		return pageScope.attach(E('div', { class: 'adguardhome-view' }, [
-			E('link', { rel: 'stylesheet', href: operation.stylesheet() }),
-			rendered,
-			E('p', { class: 'adguardhome-version adguardhome-help' }, [
-				`${_('Plugin version')}: ${versions.plugin} · ${_('Core version')}: ${versions.core}` ]),
-		]));
+	canChangeCredentials() {
+		return !!this.committedSettings && !this.credentialsPreparing && !this.settingsSubmission &&
+			!this.memoryWritebackBusy && !this.memoryWritebackUncertain &&
+			!this.credentialsUncertain && L.hasViewPermission();
 	},
 
 	updateMemoryWritebackButton() {
@@ -668,9 +704,7 @@ return view.extend({
 				!!this.memoryWritebackUncertain || !!this.credentialsUncertain ||
 				!this.committedSettings || !L.hasViewPermission();
 		if (this.credentialsButton)
-			this.credentialsButton.disabled = !!this.credentialsPreparing || !!this.settingsSubmission ||
-				!!this.memoryWritebackBusy || !!this.memoryWritebackUncertain ||
-				!!this.credentialsUncertain || !L.hasViewPermission();
+			this.credentialsButton.disabled = !this.canChangeCredentials();
 	},
 
 	async handleMemoryWriteback() {
@@ -743,9 +777,7 @@ return view.extend({
 
 	async openCredentialsDialog() {
 		const scope = this.pageScope;
-		if (this.credentialsPreparing || this.settingsSubmission || this.memoryWritebackBusy ||
-		    this.memoryWritebackUncertain || this.credentialsUncertain ||
-		    !L.hasViewPermission() || !operation.isPageActive(scope))
+		if (!this.canChangeCredentials() || !operation.isPageActive(scope))
 			return;
 
 		this.credentialsPreparing = true;
@@ -848,6 +880,8 @@ return view.extend({
 
 	async changeCredentials(info, usernameInput, passwordInput, confirmationInput, status, submitButton, cancelButton) {
 		const scope = this.pageScope;
+		if (!this.canChangeCredentials() || !operation.isPageActive(scope))
+			return;
 		let username = String(usernameInput.value ?? '');
 		let password = String(passwordInput.value ?? '');
 		let confirmation = String(confirmationInput.value ?? '');
@@ -961,7 +995,7 @@ return view.extend({
 	async submitSettings(forceRestart = false) {
 		const scope = this.pageScope;
 		const map = this.settingsMap;
-		if (!map || !operation.isPageActive(scope))
+		if (!map || !operation.isPageActive(scope) || !L.hasViewPermission())
 			return;
 		const revision = this.committedSettings?.revision;
 		if (typeof revision !== 'string' || !/^[0-9a-f]{64}$/.test(revision)) {
@@ -1013,7 +1047,7 @@ return view.extend({
 				);
 			}
 			if (typeof response?.error === 'string' && response.error)
-				throw new Error(response.error);
+				throw new Error(_(response.error));
 			if (response?.accepted !== true)
 				throw new Error(_('The server did not accept the settings update job.'));
 

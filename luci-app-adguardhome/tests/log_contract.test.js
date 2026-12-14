@@ -239,7 +239,9 @@ vm.createContext(sandbox);
 vm.runInContext(`${helpers}\nthis.testHelpers = {
 	requested_log_lines,
 	requested_log_source,
-	read_log: (lines, source) => log_result(read_logs(), source, lines),
+	read_log: (lines, source) => log_result(read_logs({
+		core: source === 'plugin' ? 0 : lines, plugin: source === 'core' ? 0 : lines,
+	}), source, lines),
 };`, sandbox, { filename: rpcPath });
 
 const tested = sandbox.testHelpers;

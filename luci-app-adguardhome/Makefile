@@ -7,7 +7,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/run-bounded.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.6.0
+PKG_VERSION:=3.6.1
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -242,9 +242,27 @@ coordinator_budget() {
 }
 
 stop_coordinator() {
-	local details rc=0
+	local details rc=0 adapter=""
 	stop_reason=unknown
 	coordinator_budget || { stop_reason=timeout; return 1; }
+	# pre-upgrade runs BEFORE the new init script is installed. Keep the
+	# old service's own RAM layout and stop sequence, but override its
+	# racy timer inside rc.common for this invocation only. Never edit it.
+	if [ -f /etc/rc.common ] && grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome &&
+	   grep -q 'bounded_sleeper=' /etc/init.d/AdGuardHome; then
+		stop_reason=adapter
+		adapter="$$(mktemp "$$yaml_job_runtime/.upgrade-stop.XXXXXX")" || return 1
+		if ! cat >"$$adapter" <<'AGH_UPGRADE_STOP'
+initscript=/etc/init.d/AdGuardHome
+. "$$initscript" || exit 125
+$(AdGuardHome/RunBounded)
+AGH_UPGRADE_STOP
+		then
+			rm -f "$$adapter"
+			return 1
+		fi
+		stop_reason=unknown
+	fi
 	# The installed script may predate structured cleanup diagnostics.
 	# Drain stderr but keep at most 4 KiB in memory, never echo its contents.
 	# Keep the reader in the same timed session. An old helper may exit
@@ -252,8 +270,13 @@ stop_coordinator() {
 	details="$$(run_bounded "$$coordinator_left" 5 /bin/sh -c '
 		set -o pipefail
 		export LC_ALL=C
-		"$$1" stop 2>&1 >/dev/null | { dd bs=512 count=8 2>/dev/null; cat >/dev/null; }
-	' AGHStop /etc/init.d/AdGuardHome)" || rc=$$?
+		if [ -n "$$2" ]; then
+			/bin/sh /etc/rc.common "$$2" stop 2>&1 >/dev/null | { dd bs=512 count=8 2>/dev/null; cat >/dev/null; }
+		else
+			"$$1" stop 2>&1 >/dev/null | { dd bs=512 count=8 2>/dev/null; cat >/dev/null; }
+		fi
+	' AGHStop /etc/init.d/AdGuardHome "$$adapter")" || rc=$$?
+	[ -z "$$adapter" ] || rm -f "$$adapter"
 	[ "$$rc" != 0 ] || return 0
 	case "$$rc:$$details" in
 		124:*) stop_reason=timeout ;;
@@ -297,7 +320,7 @@ if [ -e /etc/init.d/AdGuardHome ] || [ -L /etc/init.d/AdGuardHome ]; then
 	if [ -f /etc/init.d/AdGuardHome ] && [ ! -L /etc/init.d/AdGuardHome ] &&
 	   [ -x /etc/init.d/AdGuardHome ]; then
 		stop_coordinator || {
-			[ "$$stop_reason" != timeout ] || cleanup_incomplete
+			[ "$$stop_reason" != timeout ] && [ "$$stop_reason" != adapter ] || cleanup_incomplete
 			if grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome; then
 				# A failed stop can mean a resolver still points at the live
 				# core. The old coordinator must finish DNS withdrawal before

@@ -35,6 +35,7 @@ const functions = [
 	'configured_boolean',
 	'configured_interval',
 	'settings_revision',
+	'committed_config',
 	'settings_snapshot',
 	'settings_candidate',
 ].map(extractFunction).join('\n')
@@ -58,7 +59,7 @@ const fixture = {
 
 function cursor() {
 	return {
-		load() { return true; },
+		load: name => [ '/etc/config/adguardhome', '/etc/config/fstab' ].includes(name),
 		foreach(config, section, callback) {
 			for (const entry of fixture.fstab ?? []) callback(entry);
 		},
@@ -290,6 +291,8 @@ const token = '3'.repeat(32);
 let launchedArguments = null;
 let settingsSnapshots = 0;
 const launchSandbox = {
+	CONFIG_NAME: 'adguardhome',
+	has_pending_edits: () => false,
 	type: sandbox.type,
 	match: sandbox.match,
 	settings_candidate: () => candidate,
@@ -319,6 +322,9 @@ assert.deepEqual(launchedArguments, [
 	snapshot.revision, token, candidate.revision, '193', '0',
 ], 'ordinary Apply must retain the tenth lock descriptor and append zero');
 const ordinaryArguments = [ ...launchedArguments ];
+launchSandbox.has_pending_edits = () => true;
+assert.match(launchSandbox.setSettings.call({ args: snapshot }).error, /pending/);
+launchSandbox.has_pending_edits = () => false;
 for (const force_restart of [ false, true ]) {
 	assert.equal(launchSandbox.setSettings.call({ args: { ...snapshot, force_restart } }).accepted, true);
 	assert.deepEqual(launchedArguments, [ ...ordinaryArguments.slice(0, -1), force_restart ? '1' : '0' ],

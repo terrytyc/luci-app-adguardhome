@@ -67,6 +67,7 @@ OFFICIAL_SERVICE=/etc/init.d/adguardhome
 OFFICIAL_CONFIG=adguardhome
 PLUGIN_CONFIG=adguardhome
 OFFICIAL_SECTION=config
+YAML_JOB_RUNTIME_DIR=/var/run/luci-app-adguardhome-yaml
 NORMALIZER_RUNTIME_DIR=/var/run/luci-app-adguardhome
 uci_guard_no_delta() { return 0; }
 config_load() { return 0; }
@@ -87,7 +88,7 @@ sync_monitor_instance() { printf 'monitor:sync\n' >>/events; }
 log_error() { :; }
 SH
 for name in entry_metadata root_private_directory root_private_file bounded_private_file \
-	core_package_fingerprint coordinator_present apk_reconcile_locked apk_commit; do
+	core_package_fingerprint coordinator_present installation_complete apk_reconcile_locked apk_commit; do
 	function_body "$temporary/init.expanded" "$name" >>"$root/etc/init.d/AdGuardHome"
 done
 cat >>"$root/etc/init.d/AdGuardHome" <<'SH'
@@ -221,6 +222,7 @@ done
 # The same unrelated transaction must honor an explicit stop but repair an
 # unexpected core exit while the coordinator still owns the enabled service.
 chroot "$root" /etc/init.d/adguardhome stop
+expected=${expected%$'\ncore:disable:v3'}
 : >"$root/events"
 apk_transaction del unrelated-hook-test
 [[ ! -e $root/core-running && $(<"$root/events") == "$expected" ]] ||

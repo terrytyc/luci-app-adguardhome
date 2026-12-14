@@ -128,8 +128,10 @@ echo 'ok - uhttpd enforces guest, read-only and writer session ACLs'
 logger -t AdGuardHome plugin-pair
 logger -t 'AdGuardHome[17]' core-pair
 pair=$(call "$reader" luci.adguardhome get_log '{"source":"both","lines":100}')
-jsonfilter -s "$pair" -e '@.result[1].plugin.log' | grep -q 'plugin-pair' &&
-	jsonfilter -s "$pair" -e '@.result[1].core.log' | grep -q 'core-pair' ||
+# Drain all records. A successful grep -q on the first row can cause
+# jsonfilter to die from SIGPIPE and trip the driver's pipefail check.
+jsonfilter -s "$pair" -e '@.result[1].plugin.log' | grep -F 'plugin-pair' >/dev/null &&
+	jsonfilter -s "$pair" -e '@.result[1].core.log' | grep -F 'core-pair' >/dev/null ||
 	fail 'Combined system log read lost a source'
 
 # Stall the actual service lookup. The other three methods must complete
@@ -142,7 +144,7 @@ check_reads() {
 		jsonfilter -s "$reply" -e '@.version' | grep -q 'AdGuard Home' ||
 		fail 'Version probe failed'
 	reply=$(ubus -t 2 call luci.adguardhome get_log '{"source":"plugin","lines":100}')
-	jsonfilter -s "$reply" -e '@.log' | grep -q 'rpcd-target-probe' || fail 'Log probe failed'
+	jsonfilter -s "$reply" -e '@.log' | grep -F 'rpcd-target-probe' >/dev/null || fail 'Log probe failed'
 }
 kill -STOP "$supervisor"
 ubus -t 8 call luci.adguardhome get_overview >/tmp/stalled &
@@ -176,6 +178,46 @@ after=$(fd_count)
 [ "$after" -le "$before" ] || fail "rpcd descriptors grew from $before to $after"
 echo "ok - deferred overview timeout, concurrent reads and recovery, rpcd descriptors $before -> $after"
 
+# Change only the CLI in this private root. Hits must avoid another core
+# launch, while replacements and failures must never reuse the old answer.
+mv /usr/bin/AdGuardHome /usr/bin/AdGuardHome.saved
+cat >/usr/bin/AdGuardHome <<'VERSION_CLI'
+#!/bin/sh
+echo $$ >>/tmp/version-pids
+echo test-core-version
+VERSION_CLI
+chmod 0755 /usr/bin/AdGuardHome
+sleep 1
+for round in 1 2 3; do
+	[ "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.version')" = test-core-version ] ||
+		fail 'Version cache did not invalidate after replacing the binary'
+done
+[ "$(wc -l </tmp/version-pids)" -eq 1 ] || fail 'Repeated version reads launched the core'
+version_file=/usr/share/luci-app-adguardhome/version
+echo test-plugin-version >"$version_file"
+[ "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.plugin_version')" = test-plugin-version ] ||
+	fail 'Version cache did not invalidate on plugin change'
+echo "$version" >"$version_file"
+cat >/usr/bin/AdGuardHome <<'SLOW_CLI'
+#!/bin/sh
+echo $$ >>/tmp/stalled-pids
+exec sleep 45
+SLOW_CLI
+before=$(fd_count)
+for round in 1 2; do
+	reply=$(ubus -t 4 call luci.adguardhome get_version)
+	[ -z "$(jsonfilter -s "$reply" -e '@.version')" ] || fail 'Stale version after CLI timeout'
+done
+sleep 1
+[ "$(wc -l </tmp/stalled-pids)" -eq 2 ] && [ "$(fd_count)" -le "$before" ] ||
+	fail 'Failed version probe was cached or leaked descriptors'
+for worker in $(cat /tmp/stalled-pids); do
+	[ ! -d "/proc/$worker" ] || fail 'Version timeout left a child behind'
+done
+mv /usr/bin/AdGuardHome.saved /usr/bin/AdGuardHome
+check_reads
+echo 'ok - version cache, replacement, process-group timeout and recovery'
+
 # Stress the actual task pipe with both streams near the ubus limit.
 # A large single result can otherwise disappear between nonblocking reads.
 mv /sbin/logread /sbin/logread.saved
@@ -197,6 +239,46 @@ done
 mv /sbin/logread.saved /sbin/logread
 rm -f /tmp/bulk-log
 echo 'ok - large dual log replies and single-stream retry over the native rpcd task pipe'
+
+# Force a second batch while a narrow read is already running. All three
+# callers must get precisely their own newest complete records.
+mv /sbin/logread /sbin/logread.saved
+cat >/sbin/logread <<'MIXED_LOGS'
+#!/bin/sh
+echo x >>/tmp/log-batches
+if [ ! -e /tmp/log-gate ]; then
+	: >/tmp/log-gate
+	sleep 1
+fi
+awk 'BEGIN { for (i = 1; i <= 540; i++) {
+	printf "AdGuardHome[10]: %03d 核心\n", i
+	printf "AdGuardHome: %03d 插件\n", i
+} }'
+MIXED_LOGS
+chmod 0755 /sbin/logread
+ubus -t 5 call luci.adguardhome get_log '{"source":"core","lines":100}' >/tmp/first-log &
+first_log=$!
+ucode -e 'import { lstat } from "fs"; for (let i = 0; i < 100 && !lstat("/tmp/log-gate"); i++) sleep(10);'
+[ -f /tmp/log-gate ] || fail 'Log batching gate did not engage'
+ubus -t 5 call luci.adguardhome get_log '{"source":"plugin","lines":300}' >/tmp/second-log &
+second_log=$!
+ubus -t 5 call luci.adguardhome get_log '{"source":"both","lines":500}' >/tmp/third-log
+wait "$first_log"
+wait "$second_log"
+mv /sbin/logread.saved /sbin/logread
+[ "$(wc -l </tmp/log-batches)" -eq 2 ] || fail 'Unexpected number of live log readers'
+check_log_rows() {
+	jsonfilter -i "$1" -e "$2" >/tmp/actual-rows
+	awk -v tag="$3" -v suffix="$4" -v n="$5" 'BEGIN {
+		for (i = 540; i > 540 - n; i--) printf "%s %03d %s\n", tag, i, suffix
+	}' >/tmp/expected-rows
+	cmp -s /tmp/expected-rows /tmp/actual-rows || fail "Incorrect stream or row limit for $1 $2"
+}
+check_log_rows /tmp/first-log '@.log' 'AdGuardHome[10]:' 核心 100
+check_log_rows /tmp/second-log '@.log' 'AdGuardHome:' 插件 300
+check_log_rows /tmp/third-log '@.core.log' 'AdGuardHome[10]:' 核心 500
+check_log_rows /tmp/third-log '@.plugin.log' 'AdGuardHome:' 插件 500
+echo 'ok - mixed concurrent log limits, sources and UTF-8 across task frames'
 
 # Exercise real rpcd workers near the 512 KiB limit. Keep the active
 # configuration byte-for-byte intact underneath this private bind mount.
@@ -276,7 +358,7 @@ done
 # the RPC module, the settings token or the worker that copies RAM data.
 coordinator=/etc/init.d/AdGuardHome
 awk '
-	/^overview_status\(\) \(/ {
+	/^overview_status\(\) [({]/ {
 		print
 		print "\t: >/tmp/probe-entered"
 		print "\tif [ -e /tmp/probe-timeout ]; then"
@@ -313,6 +395,17 @@ umount "$coordinator"
 [ "$(ubus -t 1 call luci.adguardhome get_settings_update "{\"token\":\"$token\"}" |
 	jsonfilter -e '@.state')" = done ] || fail 'Overview regressed a completed job'
 revision=$(ubus -t 1 call luci.adguardhome get_settings | jsonfilter -e '@.revision')
+uci set adguardhome.luci.memory_writeback_interval=17
+uci set adguardhome.config.work_dir=/etc/staged-agh
+uci set adguardhome.config.config_file=/etc/staged-agh/AdGuardHome.yaml
+staged=$(uci changes adguardhome)
+snapshot=$(ubus -t 1 call luci.adguardhome get_settings)
+[ "$(jsonfilter -s "$snapshot" -e '@.revision')" = "$revision" ] &&
+	[ "$(ubus -t 1 call luci.adguardhome get_yaml | jsonfilter -e '@.path')" = "$config" ] &&
+	[ -n "$(ubus -t 1 call luci.adguardhome set_settings "$snapshot" | jsonfilter -e '@.error')" ] ||
+	fail 'Pending UCI affected the runtime revision, YAML path or write protection'
+echo staged-test >/etc/AdGuardHome/data/ui-writeback
+chown 853:853 /etc/AdGuardHome/data/ui-writeback
 kill -STOP "$supervisor"
 reply=$(ubus -t 1 call luci.adguardhome memory_writeback "{\"revision\":\"$revision\"}") ||
 	fail 'Manual write-back blocked rpcd waiting for procd'
@@ -361,6 +454,16 @@ while [ "$i" -lt 15 ]; do
 	sleep 1
 done
 [ "$(jsonfilter -s "$reply" -e '@.ok')" = true ] || fail "Write-back did not recover: $reply"
+[ "$(cat /tmp/luci-app-adguardhome-memory/backing-data/ui-writeback)" = staged-test ] &&
+	[ "$(uci changes adguardhome)" = "$staged" ] ||
+	fail 'LuCI pending settings redirected write-back or changed during the copy'
+status=$(ubus -t 5 call luci.adguardhome get_overview)
+[ "$(jsonfilter -s "$status" -e '@.status.pending_uci')" = true ] &&
+	[ "$(jsonfilter -s "$status" -e '@.status.memory_active')" = true ] &&
+	[ "$(jsonfilter -s "$status" -e '@.config.dns_port')" = 53335 ] ||
+	fail 'Overview did not distinguish the committed runtime from pending settings'
+uci revert adguardhome
+echo 'ok - runtime and LuCI write-back use committed settings, preserving pending UCI'
 wrong_method get_settings_update "$wb"
 wrong_method get_yaml_update "$token"
 [ "$(ubus -t 5 call luci.adguardhome get_overview | jsonfilter -e '@.config.web.port')" = 3000 ] ||
@@ -392,7 +495,7 @@ exec 9>&-
 attempt=0
 while :; do
 	reply=$(ubus -t 2 call luci.adguardhome get_log '{"source":"plugin","lines":100}')
-	jsonfilter -s "$reply" -e '@.log' | grep -Fq "Low space: removed $log.1" && break
+	jsonfilter -s "$reply" -e '@.log' | grep -F "Low space: removed $log.1" >/dev/null && break
 	attempt=$((attempt + 1))
 	[ "$attempt" -lt 4 ] || fail 'Low-space cleanup missing from the plugin log'
 	sleep 1
@@ -504,6 +607,15 @@ dd if=/dev/zero of="$log" bs=4096 count=8200 2>/dev/null || :
 # active. shutdown must create room for final database writes and the copy.
 /etc/init.d/AdGuardHome start || fail 'Live shutdown fixture startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'Live shutdown fixture not ready'
+echo burst >"$file"
+: >"$log.1"
+chown 853:853 "$log.1"
+dd if=/dev/zero of="$log.1" bs=4096 count=8200 2>/dev/null || :
+[ "$(df -Pk /tmp | awk 'NR == 2 { print $4 }')" = 0 ] || fail 'Write-back tmpfs did not fill'
+/etc/init.d/AdGuardHome memory_writeback || fail 'Immediate write-back failed on full tmpfs'
+[ ! -e "$log.1" ] && [ "$(cat "$disk")" = burst ] ||
+	fail 'Immediate write-back did not free rotation and save ordinary data'
+echo 'ok - immediate live write-back after full tmpfs without waiting for the guard'
 echo shutdown >"$file"
 uci set adguardhome.luci.memory_writeback_interval=17
 staged=$(uci changes adguardhome)
@@ -550,6 +662,24 @@ dns_service_pids() {
 		-e '@.AdGuardHome.instances.monitor.pid' -e '@.AdGuardHome.instances.querylog_monitor.pid'
 }
 original_pids=$(dns_service_pids)
+dns_supervisor() {
+	ubus -S call service list '{"name":"dnsmasq"}' | jsonfilter -e '@.dnsmasq.instances[*].pid'
+}
+original_frontend=$(dns_supervisor)
+original_owner=$(uci -q get adguardhome.luci.managed_dnsmasq_owner)
+"$coordinator" do_redirect 1 || fail 'Repeated takeover failed'
+[ "$(dns_supervisor)" = "$original_frontend" ] &&
+	[ "$(uci -q get adguardhome.luci.managed_dnsmasq_owner)" = "$original_owner" ] ||
+	fail 'Repeated healthy takeover restarted dnsmasq or rewrote ownership'
+mv /etc/init.d/dnsmasq /test/dnsmasq-real
+if remove_plugin >/tmp/missing-script.log 2>&1; then fail 'Uninstall ignored a missing dnsmasq service script'; fi
+printf '#!/bin/sh\nexit 0\n' >/etc/init.d/dnsmasq
+chmod 755 /etc/init.d/dnsmasq
+if "$coordinator" stop; then fail 'Accepted an unchanged resolver after a fake restart'; fi
+mv /test/dnsmasq-real /etc/init.d/dnsmasq
+[ "$(dns_service_pids)" = "$original_pids" ] && "$coordinator" install_check ||
+	fail 'Failed withdrawal disturbed the working service'
+echo 'ok - idempotent takeover and verified resolver service replacement'
 mount -o bind /etc/config/dhcp /etc/config/dhcp
 if remove_plugin >/tmp/refused.log 2>&1; then fail 'APK removed a plugin with blocked DHCP recovery'; fi
 grep -q 'Removal blocked' /tmp/refused.log || fail 'APK did not reach the removal guard'
@@ -591,6 +721,12 @@ main_only del >/tmp/retained.log 2>&1 || fail 'Retained dependency transaction f
 apk info -e luci-app-adguardhome >/dev/null && "$coordinator" install_check ||
 	fail 'APK kept the main package but left the running service stopped'
 main_only add >/tmp/explicit.log 2>&1 || fail 'Could not restore explicit APK dependency'
+IFS='|' read -r previous rest <"$binding"
+kill -KILL "${previous%%:*}"
+sleep 1
+main_only del >/tmp/retained-respawn.log 2>&1 || fail 'Retained dependency transaction during respawn failed'
+"$coordinator" install_check || fail 'Retained APK lost a supervised core during respawn'
+main_only add >/tmp/explicit.log 2>&1 || fail 'Could not restore dependency after respawn'
 /etc/init.d/dnsmasq stop
 sleep 1
 if pidof dnsmasq >/dev/null; then fail 'Explicitly stopped resolver remained alive'; fi
@@ -625,9 +761,18 @@ echo 'ok - DNS takeover survived a YAML larger than free tmpfs'
 # The pending setting must survive withdrawal of the committed upstream.
 uci set adguardhome.luci.memory_writeback_interval=17
 pending=$(uci changes adguardhome)
+mv /etc/init.d/dnsmasq /test/dnsmasq-real
+printf '#!/bin/sh\nexit 1\n' >/etc/init.d/dnsmasq
+chmod 755 /etc/init.d/dnsmasq
 /etc/init.d/adguardhome stop
 sleep 1
+if "$coordinator" reconcile; then fail 'Failed DNS restoration passed during a staged edit'; fi
+if uci -q get dhcp.renamed.luci_adguardhome_owner; then fail 'Staged fixture missed committed withdrawal'; fi
+mv /test/dnsmasq-real /etc/init.d/dnsmasq
 "$coordinator" reconcile || fail 'Dead upstream was not withdrawn during a staged edit'
+restored_frontend=$(dns_supervisor)
+"$coordinator" reconcile && [ "$restored_frontend" = "$(dns_supervisor)" ] ||
+	fail 'Retried an already verified withdrawal'
 [ "$(uci changes adguardhome)" = "$pending" ] || fail 'Lost staged plugin edit'
 if uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner' ||
 	uci -q get 'dhcp.@dnsmasq[0].server'; then fail 'Dead upstream remained in DHCP'; fi
@@ -654,7 +799,7 @@ echo 'TARGET_APK_OK install=real acl=guest,reader,writer rpcd=deferred ram=live,
 DRIVER
 
 # No host services, mounts or interfaces are visible to the installed scripts.
-timeout --kill-after=3s 375s unshare --mount --pid --net --fork --kill-child bash -ec '
+timeout --kill-after=3s 410s unshare --mount --pid --net --fork --kill-child bash -ec '
 	mount --make-rprivate /
 	mount --bind "$1" "$1"
 	mount -t proc proc "$1/proc"

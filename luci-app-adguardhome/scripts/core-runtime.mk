@@ -20,22 +20,33 @@ core_runtime_fingerprint() (
 			import { sha256 } from "digest";
 			let yaml = readfile(ARGV[0], 524289);
 			if (!yaml || length(yaml) > 524288) exit(1);
-			let lines = split(yaml, "\n"), section = false, changed = false;
-			for (let i = 0; i < length(lines); i++) {
-				if (match(lines[i], /^[^ \t]/))
-					section = lines[i] == "filtering:";
-				if (!section || !match(lines[i], /^  protection_enabled:/))
-					continue;
-				if (changed) exit(1);
-				if (lines[i] == "  protection_enabled: true")
-					lines[i] = "  protection_enabled: false";
-				else if (lines[i] == "  protection_enabled: false")
-					lines[i] = "  protection_enabled: true";
-				else exit(1);
-				changed = true;
+			// Keep byte offsets instead of allocating a string per YAML line.
+			// Only the canonical key in one top-level filtering section counts.
+			let header = "\nfiltering:", key = "\n  protection_enabled:";
+			let h = index(yaml, header);
+			if (substr(yaml, 0, 10) == "filtering:") {
+				if (h >= 0) exit(1);
+				h = 10;
+			} else {
+				if (h < 0 || h != rindex(yaml, header)) exit(1);
+				h += length(header);
 			}
-			if (!changed) exit(1);
-			print(sha256(join("\n", lines)));
+			if (substr(yaml, h, 1) != "\n") exit(1);
+			let block = substr(yaml, h);
+			let next = match(block, /\n[^ \t\n]/);
+			if (next) block = substr(block, 0, index(block, next[0]) + 1);
+			let pos = index(block, key);
+			if (pos < 0 || pos != rindex(block, key)) exit(1);
+			block = null;
+			pos += h + length(key);
+			let value = substr(yaml, pos, 7), old, width;
+			if (value == " false\n" || value == " false") {
+				old = "true"; width = 5;
+			} else if (substr(value, 0, 6) == " true\n" || value == " true") {
+				old = "false"; width = 4;
+			} else exit(1);
+			pos++;
+			print(sha256(substr(yaml, 0, pos) + old + substr(yaml, pos + width)));
 		' "$$snapshot")" || exit 1
 	fi
 	# Only the official section affects the core. DNS mode and the RAM timer

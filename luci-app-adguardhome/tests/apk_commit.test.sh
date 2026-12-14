@@ -18,13 +18,15 @@ awk -v helper_dir="$package_dir/scripts" -f "$package_dir/scripts/expand-helpers
 . "$script_dir/lib/function-body.sh"
 for name in entry_metadata root_private_directory root_private_file bounded_private_file \
 	yaml_job_runtime_is_private yaml_job_lock_file_is_private prepare_yaml_job_runtime \
-	core_package_fingerprint apk_reconcile_locked apk_commit coordinator_present network_ready; do
+	core_package_fingerprint installation_complete apk_reconcile_locked apk_commit coordinator_present network_ready; do
 	eval "$(function_body "$test_tmp/init.sh" "$name")"
 done
 
 CORE_BINARY="$test_tmp/core"
 OFFICIAL_SERVICE="$test_tmp/official"
 YAML_JOB_RUNTIME_DIR="$test_tmp/runtime"
+OFFICIAL_RC_DIR="$test_tmp"
+ln -s "$OFFICIAL_SERVICE" "$OFFICIAL_RC_DIR/S99adguardhome"
 NORMALIZER_RUNTIME_DIR="$test_tmp/normalizer"
 PLUGIN_CONFIG=adguardhome OFFICIAL_CONFIG=adguardhome OFFICIAL_SECTION=config
 initscript=/etc/init.d/AdGuardHome
@@ -258,6 +260,44 @@ previous_snapshot="$(cat "$snapshot")"
 	done
 )
 rm -f "$snapshot"
+
+# Do not turn a pre-existing installation error into an unrelated APK
+# failure. New gates and replacements must still reach the failing check.
+(
+	initscript="$test_tmp/coordinator"
+	mkdir -m 0700 "$YAML_JOB_RUNTIME_DIR"
+	: >"$initscript"
+	reset_events
+	apk_commit pre-commit
+	: >"$YAML_JOB_RUNTIME_DIR/install-incomplete"
+	if apk_commit post-commit; then exit 1; fi
+	reset_events
+	apk_commit pre-commit
+	apk_commit post-commit
+	assert_events ''
+	grep -q 'Existing AdGuard Home installation is incomplete' "$logs"
+	for path in "$initscript" "$CORE_BINARY"; do
+		apk_commit pre-commit
+		replace_file "$path"
+		if apk_commit post-commit; then exit 1; fi
+	done
+	rm -f "$YAML_JOB_RUNTIME_DIR/install-incomplete" "$snapshot"
+)
+
+# The common, clean interface event needs no disable subprocess. A dangling
+# shutdown link still needs cleanup, even if its target was removed.
+(
+	TEST_ENABLED=1 TEST_RUNNING=1 TEST_COORDINATOR='{}'
+	OFFICIAL_RC_DIR="$test_tmp/rc.d"
+	mkdir "$OFFICIAL_RC_DIR"
+	reset_events
+	network_ready
+	assert_events 'locked:apk_reconcile_locked 0'
+	ln -s missing "$OFFICIAL_RC_DIR/K01adguardhome"
+	reset_events
+	network_ready
+	assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
+)
 
 # The interface callback retries only while the coordinator still has
 # a procd object; a queued event after a manual stop cannot resurrect it.

@@ -43,9 +43,18 @@ expect() {
 }
 NORMALIZER_RUNTIME_DIR="$test_tmp"
 expect 'integration=ready\nhttps=1\nhttp=0\nquerylog=paused' 1 53335 redirect 443 3000
+read -r now rest </proc/uptime
+printf '%-16s\n' "${now%%.*}" 1<>"$test_tmp/querylog-tick"
 querylog_process_identity "$$"
 printf '%s|verified\n' "$QUERYLOG_PROCESS" >"$test_tmp/querylog-runtime"
 expect 'integration=ready\nhttps=1\nhttp=0' 1 53335 redirect 443 3000
+overview_status 53335 redirect 443 3000 >/dev/null
+[ ! -e /proc/self/fd/198 ]
+echo 99999999999 >"$test_tmp/querylog-tick"
+expect 'integration=ready\nhttps=1\nhttp=0\nquerylog=paused' 1 53335 redirect 443 3000
+echo "$((${now%%.*} - 36))" >"$test_tmp/querylog-tick"
+expect 'integration=ready\nhttps=1\nhttp=0\nquerylog=paused' 1 53335 redirect 443 3000
+printf '%-16s\n' "${now%%.*}" 1<>"$test_tmp/querylog-tick"
 DNS_READY=0
 expect 'integration=pending\nhttps=1\nhttp=0' 1 53335 redirect 443 3000
 DNS_READY=1 MATCHES=0

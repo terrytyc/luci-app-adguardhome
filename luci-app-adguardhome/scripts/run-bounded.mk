@@ -19,10 +19,20 @@ run_bounded() (
 		kill "-$$1" "-$$child" 2>/dev/null ||
 			/bin/kill "-$$1" "$$child" 2>/dev/null || true
 	}
+	bounded_cancel_timer() {
+		[ -n "$$watchdog" ] || return 0
+		# No hand-off of a sleep PID. Cancellation can race setsid itself,
+		# so also cover a group created just before the leader was stopped.
+		kill -KILL "-$$watchdog" 2>/dev/null || {
+			kill -KILL "$$watchdog" 2>/dev/null || true
+			kill -KILL "-$$watchdog" 2>/dev/null || true
+		}
+		wait "$$watchdog" 2>/dev/null || true
+		watchdog=""
+	}
 	bounded_abort() {
 		trap - HUP INT QUIT TERM
-		[ -z "$$watchdog" ] || /bin/kill -USR1 "$$watchdog" 2>/dev/null || true
-		[ -z "$$watchdog" ] || wait "$$watchdog" 2>/dev/null || true
+		bounded_cancel_timer
 		if [ -n "$$child" ]; then
 			bounded_signal_session TERM
 			sleep "$$grace" 2>/dev/null || true
@@ -41,45 +51,34 @@ run_bounded() (
 	) &
 	child=$$!
 	eval "exec $${stdin_fd}<&-"
-	(
-		bounded_sleeper=""
-		bounded_watchdog_abort() {
-			trap - HUP INT QUIT TERM USR1
-			[ -z "$$bounded_sleeper" ] || /bin/kill -KILL "$$bounded_sleeper" 2>/dev/null || true
-			[ -z "$$bounded_sleeper" ] || wait "$$bounded_sleeper" 2>/dev/null || true
+	# Only the command needs the inherited descriptors. In a fresh shell
+	# we can close even high fds without disturbing ash redirection state.
+	# shellcheck disable=SC2016
+	/usr/bin/setsid /bin/sh -c '
+		child="$$1" marker="$$2" limit="$$3" grace="$$4"
+		for path in /proc/self/fd/[0-9]*; do
+			fd="$${path##*/}"
+			case "$$fd" in 0|1|2|*[!0-9]*) continue ;; esac
+			eval "exec $${fd}>&-"
+		done
+		sleep "$$limit" || :
+		kill -0 "-$$child" || kill -0 "$$child" || exit 1
+		# Even an ENOSPC after truncation must not cancel escalation.
+		printf "1\n" >"$$marker" 2>/dev/null || {
+			kill -KILL "-$$child" || kill -KILL "$$child"
 			exit 1
 		}
-		bounded_watchdog_sleep() {
-			sleep "$$1" &
-			bounded_sleeper=$$!
-			wait "$$bounded_sleeper"
-			bounded_sleep_rc=$$?
-			bounded_sleeper=""
-			return "$$bounded_sleep_rc"
-		}
-		# APK can invoke hooks with SIGTERM ignored. Use a separate cancellation
-		# signal so a completed command does not wait out its watchdog timeout.
-		trap bounded_watchdog_abort HUP INT QUIT TERM USR1
-		bounded_watchdog_sleep "$$limit" || exit 1
-		kill -0 "-$$child" 2>/dev/null || /bin/kill -0 "$$child" 2>/dev/null || exit 1
-		# ENOSPC must never disarm the watchdog. If even the status write
-		# fails, force termination before the parent can cancel escalation.
-		printf '1\n' >"$$marker" 2>/dev/null || {
-			bounded_signal_session KILL
-			exit 1
-		}
-		bounded_signal_session TERM
-		bounded_watchdog_sleep "$$grace" || exit 0
-		bounded_signal_session KILL
-	) &
+		kill -TERM "-$$child" || kill -TERM "$$child" || exit 0
+		sleep "$$grace"
+		kill -KILL "-$$child" || :
+	' AGHDeadline "$$child" "$$marker" "$$limit" "$$grace" </dev/null >/dev/null 2>&1 &
 	watchdog=$$!
 	wait "$$child" 2>/dev/null || rc=$$?
 	read -r expired <"$$marker" 2>/dev/null || expired=1
 	if [ "$$expired" = 1 ]; then
 		wait "$$watchdog" 2>/dev/null || true
 	else
-		/bin/kill -USR1 "$$watchdog" 2>/dev/null || true
-		wait "$$watchdog" 2>/dev/null || true
+		bounded_cancel_timer
 	fi
 	trap - HUP INT QUIT TERM
 	rm -f "$$marker"

@@ -526,7 +526,11 @@ return view.extend({
 		const previous = this.yamlLines;
 		const layer = this.yamlHighlight;
 		const rows = layer.children;
-		if (!previous || rows.length !== previous.length) {
+		// A large cut or template replacement can leave only a few lines.
+		// Replace the small mirror in one operation and keep the native
+		// textarea (selection, undo history and composition) untouched.
+		if (!previous || rows.length !== previous.length ||
+		    (previous.length >= 128 && lines.length * 2 <= previous.length)) {
 			layer.innerHTML = highlightYaml(lines, activeLine);
 			return;
 		}
@@ -575,8 +579,15 @@ return view.extend({
 				oldEnd--;
 			}
 			rows[this.activeYamlLine].classList.remove('active');
-			for (let i = oldEnd - 1; i >= first; i--)
-				rows[i].remove();
+			if (oldEnd - first >= 64) {
+				const range = layer.ownerDocument.createRange();
+				range.setStartBefore(rows[first]);
+				range.setEndAfter(rows[oldEnd - 1]);
+				range.deleteContents();
+			} else {
+				for (let i = oldEnd - 1; i >= first; i--)
+					rows[i].remove();
+			}
 			if (end > first) {
 				const html = highlightYaml(lines.slice(first, end), -1);
 				if (rows[first])

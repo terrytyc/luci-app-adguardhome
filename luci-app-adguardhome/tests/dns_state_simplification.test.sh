@@ -255,6 +255,52 @@ false'
 )
 dnsmasq_withdraw_policy() { DNSMASQ_RELOAD=reload; }
 wait_for_dnsmasq_frontend() { :; }
+# Only registered crash exits whose procd respawn policy is exhausted
+# may consume a retry. Preserve the hourly budget across short revivals.
+(
+	NORMALIZER_RUNTIME_DIR="$test_tmp"
+	DNSMASQ_SECTION=main DNSMASQ_UCI=dhcp.main dns_port=53335
+	mock_time=100
+	monotonic_seconds() { echo "$mock_time"; }
+	uci_guard_no_delta() { :; }
+	dns_config_revision() { echo fixture; }
+	dns_revision_matches() { [ "$*" = 'dhcp fixture' ]; }
+	uci() {
+		case "$3" in
+			*managed_dnsmasq_upstream) echo 53335 ;;
+			*managed_dnsmasq_owner|*luci_adguardhome_owner) echo token ;;
+			*) return 1 ;;
+		esac
+	}
+	ubus() { printf '%s\n' "$mock_services"; }
+	jsonfilter() {
+		cat >/dev/null
+		case "$2" in
+			*.running) echo false ;;
+			*.respawn) [ "$respawning" = 1 ] ;;
+			*.command*) echo /usr/sbin/dnsmasq ;;
+			*.exit_code) echo 9 ;;
+			*) return 1 ;;
+		esac
+	}
+	reload_service_if_present() { echo restart >>"$test_tmp/restarts"; }
+	mock_services='{}'
+	dnsmasq_recover_registered token
+	mock_services='{"dnsmasq":{"instances":{"main":{"running":false}}}}'
+	respawning=1
+	dnsmasq_recover_registered token
+	[ ! -e "$test_tmp/restarts" ]
+	respawning=0
+	dnsmasq_recover_registered token
+	if dnsmasq_recover_registered token; then exit 1; fi
+	mock_time=160
+	dnsmasq_recover_registered token
+	mock_time=280
+	dnsmasq_recover_registered token
+	mock_time=600
+	if dnsmasq_recover_registered token; then exit 1; fi
+	[ "$(wc -l <"$test_tmp/restarts")" = 3 ]
+)
 TEST_SERVERS='/example.test/192.0.2.53'
 load_dnsmasq_section
 if TEST_FRONTEND_PORT=0 dnsmasq_takeover_is_safe; then exit 1; fi

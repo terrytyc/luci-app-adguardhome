@@ -49,9 +49,14 @@ printf '%s\n' "$load_body" | grep -Fq 'local MEMORY_STATE_CHECK="${1:-full}"' ||
 	grep -Fc 'validate_managed_work_dir_namespace "$configured_work_dir"')" = 1 ] || exit 1
 printf '%s\n' "$binds_body" | grep -Fq 'memory_state_load "${MEMORY_STATE_CHECK:-full}"' || exit 1
 [ "$(printf '%s\n' "$copy_body" | grep -Fc 'memory_state_load light || exit 1')" = 1 ] || exit 1
-for guard in 'memory_walk_data AGHMemoryCheck' '[ ! -L "$path" ]' '[ -f "$path" ] || [ -d "$path" ]' 'tree_is_mount_free "$MEMORY_WORK_DIR"'; do
+for guard in 'memory_writeback_plan "$source" "$target" "$phase"' 'tree_is_mount_free "$MEMORY_WORK_DIR"'; do
 	printf '%s\n' "$copy_body" | grep -Fq "$guard" || exit 1
 done
+planner="$script_dir/../root/usr/share/luci-app-adguardhome/querylog.uc"
+grep -Fq 'walk(source, backing, (name, src, dst)' "$planner" || exit 1
+grep -Fq "src.type != 'file' && src.type != 'directory'" "$planner" || exit 1
+grep -Fq 'access(path,' "$planner" || exit 1
+if printf '%s\n' "$copy_body" | grep -Fq 'memory_walk_data'; then exit 1; fi
 [ "$(printf '%s\n' "$copy_body" | grep -Fc 'uid853_mounted_tree_is_writable "$target"')" = 1 ] || exit 1
 if printf '%s\n' "$copy_body" | grep -Eq 'uid853_tree_is_plain|memory_active_tree_valid'; then
 	printf 'live RAM source is redundantly scanned outside its full state load\n' >&2

@@ -82,7 +82,7 @@ require_text "$defaults_file" 'set_luci_option memory_writeback_interval 60'
 require_text "$init_file" 'memory_writeback_locked_command() {'
 require_text "$init_file" 'memory_copy_live_data_locked() ('
 require_text "$init_file" 'sync_yaml_workdir_pattern() {'
-require_text "$init_file" 'memory_copy_live_data_locked || return $?'
+require_text "$init_file" 'memory_copy_live_data_locked 1 loaded || return $?'
 # shellcheck disable=SC2016
 require_text "$init_file" '-n AGHMemorySave -x /usr/bin/rsync --'
 require_text "$init_file" 'PACKAGED_CONFIG_TEMPLATE="/usr/share/luci-app-adguardhome/default.yaml"'

@@ -1441,6 +1441,7 @@ async function main() {
 		const result = await runSettingsSubmissionScenario(kind);
 		assert.equal(result.context.committedSettings, null,
 			`${kind} must discard the stale committed snapshot`);
+		assert.equal(result.context.canChangeCredentials(), false);
 		assert.equal(result.map.readonly, true,
 			`${kind} must lock the visible form until a full reload`);
 		assert.equal(result.resetCalls, kind === 'reset-failure' ? 2 : 1,
@@ -1578,7 +1579,7 @@ async function main() {
 		'the settings page must not read or write UCI directly');
 	assert.match(overview, /new form\.JSONMap\(/,
 		'the settings page must render from an RPC-owned local JSON model');
-	assert.match(overview, /map\.readonly = !L\.hasViewPermission\(\);/,
+	assert.match(overview, /map\.readonly = !settings \|\| !L\.hasViewPermission\(\);/,
 		'the local JSON settings model must honor the menu write permission');
 	assert.match(
 		overview,

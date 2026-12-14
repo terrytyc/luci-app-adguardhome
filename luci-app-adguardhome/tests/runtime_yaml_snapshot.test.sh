@@ -108,6 +108,18 @@ ports_match '53335 3000' 'dns:\n    port: 1\n  port: 53335\nhttp:\n    address: 
 ports_match '53335 0' 'dns:\n  port: 53335\n  nested:\n    port: 53\nhttp:\n  address: missing-port\n'
 ports_match '53335 0' 'dns:\n  port: 53335\n'
 ports_match '53335 0' '# 中文\ndns:\n  port: 53335'
+for acl in 'allowed_clients: [192.0.2.0/24]' 'allowed_clients:\n    - "192.0.2.1"' \
+	'disallowed_clients: [127.0.0.0/8]' 'disallowed_clients:\n  - 127.0.0.1 # local'; do
+	printf 'dns:\n  port: 53335\n  %b\n' "$acl" >"$yaml"
+	[ "$(reader_result load_runtime_dns_port dnsmasq-upstream)" = 1:53335 ]
+	[ "$(reader_result load_runtime_dns_port none)" = 0:53335 ]
+done
+for acl in 'allowed_clients: [192.0.2.0/24, 127.0.0.1]' \
+	'allowed_clients:\n    - 127.0.0.0/8\n  disallowed_clients: [127.0.0.1]' \
+	'allowed_clients: [0.0.0.0/0]' 'disallowed_clients: [127.0.0.2/32]'; do
+	printf 'dns:\n  port: 53335\n  %b\n' "$acl" >"$yaml"
+	[ "$(reader_result load_runtime_dns_port dnsmasq-upstream)" = 0:53335 ]
+done
 ports_match '53335 0' 'dns:\n  port: 53335\ntls:\n  port_https: 0\n  port_dns_over_tls: 853\n'
 ports_match '53335 3000' 'dns:\n # shallow comment\n    port: 53335\nhttp:\n # another comment\n    address: 0.0.0.0:3000\n'
 for fixture in \

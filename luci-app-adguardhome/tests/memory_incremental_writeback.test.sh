@@ -38,7 +38,8 @@ memory_backing_identity() { MEMORY_IDENTITY_DEVICE=1 MEMORY_IDENTITY_INODE=2; }
 memory_bindings_valid() { :; }
 memory_runtime_dir_valid() { :; }
 tree_is_mount_free() { :; }
-official_socket_snapshot() { OFFICIAL_SOCKET_PIDS=123; }
+official_core_pids() { [ "$1" = 123 ] && OFFICIAL_SOCKET_PIDS=123; }
+querylog_tmp_ready() { :; }
 official_memory_data_mount_visible() { [ "${WRONG_MOUNT:-0}" = 0 ] || return 2; }
 querylog_before_writeback() {
 	[ "$1:$2" = "$source:$target" ] || return 1
@@ -140,7 +141,6 @@ memory_copy_live_data_locked 0
 	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" querylog_before_writeback)"
 	phases="$temporary/phases"
 	memory_writeback_plan() {
-		cat >/dev/null
 		printf '%s\n' "$3" >>"$phases"
 		case "$3" in
 			verify) echo '0 .' ;;
@@ -197,6 +197,20 @@ printf 'truncated\n' >"$source/large"
 memory_copy_live_data_locked 0
 cmp "$source/large" "$target/large"
 
+# A newly created hole must stay sparse on the same supporting volume.
+# Keep checking bytes if this host filesystem represents holes as zeros.
+printf x | dd of="$source/hole.db" bs=1 seek=8388608 2>/dev/null
+memory_copy_live_data_locked
+cmp "$source/hole.db" "$target/hole.db"
+if [ "$(du -k "$source/hole.db" | cut -f1)" -lt 128 ]; then
+	[ "$(du -k "$target/hole.db" | cut -f1)" -lt 128 ]
+fi
+printf old | dd of="$target/hole.db" bs=1 seek=1048576 conv=notrunc 2>/dev/null
+touch -r "$source/hole.db" "$target/hole.db"
+memory_copy_live_data_locked
+cmp "$source/hole.db" "$target/hole.db"
+rm "$source/hole.db" "$target/hole.db"
+
 # Only the core numeric download naming convention is excluded, at one level.
 mkdir -p "$source/filters/.999.txt123" "$source/other"
 for name in .123.txt456 .123abc.txt456 .123.txt456abc .123.txt .txt456 123.txt .hidden; do
@@ -224,13 +238,11 @@ if [ -n "${UCODE:-}" ]; then
 	[ "$growth" = 128 ]
 fi
 (
-	# A partial plan or walk failure must never authorize an offline
-	# quarantine, even if the other pipeline stage succeeds.
-	memory_walk_data() { return 1; }
+	# A partial or failed scan must never authorize an offline quarantine.
+	memory_writeback_plan() { return 1; }
 	rc=0
 	memory_copy_live_data_locked 0 || rc=$?
 	[ "$rc" = 1 ]
-	memory_walk_data() { return 0; }
 	memory_writeback_plan() { printf 'conflict\n'; return 1; }
 	rc=0
 	memory_copy_live_data_locked 0 || rc=$?
@@ -279,6 +291,11 @@ rm "$MEMORY_RUNTIME_DIR/mount-mismatch"
 	[ ! -e "$target/nested dir/querylog.json.1" ]
 	cmp "$source/nested dir/querylog.json" "$target/nested dir/querylog.json"
 	cmp "$source/nested dir/stats.db" "$target/nested dir/stats.db"
+	querylog_guard() { [ "$1" = save ] && echo 'nested dir 3'; }
+	memory_copy_live_data_locked
+	cmp "$source/nested dir/querylog.json.1" "$target/nested dir/querylog.json.1"
+	grep -Fqx -- '--exclude=/nested dir/querylog.json' "$temporary/last-rsync"
+	if grep -Fqx -- '--exclude=/nested dir/querylog.json.1' "$temporary/last-rsync"; then exit 1; fi
 )
 (
 	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" stop_wrapper_locked)"

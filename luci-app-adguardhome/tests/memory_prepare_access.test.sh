@@ -32,8 +32,22 @@ awk -v helper_dir="$script_dir/../scripts" \
 	sed 's@/bin/mount -o bind@test_mount -o bind@g' >"$test_tmp/init"
 # shellcheck disable=SC1090
 . "$test_tmp/init"
-. "$script_dir/lib/memory-plan.sh"
 chmod 0755 "$test_tmp"
+if [ -n "${UCODE:-}" ]; then
+	# The SDK may be in /root. Make only the target interpreter, libraries
+	# and planner reachable for the production unprivileged walk.
+	runtime="$test_tmp/ucode-runtime"
+	mkdir -m 0755 "$runtime" "$runtime/modules"
+	cp -a "$ADGUARDHOME_TEST_UCI_ROOT/lib" "$runtime/lib"
+	cp -P "$ADGUARDHOME_TEST_UCI_ROOT"/usr/lib/*.so* "$runtime/lib/"
+	cp "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode/fs.so" "$runtime/modules/"
+	cp "$UCODE" "$runtime/ucode"
+	cp "$script_dir/../root/usr/share/luci-app-adguardhome/querylog.uc" "$runtime/guard.uc"
+	chmod 0755 "$runtime/lib" "$runtime/ucode"
+	chmod 0644 "$runtime/guard.uc"
+else
+	. "$script_dir/lib/memory-plan.sh"
+fi
 
 # Only the bind syscall boundary is intercepted for failure injection; normal
 # calls still create real mounts inside this test's private namespace.
@@ -62,7 +76,17 @@ run_bounded() {
 			[ "${TEST_FAIL_RETIRE:-0}" != 1 ] || [ "$4" != "$MEMORY_WORK_DIR" ] || return 125
 			[ "${TEST_FAIL_SCAN:-0}" != 1 ] || [ "$4" != "$MEMORY_DATA_DIR" ] || return 1
 		fi
-		[ "$operation" != AGHMemoryCheck ] || printf '%s\n' "$4" >>"$test_tmp/scans"
+		if [ "$operation" = AGHDataPlan ]; then
+			if [ "$executable" = /usr/bin/ucode ]; then
+				printf '%s\n' "$5" >>"$test_tmp/scans"
+				shift
+				set -- --library-path "$runtime/lib" "$runtime/ucode" -L "$runtime/modules" \
+					"$runtime/guard.uc" "$@"
+				executable="$runtime/lib/ld-musl-x86_64.so.1"
+			else
+				printf '%s\n' "$4" >>"$test_tmp/scans"
+			fi
+		fi
 		[ "$operation" != AGHMemoryCopy ] || [ "${TEST_FAIL_COPY:-0}" != 1 ] || return 1
 		[ "$operation" != AGHMemorySave ] || [ "${TEST_FAIL_COPY:-0}" != 1 ] || return 1
 		[ "$operation" != AGHDataPrune ] || [ "${TEST_FAIL_PRUNE:-0}" != 1 ] || return 1

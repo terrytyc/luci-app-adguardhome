@@ -294,6 +294,10 @@ grep -q 'Unable to withdraw DNS takeover' "$temporary/failed-upgrade.log" || fai
 	fail 'failed DNS withdrawal lost the supervised listener or a monitor'
 [[ $(run /sbin/uci get adguardhome.luci.managed_dnsmasq_upstream) == 53335 &&
    -f $root/var/run/luci-app-adguardhome-yaml/install-incomplete ]] || fail 'failed upgrade dropped DNS recovery state'
+if run /etc/init.d/AdGuardHome install_check 2>"$temporary/incomplete.log"; then
+	fail 'Failed upgrade passed installation verification'
+fi
+grep -q 'incomplete installation' "$temporary/incomplete.log" || fail 'Missing upgrade recovery hint'
 rm "$root/tmp/dns-restart-failure"
 run /etc/init.d/AdGuardHome stop || fail 'DNS recovery did not complete after restart was repaired'
 if run /sbin/uci -q get adguardhome.luci.managed_dnsmasq_upstream; then fail 'DNS recovery marker remained'; fi
@@ -313,7 +317,24 @@ run /etc/init.d/AdGuardHome start > "$temporary/start.log" 2>&1 || fail 'enabled
 run /etc/init.d/AdGuardHome install_check || fail 'enabled fixture failed verification'
 [[ -f $root/tmp/luci-app-adguardhome-memory/state ]] || fail 'enabled fixture fell back from RAM'
 sha256sum "$root/etc/AdGuardHome/AdGuardHome.yaml" > "$temporary/upgrade-yaml.sha256"
+# An upgrade invokes the installed coordinator before extracting the fix.
+# Simulate the legacy watchdog and prove only its timeout helper is replaced.
+cat >>"$root/etc/init.d/AdGuardHome" <<'LEGACY'
+if [ "${action:-}" = stop ]; then
+	: >/tmp/legacy-stop-entered
+	run_bounded() (
+		bounded_sleeper=""
+		: >/tmp/legacy-timer-used
+		exit 125
+	)
+fi
+LEGACY
 run_apk add "$temporary/package-4.apk"
+[[ -e $root/tmp/legacy-stop-entered && ! -e $root/tmp/legacy-timer-used ]] ||
+	fail 'Old service did not stop using the new timer'
+if compgen -G "$root/var/run/luci-app-adguardhome-yaml/.upgrade-stop.*" >/dev/null; then
+	fail 'Legacy stop wrapper was not removed'
+fi
 run /etc/init.d/AdGuardHome install_check || fail 'enabled upgrade failed verification'
 run /etc/init.d/adguardhome running || fail 'enabled upgrade lost the core'
 [[ -L $root/etc/rc.d/S18AdGuardHome && ! -L $root/etc/rc.d/S19adguardhome ]] || fail 'enabled upgrade boot links are wrong'

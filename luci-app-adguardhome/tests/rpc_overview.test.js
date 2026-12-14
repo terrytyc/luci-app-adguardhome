@@ -13,6 +13,7 @@ const source = fs.readFileSync(rpcPath, 'utf8');
 const extractFunction = require('./lib/source').extractFunction.bind(null, source);
 
 const functions = [
+	'committed_config', 'has_pending_edits', 'version_key',
 	'configured_boolean', 'configuration_state', 'service_running', 'service_status',
 	'same_inode', 'read_yaml', 'credentials_info', 'credential_content', 'update_credentials', 'reset_yaml',
 	'requested_log_lines', 'requested_log_source', 'log_result', 'bounded_reader', 'overview_key', 'overview_cached',
@@ -52,6 +53,7 @@ const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const template = 'users:\n  - name: admin\n    password: template-hash\ndns:\n  port: 53335\n';
 
 const sandbox = {
+	running_log_batch: null, CORE_BINARY: '/usr/bin/AdGuardHome', version_cache: null,
 	active_reads: {}, MAX_READ_WAITERS: 16, overview_cache: null,
 	read_logs: () => {}, slice: (list, ...args) => list.slice(...args), join: (separator, arr) => arr.join(separator),
 	CONFIG_NAME: 'adguardhome', CONFIG_SECTION: 'config', LUCI_SECTION: 'luci',
@@ -83,6 +85,7 @@ const sandbox = {
 	cursor() {
 		fixture.cursors++;
 		return {
+			load: name => name === '/etc/config/adguardhome',
 			get(_config, section, option) {
 				return {
 					'config.work_dir': fixture.workDir, 'config.config_file': fixture.configFile,
@@ -267,7 +270,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 			return child;
 		},
 		timer(limit, expire) {
-			assert.equal(limit, 3000);
+			assert.ok([ 5, 25, 3000 ].includes(limit));
 			timers.push(expire);
 			return { cancel() {} };
 		},
@@ -301,6 +304,10 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	assert.equal(logs(22, 'core', 100), 22);
 	assert.equal(logs(23, 'plugin', 99), 23);
 	assert.equal(logs(24, 'plugin', 500), 24);
+	assert.equal(work.length, 3);
+	assert.equal(sandbox.active_reads.logs.limits.core, 100);
+	assert.equal(sandbox.active_reads.logs.limits.plugin, 500);
+	timers.at(-1)();
 	assert.equal(work.length, 4, 'all concurrent log reads must share one bounded pipeline');
 	sandbox.b64dec = text => Buffer.from(text, 'base64').toString();
 	const plugin = Array(120).fill('plugin').join('\n');
@@ -315,9 +322,30 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	]);
 	assert.equal(answers[21][1].log, plugin);
 	assert.equal(logs(25, 'plugin', 100), 25);
+	timers.at(-1)();
+	assert.equal(sandbox.running_log_batch.limits.core, 0);
+	assert.equal(logs(26, 'core', 300), 26);
+	assert.equal(work.length, 5, 'a larger request must wait for the first reader');
 	work[4].finish({ sizes: { core: 0, plugin: 42 } });
 	assert.match(answers[22][1].error, /Unable to read/, 'an incomplete log must fail explicitly');
+	assert.equal(work.length, 6);
+	work[5].finish({ sizes: { core: 0, plugin: 0 } });
+	assert.equal(answers[23][1].lines, 0);
+	assert.equal(sandbox.running_log_batch, null);
 	assert.deepEqual(Object.keys(sandbox.active_reads), []);
+	// A cold version request should coalesce and yield to an active writer,
+	// but a stuck writer must not indefinitely block the version read.
+	sandbox.active_write_lock = {};
+	assert.equal(sandbox.rpc.get_version.call(request(27)), 27);
+	assert.equal(sandbox.rpc.get_version.call(request(28)), 28);
+	for (let i = 0; i < 8; i++) timers.at(-1)();
+	assert.equal(work.length, 6);
+	timers.at(-1)();
+	assert.equal(work.length, 7);
+	work[6].finish({ version: 'core', plugin_version: 'plugin' });
+	assert.equal(answers.at(-2)[1].version, 'core');
+	assert.equal(answers.at(-1)[1].version, 'core');
+	sandbox.active_write_lock = null;
 	delete sandbox.uloop;
 }
 
@@ -326,10 +354,12 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 {
 	const lock = '/var/lock/AdGuardHome-integration.lock';
 	const paused = '/var/run/luci-app-adguardhome/querylog-paused';
-	const saved = { lstat: sandbox.lstat, open: sandbox.open, connect: sandbox.connect };
-	let stamp = 1, available = true, frontend = 54;
+	const saved = { lstat: sandbox.lstat, open: sandbox.open, connect: sandbox.connect, readfile: sandbox.readfile };
+	let stamp = 101, available = true, frontend = 54, tickAge = 0;
 	const markers = {};
 	Object.assign(sandbox, {
+		readfile: file => file === '/proc/uptime' ? String(stamp) + '.33 111.00' :
+			file.endsWith('/querylog-tick') ? String(stamp - tickAge) : saved.readfile(file),
 		values: Object.values, clock: () => [ stamp, 0 ], sprintf: (_fmt, data) => JSON.stringify(data),
 		connect: () => ({ call: () => ({ dnsmasq: { instances: { instance: { running: true, pid: frontend } } } }),
 			disconnect() {} }),
@@ -349,6 +379,10 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	stamp += 10;
 	overview(0);
 	stamp += 15;
+	overview(1);
+	tickAge = 36;
+	overview(1);
+	tickAge = 0;
 	overview(1);
 	overview(1, false);
 	available = false;

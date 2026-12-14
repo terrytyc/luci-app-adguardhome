@@ -140,6 +140,44 @@ function loadOverview() {
 	};
 }
 
+async function testSettingsAvailability() {
+	const legacy = loadOverview();
+	const original = legacy.handlers.get_settings;
+	const path = '/usr/share/legacy-agh';
+	legacy.handlers.get_settings = () => ({ ...original(), work_dir: path });
+	await legacy.view.render(await legacy.view.load());
+	const options = legacy.view.settingsMap.sections[1].options;
+	const enable = options.find(o => o.name === 'enabled');
+	const directory = options.find(o => o.name === 'work_dir');
+	let enabled = '1', checked;
+	enable.formvalue = () => enabled;
+	directory.triggerValidation = section => { checked = directory.validate(section, path); };
+	assert.notEqual(directory.validate('config', path), true);
+	enabled = '0';
+	enable.onchange(null, 'config');
+	assert.equal(checked, true, 'disabling must revalidate the unchanged legacy directory');
+	assert.notEqual(directory.validate('config', '/usr/share/replacement'), true);
+	enabled = '1';
+	enable.onchange(null, 'config');
+	assert.notEqual(checked, true);
+
+	for (const invalid of [ () => ({ error: 'Missing settings' }), () => { throw new Error('Unavailable'); } ]) {
+		const state = loadOverview();
+		state.handlers.get_settings = invalid;
+		await state.view.render(await state.view.load());
+		await state.view.handleSaveApply();
+		await state.view.openCredentialsDialog();
+		assert.equal(state.view.settingsMap, null);
+		assert.equal(state.view.committedSettings, null);
+		assert.ok(state.elements.some(el => el.child === 'Retry'));
+		assert.ok(state.elements.some(el => el.child === 'Running'));
+		assert.deepEqual([ ...new Set(state.calls) ], [ 'get_settings', 'get_overview', 'get_version' ]);
+		state.setOverview({ status: { running: true, pending_uci: true } });
+		await state.view.statusPollCallback();
+		assert.equal(state.elements.find(el => el.child?.startsWith?.('Pending UCI changes')).hidden, false);
+	}
+}
+
 async function testCredentialPolling() {
 	for (const result of [ { state: 'done', ok: true }, { state: 'done', ok: false },
 		{ state: 'done', ok: false, indeterminate: true } ]) {
@@ -742,6 +780,7 @@ async function main() {
 	await testManagementURLValidation();
 	await testDnsAndWritebackAvailability();
 	await testWritebackClickUncertainty();
+	await testSettingsAvailability();
 	await testCredentialPolling();
 	await testSettingsResultReuse();
 	await testRejectedSettingsRetry();

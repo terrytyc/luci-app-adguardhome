@@ -10,13 +10,15 @@ import * as uloop from 'uloop';
 
 const SERVICE_NAME = 'adguardhome';
 const INSTANCE_NAME = 'adguardhome';
-const VERSION_COMMAND = '/usr/bin/AdGuardHome --version 2>/dev/null';
+const CORE_BINARY = '/usr/bin/AdGuardHome';
 const MAX_VERSION_LENGTH = 256;
 const MAX_CONFIG_LENGTH = 512 * 1024;
 const MAX_LOG_LENGTH = 512 * 1024;
 const active_reads = {};
-// Only the rpcd parent retains a sanitized status snapshot. No YAML or logs.
+// Only retain healthy status and successful version probes. No YAML or logs.
 let overview_cache = null;
+let version_cache = null;
+let running_log_batch = null;
 const MAX_READ_WAITERS = 16;
 const YAML_UPDATE_COMMAND = '/etc/init.d/AdGuardHome';
 const YAML_JOB_DIRECTORY = '/var/run/luci-app-adguardhome-yaml';
@@ -89,7 +91,7 @@ function valid_work_dir(value, require_mount) {
 		let fstab = null, ready = true;
 		try {
 			fstab = cursor();
-			if (!fstab.load('fstab'))
+			if (!fstab.load('/etc/config/fstab'))
 				ready = false;
 			else fstab.foreach('fstab', 'mount', (entry) => {
 				let target = entry.target;
@@ -160,12 +162,25 @@ function settings_revision(settings) {
 	);
 }
 
+// Loading by package name merges /tmp/.uci edits even on a new cursor.
+// Load the absolute file first and never fall back to an implicit load.
+function committed_config() {
+	let uci = cursor();
+	if (!uci.load(`/etc/config/${CONFIG_NAME}`))
+		die('Unable to read committed settings');
+	return uci;
+}
+
+function has_pending_edits(name) {
+	return (lstat(`/tmp/.uci/${name}`)?.size || 0) > 0;
+}
+
 function settings_snapshot() {
 	let uci = null;
 	let settings = null;
 
 	try {
-		uci = cursor();
+		uci = committed_config();
 		let enabled = configured_boolean(
 			uci.get(CONFIG_NAME, CONFIG_SECTION, 'enabled'));
 		let work_dir = uci.get(CONFIG_NAME, CONFIG_SECTION, 'work_dir');
@@ -347,7 +362,7 @@ function configuration_state() {
 	let redirect = null;
 
 	try {
-		uci = cursor();
+		uci = committed_config();
 		let configured_work_dir = uci.get(CONFIG_NAME, CONFIG_SECTION, 'work_dir');
 		let configured_file = uci.get(CONFIG_NAME, CONFIG_SECTION, 'config_file');
 		redirect = uci.get(CONFIG_NAME, LUCI_SECTION, 'redirect');
@@ -592,17 +607,22 @@ function append_log_line(streams, line) {
 	if (!tag)
 		return;
 	let stream = tag[1] == ':' ? streams.plugin : streams.core;
+	if (!stream.limit)
+		return;
 	let bytes = length(line) + 1;
 	if (bytes > MAX_LOG_LENGTH)
 		return;
-	while (length(stream.rows) >= 500 || stream.bytes + bytes > MAX_LOG_LENGTH)
+	while (length(stream.rows) >= stream.limit || stream.bytes + bytes > MAX_LOG_LENGTH)
 		stream.bytes -= length(shift(stream.rows)) + 1;
 	push(stream.rows, line);
 	stream.bytes += bytes;
 }
 
-function read_logs() {
-	let streams = { core: { rows: [], bytes: 0 }, plugin: { rows: [], bytes: 0 } };
+function read_logs(limits) {
+	let streams = {
+		core: { rows: [], bytes: 0, limit: limits.core },
+		plugin: { rows: [], bytes: 0, limit: limits.plugin },
+	};
 	let pipe = null;
 	let status = -1;
 	try {
@@ -1194,6 +1214,8 @@ function update_settings(enabled, work_dir, verbose, redirect,
 	let current = settings_snapshot();
 	if (!current)
 		return { error: 'Current settings are unavailable or invalid' };
+	if (has_pending_edits(CONFIG_NAME))
+		return { error: 'Apply or revert pending AdGuard Home UCI changes before saving settings.' };
 	if (current.revision != expected_revision)
 		return { error: 'Settings changed since the page was loaded' };
 	let candidate = settings_candidate(
@@ -2035,6 +2057,12 @@ function overview_generation(recover) {
 function overview_key(snapshot, generation, config, status, content) {
 	if (!snapshot?.pid || !status.running || !generation || !config.path || !content)
 		return null;
+	// Check freshness without invalidating a healthy cache every 15 s.
+	let tick = trim(readfile('/var/run/luci-app-adguardhome/querylog-tick', 32) || '');
+	let uptime = split(readfile('/proc/uptime', 32) || '', '.')[0];
+	if (!match(tick, /^[0-9]+$/) || !match(uptime, /^[0-9]+$/) ||
+	    int(tick) > int(uptime) || int(uptime) - int(tick) > 35)
+		return null;
 	let inputs = [ snapshot.pid, generation, config.path, config.redirect,
 		status.memory_requested, status.memory_active, sha256(content) ];
 	for (let path in [ '/etc/config/adguardhome', '/etc/config/firewall', '/etc/config/dhcp',
@@ -2083,6 +2111,9 @@ function overview_info(snapshot) {
 		let generation = ensure_yaml_job_directory() ? overview_generation(true) : null;
 		let configuration = configuration_state();
 		result.status = service_status(configuration, snapshot);
+		result.status.pending_uci = has_pending_edits(CONFIG_NAME) ||
+			has_pending_edits('firewall') ||
+			(configuration.redirect == 'dnsmasq-upstream' && has_pending_edits('dhcp'));
 		let can_probe = generation != null &&
 			(result.status.running === true || configuration.redirect == 'none');
 		let content = read_yaml(configuration, false)?.content;
@@ -2112,13 +2143,24 @@ function overview_info(snapshot) {
 	return result;
 }
 
+function version_key() {
+	let binary = lstat(CORE_BINARY), plugin = lstat(`${TEMPLATE_DIRECTORY}/version`);
+	// ucode exposes timestamps in seconds. Wait for that second to pass
+	// before trusting the key, even for an in-place same-size rewrite.
+	if (binary?.type != 'file' || plugin?.type != 'file' ||
+	    binary.ctime >= time() || plugin.ctime >= time())
+		return null;
+	return sprintf('%J', [ binary.dev, binary.inode, binary.size, binary.mtime, binary.ctime,
+		plugin.dev, plugin.inode, plugin.size, plugin.mtime, plugin.ctime ]);
+}
+
 function core_version() {
 	let pipe = null;
 	let output = null;
 	let status = -1;
 
 	try {
-		pipe = popen(VERSION_COMMAND, 'r');
+		pipe = bounded_reader(`GOMAXPROCS=1 ${CORE_BINARY} --version 2>/dev/null`);
 		if (!pipe)
 			return null;
 
@@ -2176,10 +2218,10 @@ function worker_read(read, snapshot) {
 // pipe. A large result can be discarded on a partial read. Keep each
 // frame, including its length and JSON envelope, below Linux PIPE_BUF.
 // Encoding individual chunks also preserves UTF-8 split across writes.
-function log_task(read, finish, no_input) {
+function log_task(limits, finish, no_input) {
 	let chunks = { core: [], plugin: [] };
 	return uloop.task(function(pipe) {
-		let result = worker_read(read);
+		let result = worker_read(read_logs, limits);
 		if (!result || result.error)
 			return result;
 		let sizes = {};
@@ -2213,13 +2255,23 @@ function log_task(read, finish, no_input) {
 
 // Run slow probes outside rpcd's event loop. rpcd starts its own response
 // timer only after we return a deferred handle. Bound the child as well.
-function deferred_read(request, read, key, project) {
+function deferred_read(request, read, key, project, limits) {
+	let stamp = key == 'version' ? version_key() : null;
+	if (stamp && stamp == version_cache?.key)
+		return version_cache.result;
 	if (!request?.reply)
-		return project ? project(read()) : read();
+		return project ? project(read(limits)) : read();
 	// Coalesce only identical live reads. Each caller needs a separate
 	// rpcd deferred handle, but none needs a separate fork or YAML copy.
 	let waiting = active_reads[key];
-	if (waiting && length(waiting) >= MAX_READ_WAITERS)
+	let count = waiting ? length(waiting.replies) : 0;
+	if (limits && running_log_batch) {
+		count += length(running_log_batch.replies);
+		if (limits.core <= running_log_batch.limits.core &&
+		    limits.plugin <= running_log_batch.limits.plugin)
+			waiting = running_log_batch;
+	}
+	if (count >= MAX_READ_WAITERS)
 		return { error: 'AdGuard Home status is temporarily unavailable' };
 	let replied = false, timer = null, child = null, pending = null, connection = null;
 	function reply(result) {
@@ -2228,7 +2280,7 @@ function deferred_read(request, read, key, project) {
 		let output = result || { error: 'AdGuard Home status is temporarily unavailable' };
 		request.reply(project ? project(output) : output);
 	}
-	let replies = [ reply ];
+	let batch = { replies: [ reply ], limits };
 	// OpenWrt 25.12 uloop closes the output pipe in task_clear() only
 	// when an input callback was registered. Workers never request input.
 	function no_input() { return null; }
@@ -2238,17 +2290,24 @@ function deferred_read(request, read, key, project) {
 		replied = true;
 		if (timer)
 			timer.cancel();
-		delete active_reads[key];
+		if (limits)
+			running_log_batch = null;
+		else
+			delete active_reads[key];
 		if (key == 'overview') {
 			overview_cache = result?._poll;
 			if (overview_cache)
 				delete result._poll;
 		}
-		for (let send in replies) {
+		if (stamp && result?.version && result?.plugin_version && stamp == version_key())
+			version_cache = { key: stamp, result };
+		for (let send in batch.replies) {
 			// One caller may have disconnected while the probe ran.
 			try { send(result); }
 			catch (error) { }
 		}
+		if (limits && active_reads.logs)
+			active_reads.logs.start();
 	}
 	if (!waiting && key == 'overview') {
 		// procd may be busy. Yield to rpcd even before the service lookup,
@@ -2273,9 +2332,8 @@ function deferred_read(request, read, key, project) {
 			connection = connect();
 			pending = connection?.defer('session', 'access', {}, function() {});
 		}
-		if (pending && !waiting)
-			child = key == 'logs' ? log_task(read, finish, no_input) :
-				uloop.task(() => worker_read(read), finish, no_input);
+		if (pending && !waiting && !limits && key != 'version')
+			child = uloop.task(() => worker_read(read), finish, no_input);
 	}
 	if (!pending) {
 		if (connection)
@@ -2283,15 +2341,50 @@ function deferred_read(request, read, key, project) {
 		return { error: 'Unable to schedule AdGuard Home status' };
 	}
 	if (waiting) {
-		push(waiting, reply);
+		if (limits) {
+			for (let source in [ 'plugin', 'core' ])
+				if (limits[source] > waiting.limits[source])
+					waiting.limits[source] = limits[source];
+		}
+		push(waiting.replies, reply);
 		return pending;
 	}
-	active_reads[key] = replies;
-	timer = uloop.timer(3000, function() {
+	active_reads[key] = batch;
+	function expire() {
 		if (child && !child.finished())
 			child.kill();
 		finish(null);
-	});
+	}
+	if (limits) {
+		// Merge bursts before forking. Larger or different requests that
+		// arrive too late share one follow-up, never a parallel logread.
+		batch.start = function() {
+			delete active_reads.logs;
+			delete batch.start;
+			running_log_batch = batch;
+			child = log_task(limits, finish, no_input);
+			timer = uloop.timer(3000, expire);
+		};
+		if (!running_log_batch)
+			timer = uloop.timer(5, batch.start);
+	}
+	else if (key == 'version') {
+		// A cold CLI probe starts the Go runtime. Let concurrent overview
+		// and write-back work drain first, but never wait on a stuck job.
+		let retries = 8;
+		function probe_version() {
+			if ((active_write_lock || active_reads.overview || running_log_batch ||
+			     active_reads.logs) && retries-- > 0) {
+				timer = uloop.timer(25, probe_version);
+				return;
+			}
+			child = uloop.task(() => worker_read(read), finish, no_input);
+			timer = uloop.timer(3000, expire);
+		}
+		timer = uloop.timer(5, probe_version);
+	}
+	else
+		timer = uloop.timer(3000, expire);
 	return pending;
 }
 
@@ -2322,7 +2415,8 @@ const methods = {
 		call: function(request) {
 			let lines = requested_log_lines(request.args.lines);
 			let source = requested_log_source(request.args.source);
-			return deferred_read(request, read_logs, 'logs', (streams) => log_result(streams, source, lines));
+			return deferred_read(request, read_logs, 'logs', (streams) => log_result(streams, source, lines),
+				{ core: source == 'plugin' ? 0 : lines, plugin: source == 'core' ? 0 : lines });
 		},
 	},
 	get_yaml: {

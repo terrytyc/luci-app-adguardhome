@@ -264,6 +264,20 @@ async function checkHighlightResume(page) {
 			if (partial && (layer.firstElementChild !== first || layer.lastElementChild !== last))
 				throw new Error('Unchanged syntax nodes were lost');
 		}
+		// Shrink in two steps to exercise both range removal and rebuilding
+		// a tiny mirror, keeping one native editor and the original selection.
+		for (const count of [ 3500, 2 ]) {
+			const value = editor.value.split('\n').slice(0, count).join('\n');
+			editor.setRangeText('', value.length, editor.value.length, 'end');
+			app.refreshYamlEditor();
+			if (editor !== app.yamlEditor || editor.selectionStart !== value.length ||
+			    layer.childElementCount !== count || !layer.lastElementChild.classList.contains('active') ||
+			    app.yamlLineCount !== count || layer.querySelectorAll('.active').length !== 1)
+				throw new Error('Bulk removal lost the native caret or line count');
+			if (count === 2 && observer.takeRecords().filter(record => record.removedNodes.length).length > 2)
+				throw new Error('Large cut removed syntax nodes individually');
+			observer.takeRecords();
+		}
 		observer.disconnect();
 		return app.reloadYaml();
 	});

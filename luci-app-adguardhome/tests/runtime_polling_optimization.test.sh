@@ -131,10 +131,10 @@ descendant_body="$(function_body "$init_file" pid_is_supervised_descendant)"
 	sleep 0 &
 	gone=$!
 	wait "$gone"
-	official_socket_snapshot() { OFFICIAL_SOCKET_PIDS="$gone"; }
+	official_core_pids() { OFFICIAL_SOCKET_PIDS="$gone"; }
 	if memory_verify_running_mount "$$"; then exit 1; fi
 	[ ! -e "$MEMORY_RUNTIME_DIR/mount-mismatch" ]
-	official_socket_snapshot() { OFFICIAL_SOCKET_PIDS="$$"; }
+	official_core_pids() { OFFICIAL_SOCKET_PIDS="$$"; }
 	memory_verify_running_mount "$$"
 	MEMORY_DATA_DIR="$MEMORY_RUNTIME_DIR/data"
 	if memory_verify_running_mount "$$"; then exit 1; fi
@@ -405,7 +405,8 @@ fi
 # Installation uses the same snapshot across DNS and integration checks, but
 # its first listener check must still reject an invisible RAM data mount.
 (
-	for name in install_check integration_status_locked; do
+	YAML_JOB_RUNTIME_DIR="$test_tmp"
+	for name in installation_complete install_check integration_status_locked; do
 		eval "$(function_body "$init_file" "$name")"
 	done
 	monitors_running() { :; }

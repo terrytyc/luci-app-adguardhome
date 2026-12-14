@@ -12,6 +12,21 @@ msgstr ""
 msgid "AdGuard Home"
 msgstr "AdGuard Home"
 
+msgid "Pending UCI changes detected. This page uses committed settings. DNS status may be unavailable until pending changes are applied or reverted."
+msgstr "检测到暂存的 UCI 更改。此页面显示已提交的设置。应用或撤销暂存更改前，DNS 接管状态可能无法确认。"
+
+msgid "Apply or revert pending AdGuard Home UCI changes before saving settings."
+msgstr "请先应用或撤销暂存的 AdGuard Home UCI 更改，再保存设置。"
+
+msgid "Settings unavailable. Saving is disabled."
+msgstr "无法读取设置，已禁用保存。"
+
+msgid "Current settings are unavailable or invalid"
+msgstr "当前设置不可用或无效"
+
+msgid "Retry"
+msgstr "重试"
+
 msgid "The YAML update failed. The previous configuration and runtime were restored; check the plugin log."
 msgstr "YAML 更新失败，已恢复之前的配置和运行状态；请查看插件日志。"
 

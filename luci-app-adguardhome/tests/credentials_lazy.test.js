@@ -128,6 +128,7 @@ function loadOverview() {
 	const view = vm.runInContext('(function() {\n' + source + '\n})()', context,
 		{ filename: overviewPath });
 	view.pageScope = scope;
+	view.committedSettings = { revision: 'a'.repeat(64) };
 	return {
 		view, bcrypt, credentialReply, moduleReply, handlers, events, nodes, modals, failures, timers, preparations,
 		setActive(value) { active = value; },
@@ -146,7 +147,6 @@ async function readyDialog() {
 	assert.equal(state.view.credentialsPreparing, true);
 	Object.assign(state.view, {
 		memoryWritebackAvailable: true, memoryWritebackButton: {}, credentialsButton: {},
-		committedSettings: { revision: 'a'.repeat(64) },
 		submitSettings() { assert.fail('Apply must not replace the pending credential preparation'); },
 	});
 	state.view.updateMemoryWritebackButton();
@@ -170,6 +170,16 @@ async function readyDialog() {
 }
 
 async function main() {
+	const uncertain = await readyDialog();
+	uncertain.inputs()[0].value = 'operator';
+	uncertain.view.committedSettings = null;
+	uncertain.view.updateMemoryWritebackButton();
+	assert.equal(uncertain.view.credentialsButton.disabled, true);
+	const before = uncertain.events.slice();
+	await uncertain.view.openCredentialsDialog();
+	await uncertain.submit();
+	assert.deepEqual(uncertain.events, before, 'unknown settings must block account reads and writes');
+
 	for (const busy of [ 'credentialsPreparing', 'credentialsUncertain', 'settingsSubmission', 'memoryWritebackBusy', 'memoryWritebackUncertain' ]) {
 		const state = loadOverview();
 		state.view[busy] = true;
