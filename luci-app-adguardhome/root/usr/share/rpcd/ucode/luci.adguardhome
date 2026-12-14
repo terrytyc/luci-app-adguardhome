@@ -2083,7 +2083,7 @@ function overview_generation(recover) {
 // procd, UCI, YAML, RAM identity, monitor records and task generation on
 // every poll. Keep the fingerprint private and bounded in the rpcd parent.
 function overview_key(snapshot, generation, config, status, content) {
-	if (!snapshot?.pid || !status.running || !generation || !config.path || !content)
+	if (!snapshot?.pid || !status.running || status.querylog_paused || !generation || !config.path || !content)
 		return null;
 	// Check freshness without invalidating a healthy cache every 15 s.
 	let tick = trim(readfile('/var/run/luci-app-adguardhome/querylog-tick', 32) || '');
@@ -2098,8 +2098,7 @@ function overview_key(snapshot, generation, config, status, content) {
 		status.memory_requested, status.memory_active, !!status.active_work_dir, hash ];
 	for (let path in [ '/etc/config/adguardhome', '/etc/config/firewall', '/etc/config/dhcp',
 		'/tmp/.uci/adguardhome', '/tmp/.uci/firewall', '/tmp/.uci/dhcp',
-		'/var/run/luci-app-adguardhome/querylog-runtime',
-		'/var/run/luci-app-adguardhome/querylog-paused', config.path, config.work_dir + '/data' ]) {
+		'/var/run/luci-app-adguardhome/querylog-runtime', config.path, config.work_dir + '/data' ]) {
 		let st = lstat(path);
 		push(inputs, st ? [ st.dev, st.inode, st.size, st.mtime, st.ctime ] : null);
 	}
@@ -2142,6 +2141,10 @@ function overview_info(snapshot) {
 		let generation = ensure_yaml_job_directory() ? overview_generation(true) : null;
 		let configuration = configuration_state();
 		result.status = service_status(configuration, snapshot);
+		// The independent guard can pause while the integration writer
+		// holds its lock. A busy or timed-out probe cannot clear that warning.
+		if (result.status.running === true && lstat('/var/run/luci-app-adguardhome/querylog-paused'))
+			result.status.querylog_paused = true;
 		result.status.pending_uci = has_pending_edits(CONFIG_NAME) ||
 			has_pending_edits('firewall') ||
 			(configuration.redirect == 'dnsmasq-upstream' && has_pending_edits('dhcp'));

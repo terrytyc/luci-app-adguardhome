@@ -606,12 +606,23 @@ writer="${original%%:*}"
 # The core's own switch rewrites YAML atomically. No other fingerprint
 # change can take this recovery path. An explicit pause defeats a warm poll.
 paused=/var/run/luci-app-adguardhome/querylog-paused
+# Freeze only the isolated guard so its next successful tick cannot
+# clear the synthetic marker. Exercise a contended overview read.
+guard=$(ubus call service list '{"name":"AdGuardHome"}' |
+	jsonfilter -e '@.AdGuardHome.instances.querylog_monitor.pid')
+[ -n "$guard" ] && [ "$guard" -gt 1 ] && kill -STOP "$guard" || fail 'Missing guard'
+exec 9<>/var/lock/AdGuardHome-integration.lock
+/usr/bin/flock -x -w 5 9 || fail 'Missing integration lock'
 : >"$paused"
-ubus -t 5 call luci.adguardhome get_overview '{"poll":true}' >/tmp/guard-status
+ubus -t 5 call luci.adguardhome get_overview '{"poll":true}' 9>&- >/tmp/guard-status
+exec 9>&-
+[ "$(jsonfilter -i /tmp/guard-status -e '@.status.dns_integration')" = unknown ] ||
+	fail 'Busy overview used a stale DNS result'
 [ "$(jsonfilter -i /tmp/guard-status -e '@.status.querylog_paused')" = true ] ||
 	fail 'Warm poll hid suspended log protection'
 if /etc/init.d/AdGuardHome install_check; then fail 'Install missed paused protection'; fi
 rm -f "$paused"
+kill -CONT "$guard"
 wget -q -O- --header='Authorization: Basic YWRtaW46YWRtaW4=' --header='Content-Type: application/json' \
 	--post-data='{"enabled":false,"duration":0}' http://127.0.0.1:3000/control/protection >/dev/null ||
 	fail 'Could not toggle the running core protection setting'

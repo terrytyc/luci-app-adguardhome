@@ -502,6 +502,12 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	overview(1, true, 24);
 	overview(0, true, 24);
 	markers[paused] = metadata();
+	fixture.probeFailure = 'exit';
+	assert.equal(overview(1, true, 24).querylog_paused, true, 'busy probe must preserve a pause marker');
+	assert.equal(sandbox.overview_cache, undefined);
+	fixture.probeFailure = null;
+	assert.equal(overview(1, true, 24).querylog_paused, true, 'a healthy probe cannot override a pause marker');
+	assert.equal(sandbox.overview_cache, undefined);
 	fixture.probeOutput = 'integration=ready\nhttps=0\nhttp=1\nquerylog=paused\n';
 	assert.ok(overview(1, true, 24).querylog_paused);
 	assert.ok(overview(1, true, 24).querylog_paused);
