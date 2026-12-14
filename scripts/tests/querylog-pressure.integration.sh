@@ -53,6 +53,35 @@ config() {
 config ''
 current=querylog.json
 old=querylog.json.1
+
+# Only a successful timed copy can return a reusable signature. Age the two
+# files across the interpreter's second-resolution timestamp boundary.
+timed_plan() {
+	printf 'rule.txt\0' | setpriv --reuid=853 --regid=853 --clear-groups \
+		"$base/lib/ld-musl-x86_64.so.1" --library-path "$base/lib" \
+		"$base/ucode" -L "$base/modules" "$base/guard.uc" plan "$work" "$target" "$data" online "$1"
+}
+write "$data/rule.txt" 1024
+cp -p "$data/rule.txt" "$target/"
+sleep 2
+first=$(timed_plan 0)
+[[ $first == '0 .|'*'|' ]]
+signature=$(cut -d'|' -f2 <<<"$first")
+sleep 1
+[[ $(timed_plan "$signature") == '0 .|'*'|rule.txt' ]]
+[[ $(plan stopped) == '0 .' && $(plan online) == '0 .' ]]
+printf x | dd of="$data/rule.txt" conv=notrunc status=none
+touch -r "$target/rule.txt" "$data/rule.txt"
+[[ $(timed_plan "$signature") != *'|rule.txt' ]]
+sleep 2
+[[ $(timed_plan "$signature") != *'|rule.txt' ]]
+second=$(timed_plan 0)
+sleep 1
+printf y | dd of="$target/rule.txt" conv=notrunc status=none
+touch -r "$data/rule.txt" "$target/rule.txt"
+[[ $(timed_plan "$(cut -d'|' -f2 <<<"$second")") != *'|rule.txt' ]]
+rm "$data/rule.txt" "$target/rule.txt"
+echo 'ok - scheduled cache checks both files and rejects same-size restored-mtime edits'
 # A byte-identical sparse target needs no allocation with checksum rsync.
 # Keep the full estimate online. Only a stopped, short budget may request a
 # second comparison, and no log can be removed before it completes.
@@ -187,6 +216,82 @@ ln -s "$data/$old" "$base/external/$old"
 if guard disk 2>/dev/null; then echo 'symlink accepted' >&2; exit 1; fi
 [[ -L $base/external/$old && -s $data/$old ]]
 echo 'ok - custom path uses its own volume; hard links and symlinks rejected'
+# Keep the actual bounded BusyBox guard and production ucode. Substitute
+# only the target account launcher and the interpreter's library paths.
+pkg=luci-app-adguardhome
+export base
+cat >"$base/live-probe" <<'SH'
+#!/bin/sh
+set -eu
+shift 9
+exec setpriv --reuid=853 --regid=853 --clear-groups \
+	"$base/lib/ld-musl-x86_64.so.1" --library-path "$base/lib" \
+	"$base/ucode" -L "$base/modules" "$base/guard.uc" "$@"
+SH
+chmod 0755 "$base/live-probe"
+awk -v helper_dir="$pkg/scripts" -f "$pkg/scripts/expand-helpers.awk" "$pkg/root/etc/init.d/AdGuardHome" |
+	awk -f "$pkg/scripts/querylog-monitor.awk" |
+	sed -e '/^\. \/lib\/functions.sh$/d' -e '$d' -e 's@/usr/bin/setsid /bin/sh@/usr/bin/setsid busybox ash@g' \
+		-e "s@/sbin/start-stop-daemon@$base/live-probe@g" >"$base/live"
+echo 'querylog_guard live "$@"' >>"$base/live"
+unlink "$base/external/$old"
+write "$base/external/fill" 6750
+write "$base/external/$old" 512
+guard stopped
+[[ -s $base/external/$old ]]
+mkdir "$base/jail"
+mount -t tmpfs -o size=8m,uid=853,gid=853,mode=700 tmpfs "$base/jail"
+write "$base/jail/$old" 512
+write "$base/jail/fill" 6900
+unshare --mount bash -ec '
+	mount --make-rprivate /
+	mount --bind "$base/jail" "$base/external"
+	touch "$base/ready"
+	exec sleep 15
+' &
+jail=$!
+for i in {1..100}; do [[ ! -e $base/ready ]] || break; sleep .02; done
+[[ -e $base/ready && ! $base/external -ef /proc/$jail/root$base/external ]]
+if busybox ash "$base/live" "$work" "$jail"; then echo 'wrong mount accepted' >&2; exit 1; fi
+[[ -s /proc/$jail/root$base/external/$old && -s $base/external/$old ]]
+kill "$jail"
+wait "$jail" || true
+# Even if a pathname stays the same, replacement of the YAML between the
+# two passes must invalidate the first decision.
+proof=$("$base/live-probe" {1..9} live "$work" "$$")
+[[ $proof == "$base/external "* ]]
+cp "$work/AdGuardHome.yaml" "$work/new"
+mv "$work/new" "$work/AdGuardHome.yaml"
+if "$base/live-probe" {1..9} live "$work" "$$" "$proof" 2>/dev/null; then exit 1; fi
+[[ -s $base/external/$old ]]
+busybox ash "$base/live" "$work" "$$"
+[[ ! -e $base/external/$old && -s $base/external/$current ]]
+echo 'ok - live recovery compares the final directory inside the process root and rechecks the YAML'
+for malformed in \
+	$'querylog:\n  nested:\n    dir_path: ' \
+	$'querylog:\n  dir_path: ""\n  dir_path: ' \
+	$'querylog:\n  enabled: true\nquerylog:\n  dir_path: ' \
+	$'querylog:\n  "dir_path": ""\n  dir_path: '; do
+	printf '%s%s\n' "$malformed" "$base/external" >"$work/AdGuardHome.yaml"
+	write "$base/external/$old" 512
+	busybox ash "$base/live" "$work" "$$"
+	[[ -s $base/external/$old ]]
+done
+for sample in comments blanks rules boundary; do
+	{
+		case "$sample" in
+			comments) awk 'BEGIN { for (i=0;i<260000;i++) print "#" }' ;;
+			blanks) awk 'BEGIN { for (i=0;i<523900;i++) print "" }' ;;
+			rules) awk 'BEGIN { print "user_rules:"; for (i=0;i<82000;i++) print "  - a" }' ;;
+			boundary) printf '#%8187s\n' ' ' ;;
+		esac
+		printf 'querylog:\r\n  dir_path: "%s"' "$base/external"
+	} >"$work/AdGuardHome.yaml"
+	write "$base/external/$old" 512
+	busybox ash "$base/live" "$work" "$$"
+	[[ ! -e $base/external/$old && -s $base/external/$current ]]
+done
+echo 'ok - bounded dense YAML, split keys, CRLF, duplicate and nested query log keys'
 # Reclaim memory even if the tmpfs has room. Fake meminfo only within
 # this private mount namespace, leaving the actual host under no pressure.
 config ''

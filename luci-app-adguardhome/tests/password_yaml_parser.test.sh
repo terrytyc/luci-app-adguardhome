@@ -107,11 +107,7 @@ function expect_replacement(name, content, expected_username, new_username,
 	if (record.record_count != 1)
 		fail(name, 'single-user YAML returned an incorrect account count');
 
-	if (new_username != null)
-		record.lines[record.name_line] = `${record.name_prefix}'${new_username}'`;
-	if (new_password != null)
-		record.lines[record.password_line] = `${record.password_prefix}${new_password}`;
-	let replaced = join('\n', record.lines);
+	let replaced = credential_content(content, record, new_username, new_password);
 	if (replaced != expected_content)
 		fail(name, 'credential replacement did not preserve the YAML sequence shape');
 	print(`ok - ${name}\n`);
@@ -173,6 +169,14 @@ print('ok - multi-user account count\n');
 expect_rejected(
 	'duplicate name field',
 	`users:\n  - name: admin\n    name: admin\n    password: ${OLD_HASH}\n`
+);
+expect_rejected(
+	'duplicate users sections separated by unrelated mappings',
+	`users:\n  - name: admin\n    password: ${OLD_HASH}\ndns:\n  port: 53335\nusers: # ambiguous\n  - name: guest\n    password: ${OLD_HASH}\n`
+);
+expect_rejected(
+	'second inline users section is ambiguous',
+	`users:\n  - name: admin\n    password: ${OLD_HASH}\nusers: []\n`
 );
 
 expect_rejected(
@@ -237,6 +241,19 @@ expect_update(
 	'operator',
 	'',
 	`users:\n  - name: 'operator'\n    password: ${OLD_HASH}\n`
+);
+
+let comments = '  # ignored\r\n';
+for (let i = 0; i < 14; i++)
+	comments += comments;
+let before = `# users: ignore\r\nother:\r\n  users: nested\r\nusers: # current\r\n${comments}  - name: guest\r\n    password: ${OLD_HASH}\r\n  - name: admin\r\n${comments}`;
+let after = '\r\n\r\ndns:\r\n  port: 53335\r\n# users: []';
+expect_update(
+	'many comments, identical hashes and CRLF retain all unrelated bytes',
+	`${before}    password: ${OLD_HASH}${after}`,
+	'',
+	NEW_HASH,
+	`${before}    password: ${NEW_HASH}${after}`
 );
 expect_update(
 	'RPC admin simultaneous update',
@@ -453,6 +470,12 @@ expect_config('invalid TLS boolean hides ambiguous endpoint', HTTP + DNS + 'tls:
 	[ 3000 ], 53335, null, null, null);
 
 let duplicate_tls = yaml_config_values(TLS + TLS_PATHS + TLS + TLS_PATHS);
+expect_config('large comment blocks and unrelated mappings',
+	`user_rules:\n  - "sample"\ndns:\n${comments}  port: 53335\nother:\n  port: 22\nhttp:\n${comments}  address: 0.0.0.0:3000\n`,
+	[ 3000 ], 53335, 'http', null, 3000);
+expect_config('ambiguous duplicate DNS block following a large mapping',
+	`dns:\n  port: 53335\nother:\n${comments}dns:\n  port: 53\n`,
+	[], null, null, null, null);
 if (yaml_section_value(duplicate_tls, 'tls', 'enabled') != null ||
 		yaml_section_value(duplicate_tls, 'tls', 'certificate_path') != null)
 	fail('duplicate TLS section', 'duplicate section exposed values');

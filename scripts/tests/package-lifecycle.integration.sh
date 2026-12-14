@@ -90,6 +90,8 @@ for revision in 1 2 3 4 5; do
 		awk -v helper_dir="$package/scripts" -f "$package/scripts/expand-helpers.awk" \
 			"$package/root/$path" > "$payload/$path"
 	done
+	awk -f "$package/scripts/querylog-monitor.awk" "$payload/etc/init.d/AdGuardHome" \
+		> "$payload/usr/share/luci-app-adguardhome/querylog-monitor.sh"
 	printf '/etc/init.d/AdGuardHome\n/etc/uci-defaults/40_luci-AdGuardHome\n' > "$payload/lib/apk/packages/luci-app-adguardhome.list"
 	# Keep package networking out of the fixture; all DNS and HTTP checks use
 	# actual listening sockets in a private network namespace.
@@ -292,6 +294,24 @@ printf 'ok - native enabled upgrade executes defaults, real RAM core/monitor sta
 core_before=$(core_pid)
 monitor_before=$(monitor_pid)
 [[ $core_before =~ ^[0-9]+$ && $monitor_before =~ ^[0-9]+$ ]] || fail 'apply fixture lacks unique core and monitor PIDs'
+query_before=$(monitor_pid querylog_monitor)
+run /sbin/uci set adguardhome.luci.memory_writeback_interval=222
+if run /etc/init.d/AdGuardHome start; then fail 'pending UCI unexpectedly started'; fi
+run /sbin/uci revert adguardhome
+[[ $(core_pid) == "$core_before" && $(monitor_pid) == "$monitor_before" &&
+   -n $query_before && $(monitor_pid querylog_monitor) == "$query_before" ]] ||
+	fail 'failed repeat start replaced the core or its monitors'
+run /bin/ubus call service delete '{"name":"AdGuardHome","instance":"querylog_monitor"}'
+for attempt in {1..100}; do
+	[[ -z $(monitor_pid querylog_monitor || :) ]] && break
+	sleep .05
+done
+if run /etc/init.d/AdGuardHome install_check; then fail 'missing monitor passed install check'; fi
+run /etc/init.d/AdGuardHome network_ready || fail 'monitor repair failed'
+run /etc/init.d/AdGuardHome install_check || fail 'repaired monitor check failed'
+[[ $(core_pid) == "$core_before" && $(monitor_pid) == "$monitor_before" &&
+   -n $(monitor_pid querylog_monitor) ]] || fail 'monitor repair disturbed healthy instances'
+printf 'ok - repeat start retains monitors and missing monitor is detected and repaired\n'
 apply_settings 0 0
 [[ $(core_pid) == "$core_before" && $(monitor_pid) == "$monitor_before" ]] || fail 'unchanged apply restarted core or monitor'
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'unchanged apply changed user YAML'

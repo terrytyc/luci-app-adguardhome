@@ -1857,7 +1857,7 @@ memory_writeback_plan() {
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHDataPlan -x /usr/bin/ucode -- \
-		/usr/share/luci-app-adguardhome/querylog.uc plan "$MEMORY_BACKING_WORK_DIR" "$2" "$1" "$3"
+		/usr/share/luci-app-adguardhome/querylog.uc plan "$MEMORY_BACKING_WORK_DIR" "$2" "$1" "$3" "${scheduled_previous:-}"
 }
 
 memory_copy_live_data_locked() (
@@ -1865,6 +1865,7 @@ memory_copy_live_data_locked() (
 	local backing_fd=/proc/self/fd/9
 	local backing_device backing_inode core_pid="" require_live="${1:-1}"
 	local QUERYLOG_SKIP_RELATIVE="" QUERYLOG_SKIP_CURRENT=0 skip_dir plan phase=online
+	local verified="" unchanged="" relative
 	[ "$MEMORY_ACTIVE" = 1 ] || exit 2
 	[ -n "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	memory_state_load light || exit 1
@@ -1916,6 +1917,13 @@ memory_copy_live_data_locked() (
 							case "$id$suffix" in *[!0-9]*) ;; *) [ -f "$path" ] && continue ;; esac
 							;;
 					esac
+					# rsync -p would copy read-only modes into the backing
+					# tree, preventing even a later, corrected copy.
+					if [ ! -r "$path" ] || [ ! -w "$path" ] ||
+					   { [ -d "$path" ] && [ ! -x "$path" ]; }; then
+						printf "RAM data lacks required access: %s\n" "$relative" >&2
+						exit 1
+					fi
 					destination="$target/$relative"
 					[ ! -L "$destination" ] || exit 1
 					if [ -e "$destination" ] && {
@@ -1935,6 +1943,16 @@ memory_copy_live_data_locked() (
 			exit 1
 		fi
 		[ -n "$plan" ] || exit 1
+		case "$plan" in
+			*'|'*)
+				[ "$phase" = online ] && [ -n "${scheduled_previous:-}" ] || exit 1
+				IFS='|' read -r plan verified unchanged <<-EOF
+				$plan
+				EOF
+				case "$verified" in ""|*[!0-9,:]*) exit 1 ;; esac
+				case "$unchanged" in *[!A-Za-z0-9_./\ -]*) exit 1 ;; esac
+				;;
+		esac
 		tree_is_mount_free "$MEMORY_WORK_DIR" || exit 1
 		[ -z "$core_pid" ] || memory_verify_running_mount "$core_pid" || exit 1
 		querylog_before_writeback "$source" "$target" "$plan" "$phase" && break
@@ -1959,6 +1977,10 @@ memory_copy_live_data_locked() (
 		[ "$QUERYLOG_SKIP_CURRENT" != 1 ] ||
 			set -- "$@" "--exclude=/${skip_dir}querylog.json"
 	fi
+	# Exact anchored names only, no wildcard or option syntax from file names.
+	for relative in $unchanged; do
+		set -- "$@" "--exclude=/$relative"
+	done
 	[ -z "$core_pid" ] || [ "$(official_pid)" = "$core_pid" ] || exit 1
 	# Local rsync defaults to whole-file copies; both flags are required to
 	# reuse unchanged blocks without rewriting them into a temporary file.
@@ -1977,6 +1999,7 @@ memory_copy_live_data_locked() (
 	[ "$backing_fd" -ef "$MEMORY_BACKING_WORK_DIR" ] || exit 1
 	[ -z "$core_pid" ] || [ "$(official_pid)" = "$core_pid" ] || exit 1
 	log_error "Wrote AdGuard Home RAM data back to ${MEMORY_BACKING_WORK_DIR}/data"
+	[ -z "$verified" ] || printf '%s\n' "$verified"
 	return 0
 )
 
@@ -4339,6 +4362,8 @@ install_check() (
 	elif [ "$service_enabled" != 1 ]; then
 		! official_running && exit 0
 		failure='the disabled core is still running'
+	elif ! monitors_running; then
+		failure='the service monitor or query log monitor is not running'
 	elif ! load_runtime_dns_port; then
 		failure='unable to read a valid DNS port from the active YAML'
 	elif ! official_socket_snapshot; then
@@ -5400,6 +5425,8 @@ memory_deactivate_locked() {
 		return 1
 	}
 	old_backing="$MEMORY_BACKING_WORK_DIR"
+	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped ||
+		log_error "Unable to check stopped RAM query log space"
 	# The core is stopped but both authenticated mounts remain present.  Copy
 	# RAM data through the backing alias, then prune stale entries only after a
 	# complete copy; never replace the data root.
@@ -5512,30 +5539,45 @@ querylog_kill_group() {
 }
 
 querylog_guard() (
-	local child="" watchdog="" rc=0 path fd
-	# The parent continues to own its locks. Neither a stalled filesystem
-	# probe nor its deadline process may inherit any of those descriptors.
-	for path in /proc/self/fd/[0-9]*; do
-		fd="${path##*/}"
-		case "$fd" in 0|1|2) continue ;; *[!0-9]*) exit 125 ;; esac
-		eval "exec ${fd}>&-" || exit 125
-	done
+	local child="" watchdog="" rc=0 close_fds
+	# Close inherited locks only in fresh sh -c processes. The calling ash
+	# may have saved its own redirections on high descriptors for restoration.
+	# shellcheck disable=SC2016
+	close_fds='
+		for path in /proc/self/fd/[0-9]*; do
+			fd="${path##*/}"
+			case "$fd" in 0|1|2) continue ;; *[!0-9]*) exit 125 ;; esac
+			eval "exec ${fd}>&-" || exit 125
+		done
+	'
 	# The purpose of this check can be to free the last block in /tmp.
 	# Use a private output pipe and a session deadline, without a marker
 	# file. Only the session leader publishes a completed save decision.
 	trap 'querylog_kill_group "$watchdog"; querylog_kill_group "$child"; exit 125' HUP INT QUIT TERM
 	# shellcheck disable=SC2016
-	/usr/bin/setsid /bin/sh -c '
+	/usr/bin/setsid /bin/sh -c "$close_fds"'
+		mode="$1" pid="$2"
+		shift 2
 		decision="$("$@")" || exit "$?"
+		if [ "$mode" = live ] && [ -n "$decision" ]; then
+			# The jailed process can retain an old mount when a custom
+			# log directory changes on the host. Never act on that path.
+			dir="${decision%% *}"
+			case "$pid" in ""|0*|*[!0-9]*) exit 1 ;; esac
+			case "$dir/" in *[!A-Za-z0-9_./+@%:,=-]*|*//*|*/./*|*/../*) exit 1 ;; /*) ;; *) exit 1 ;; esac
+			[ -d "$dir" ] && [ "$dir" -ef "/proc/$pid/root$dir" ] || exit 1
+			decision="$("$@" "$decision")" || exit "$?"
+			[ -z "$decision" ] || exit 1
+		fi
 		[ -z "$decision" ] || printf "%s\n" "$decision"
-	' AGHQueryLog /sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
+	' AGHQueryLog "$1" "${3:-}" /sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHQueryLog -x /usr/bin/ucode -- \
 		/usr/share/luci-app-adguardhome/querylog.uc "$@" </dev/null &
 	child=$!
 	# A single hard deadline covers ucode and all its df children. A
 	# blocked descendant cannot hold open the monitor's result pipe.
 	# shellcheck disable=SC2016
-	/usr/bin/setsid /bin/sh -c '
+	/usr/bin/setsid /bin/sh -c "$close_fds"'
 		sleep 8
 		kill -KILL "-$1" || kill -KILL "$1"
 	' AGHQueryLogDeadline "$child" </dev/null >/dev/null 2>&1 &
@@ -5549,22 +5591,64 @@ querylog_guard() (
 	exit "$rc"
 )
 
+querylog_recover_stopped() (
+	# Called under the writer lock before any walker requiring a /tmp marker.
+	# The init script and its monitor also match pidof AdGuardHome. Require
+	# positive procd and UID evidence rather than relying on a process name.
+	local report filesystem total used available rest listing instances running
+	[ "${MEMORY_MOUNTS_SUSPENDED:-0}" = 0 ] || exit 0
+	[ ! -e "$MEMORY_RUNTIME_DIR/mount-mismatch" ] &&
+		[ ! -L "$MEMORY_RUNTIME_DIR/mount-mismatch" ] || exit 0
+	# This fast path is only about room for the transaction. The guard still
+	# applies its normal filesystem and memory pressure thresholds.
+	report="$(df -Pk /tmp 2>/dev/null)" || exit 0
+	read -r filesystem total used available rest <<-EOF
+	${report##*$'\n'}
+	EOF
+	case "$available" in ""|*[!0-9]*) exit 0 ;; esac
+	[ "$available" -lt "$MEMORY_MIN_TMP_RESERVE_KIB" ] || exit 0
+	listing="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null)" || exit 0
+	case "$listing" in
+		'{}'|'{ }') ;;
+		*)
+			instances="$(jsonfilter -s "$listing" -e '@.adguardhome.instances' 2>/dev/null)" || exit 0
+			case "$instances" in
+				'{}'|'{ }') ;;
+				*)
+					running="$(jsonfilter -s "$listing" -e '@.adguardhome.instances[*].running' 2>/dev/null)" || exit 0
+					[ "$running" = false ] || exit 0
+					;;
+			esac
+			;;
+	esac
+	memory_state_load light || exit 0
+	validate_work_dir_mount_dependency "$MEMORY_STATE_PERSISTENT_WORK_DIR" || exit 0
+	adguard_uid_process_exists && exit 0
+	querylog_guard stopped "$MEMORY_STATE_PERSISTENT_WORK_DIR"
+)
+
 querylog_check_running() {
 	# A committed edit may still be waiting for reload, or its reload may
 	# have failed. Bind cleanup to one running instance and its actual jail.
-	local instance work supervisor pid root OFFICIAL_SOCKET_PIDS=""
+	local instance work="" supervisor command argument pid root OFFICIAL_SOCKET_PIDS=""
 	instance="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
 		jsonfilter -e '@.adguardhome.instances[@.running=true].pid' \
-			-e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null |
-		awk -v core="$CORE_BINARY" '
-			NR == 1 { pid=$0; next }
-			NR == 2 && $0 != core { exit }
-			$0 == "--work-dir" && getline > 0 { path=$0; count++ }
-			END { if (pid ~ /^[1-9][0-9]*$/ && count == 1) print pid, path }
-		')"
+			-e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null)" || return 0
 	[ -n "$instance" ] || return 0
-	supervisor="${instance%% *}"
-	work="${instance#* }"
+	# jsonfilter emits all PIDs first, then one argument per line. A second
+	# running instance cannot pass the executable check on line two.
+	{
+		IFS= read -r supervisor && IFS= read -r command || return 1
+		case "$supervisor" in ""|0*|*[!0-9]*) return 1 ;; esac
+		[ "$command" = "$CORE_BINARY" ] || return 1
+		while IFS= read -r argument; do
+			[ "$argument" = --work-dir ] || continue
+			[ -z "$work" ] && IFS= read -r work && [ -n "$work" ] || return 1
+		done
+	} <<-EOF
+	$instance
+	EOF
+	[ -n "$work" ] || return 1
 	validate_managed_work_dir_namespace "$work" || return 1
 	validate_work_dir_mount_dependency "$work" || return 1
 	official_core_pids "$supervisor" || return 1
@@ -5598,7 +5682,7 @@ querylog_before_writeback() {
 
 # Return 2 when RAM mode is no longer eligible for the requested live copy.
 memory_writeback_locked_command() {
-	local current_revision
+	local current_revision scheduled_previous=""
 	# The copy boundary performs one full scan; settings only need identity here.
 	load_settings light || return 1
 	if [ -n "${1:-}" ]; then
@@ -5609,6 +5693,7 @@ memory_writeback_locked_command() {
 	# reacquires the lock, in case a concurrent apply disabled or changed it.
 	if [ -n "${2:-}" ]; then
 		[ "$2" != 0 ] && [ "$memory_writeback_interval" = "$2" ] || return 2
+		scheduled_previous="${3:-0}"
 	fi
 	[ "$service_enabled" = 1 ] && [ "$memory_requested" = 1 ] &&
 		[ "$MEMORY_ACTIVE" = 1 ] &&
@@ -5692,8 +5777,12 @@ memory_status() (
 )
 
 prepare_wrapper_locked() {
+	local settings_rc=0
 	[ "${WRAPPER_BOOT:-0}" = 1 ] && RELOAD_SERVICES=0
-	if ! load_settings; then
+	load_settings || settings_rc=$?
+	# A staged edit must leave the current service and both monitors alone.
+	[ "$settings_rc" != 2 ] || return 1
+	if [ "$settings_rc" != 0 ]; then
 		fail_safe_locked >/dev/null 2>&1 || true
 		return 1
 	fi
@@ -6114,7 +6203,14 @@ apk_reconcile_locked() {
 	# Correct only rc.d links; this must not restart a healthy core.
 	"$OFFICIAL_SERVICE" disable >/dev/null 2>&1 || return 1
 	official_running && running=1
-	[ "$changed" = 1 ] || [ "$service_enabled" != "$running" ] || return 0
+	if [ "$changed" = 0 ] && [ "$service_enabled" = "$running" ]; then
+		[ "$running" = 1 ] || return 0
+		monitors_running && return 0
+		# Never recreate a coordinator that was explicitly stopped.
+		coordinator_present || return 0
+		sync_monitor_instance || return 1
+		return 0
+	fi
 	if [ "$service_enabled" = 1 ]; then
 		# An unrelated APK install must not undo an explicit coordinator stop.
 		[ "$changed" = 1 ] || coordinator_present || return 0
@@ -6164,6 +6260,15 @@ apk_commit() {
 coordinator_present() {
 	ubus -S call service list '{"name":"AdGuardHome"}' 2>/dev/null |
 		jsonfilter -e '@.AdGuardHome' 2>/dev/null | grep -q .
+}
+
+monitors_running() {
+	local states
+	states="$(ubus -t 3 -S call service list '{"name":"AdGuardHome"}' 2>/dev/null |
+		jsonfilter -e '@.AdGuardHome.instances.monitor.running' \
+			-e '@.AdGuardHome.instances.querylog_monitor.running' 2>/dev/null)" || return 1
+	[ "$states" = "true
+true" ]
 }
 
 network_ready() {
@@ -6225,6 +6330,8 @@ querylog_monitor() {
 
 monitor_interval_locked() {
 	local MONITOR_SETTINGS_READY=0 MONITOR_SETTINGS_BUSY=0
+	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped ||
+		log_error "Unable to check stopped RAM query log space"
 	# Return only this round's normalized scheduling value across run_locked's
 	# subshell.  A DNS-only reconciliation failure must not reset a valid RAM
 	# deadline; failed settings/RAM loading leaves this local flag unset.
@@ -6252,6 +6359,7 @@ monitor_interval_locked() {
 
 monitor() {
 	local interval last_interval="" interval_seconds=0
+	local last_verified="" verified
 	local now=0 next_writeback=0 writeback_rc=0
 	# rc.common serializes init commands with fd 1000.  This long-running
 	# procd command enters through rc.common as well, so release the inherited
@@ -6265,6 +6373,7 @@ monitor() {
 			: # A pending UCI edit does not cancel a previously scheduled write.
 		elif [ "$interval" -eq 0 ] 2>/dev/null; then
 			last_interval=0
+			last_verified=""
 			next_writeback=0
 		else
 			now="$(monotonic_seconds)" || now=0
@@ -6272,6 +6381,7 @@ monitor() {
 			   { [ "$now" -ne 0 ] 2>/dev/null &&
 			     [ "$next_writeback" -eq 0 ] 2>/dev/null; }; then
 				last_interval="$interval"
+				last_verified=""
 				if [ "$now" -eq 0 ] 2>/dev/null; then
 					next_writeback=0
 				else
@@ -6283,7 +6393,13 @@ monitor() {
 			   [ "$next_writeback" -ne 0 ] 2>/dev/null &&
 			   [ "$now" -ge "$next_writeback" ] 2>/dev/null; then
 				writeback_rc=0
-				run_locked memory_writeback_locked_command "" "$interval" >/dev/null 2>&1 || writeback_rc=$?
+				# Capture only successful, bounded metadata. Do not redirect
+				# the shell function's diagnostics or retain a failed pass.
+				verified="$(run_locked memory_writeback_locked_command "" "$interval" "$last_verified")" || writeback_rc=$?
+				last_verified=""
+				if [ "$writeback_rc" = 0 ]; then
+					case "$verified" in *[!0-9,:]*) ;; *) last_verified="$verified" ;; esac
+				fi
 				now="$(monotonic_seconds)" || now=0
 				if [ "$now" -ne 0 ] 2>/dev/null; then
 					case "$writeback_rc" in
@@ -6319,7 +6435,11 @@ declare_monitor_instance() {
 	local command
 	for command in monitor querylog_monitor; do
 		procd_open_instance "$command"
-		procd_set_param command "$initscript" "$command"
+		if [ "$command" = querylog_monitor ]; then
+			procd_set_param command /bin/sh /usr/share/luci-app-adguardhome/querylog-monitor.sh
+		else
+			procd_set_param command "$initscript" "$command"
+		fi
 		procd_set_param stdout 1
 		procd_set_param stderr 1
 		procd_set_param respawn 3600 5 0
@@ -6349,28 +6469,24 @@ sync_monitor_instance() (
 
 start_service() {
 	local prepare_rc=0
-	# rc_procd closes the service transaction even when this function returns
-	# non-zero, so initialize the service_started() gate before every early exit.
+	# Returning an error still commits an empty service map in rc_procd.
+	# Abort the action on failure to retain any running monitor instances.
 	START_PREPARED=0
 	START_DISABLED=0
 	if [ -e /etc/uci-defaults/40_luci-AdGuardHome ] ||
 	   [ -L /etc/uci-defaults/40_luci-AdGuardHome ]; then
 		log_error "Configuration migration is incomplete; refusing to start the coordinator"
-		# APK still invokes default_postinst after a failed pre-upgrade. Returning
-		# to rc_procd here would submit an empty service, deleting the retained
-		# monitor and invoking fail_safe_locked against the live listener.
-		[ ! -e "$YAML_JOB_RUNTIME_DIR/install-incomplete" ] || exit 1
-		return 1
+		exit 1
 	fi
 	if ! prepare_yaml_job_runtime; then
 		log_error "Unsafe YAML job runtime; refusing to start the coordinator"
-		return 1
+		exit 1
 	fi
 	# Keep the official script untouched; only the coordinator owns boot and
 	# shutdown ordering. Package post-install can still call official start.
 	if ! "$OFFICIAL_SERVICE" disable >/dev/null 2>&1; then
 		log_error "Unable to disable independent AdGuard Home autostart"
-		return 1
+		exit 1
 	fi
 	run_locked prepare_wrapper_locked || prepare_rc=$?
 	case "$prepare_rc" in
@@ -6383,7 +6499,7 @@ start_service() {
 	esac
 	if [ "$START_PREPARED" != 1 ]; then
 		log_error "AdGuard Home coordinator preparation failed"
-		return 1
+		exit 1
 	fi
 	declare_monitor_instance
 	return 0
@@ -6419,6 +6535,10 @@ stop_wrapper_locked() {
 		[ "${LUCI_ADGUARDHOME_PRERM_PHASE:-}" = bounded ] || return 0
 	fi
 	[ "$shutdown_mode" = 1 ] && RELOAD_SERVICES=0
+	# A previous core exit may have filled /tmp before the live check.
+	# Full settings validation itself needs room for a bounded-walk marker.
+	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped ||
+		log_error "Unable to check stopped RAM query log space"
 	load_settings || settings_rc=$?
 	clear_recorded_integration_locked || return 1
 	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount || return 1

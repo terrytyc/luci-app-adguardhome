@@ -14,7 +14,7 @@ const extractFunction = require('./lib/source').extractFunction.bind(null, sourc
 
 const functions = [
 	'configured_boolean', 'configuration_state', 'service_running', 'service_status',
-	'same_inode', 'read_yaml', 'credentials_info', 'update_credentials', 'reset_yaml',
+	'same_inode', 'read_yaml', 'credentials_info', 'credential_content', 'update_credentials', 'reset_yaml',
 	'yaml_scalar', 'yaml_config_values', 'yaml_section_value',
 	'valid_port', 'yaml_bool', 'valid_dns_name', 'http_port', 'yaml_material_value',
 	'tls_material_complete', 'config_info', 'probe_overview', 'overview_generation', 'overview_info', 'worker_read', 'deferred_read',
@@ -65,7 +65,9 @@ const sandbox = {
 	readfile: pathname => pathname === '/usr/share/luci-app-adguardhome/version' ? '3.0.0-r6\n' : null,
 	type: value => value == null ? 'null' : Array.isArray(value) ? 'array' : Number.isInteger(value) ? 'int' : typeof value,
 	push: (values, value) => values.push(value),
-	lc: value => value.toLowerCase(), match: (value, expression) => value.match(expression),
+	lc: value => value.toLowerCase(),
+	// Native global match() returns a list of capture arrays.
+	match: (value, expression) => expression.global ? Array.from(value.matchAll(expression)) : value.match(expression),
 	int: value => Math.trunc(Number(value)), length: value => value?.length ?? 0,
 	split: (value, separator) => value.split(separator),
 	substr: (value, start, count) => value.substr(start, count),
@@ -222,8 +224,10 @@ vm.runInContext(`${functions}\n${methodsSource}\nthis.rpc = methods; this.overvi
 // uloop workers may inherit any subset of the standard descriptors.
 for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	const reserved = [], closed = [];
+	let lockCloses = 0;
 	const worker = vm.runInNewContext(`(${extractFunction('worker_read')
 		.replace('for (let file in reserved)', 'for (let file of reserved)')})`, {
+		active_write_lock: { close: () => ++lockCloses === 1 },
 		lstat: name => !missing.includes(Number(path.basename(name))),
 		push: sandbox.push,
 		open(name, mode) {
@@ -235,11 +239,27 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 		},
 	});
 	assert.equal(worker(snapshot => {
+		assert.equal(lockCloses, 1, 'drop the inherited writer lock before running any probe');
 		assert.deepEqual(reserved, missing);
 		assert.deepEqual(closed, []);
 		return snapshot;
 	}, 42), 42);
 	assert.deepEqual(closed, missing);
+}
+
+// A real rpcd request has reply(). The caller must get the deferred
+// handle without even opening the YAML file in the parent process.
+{
+	const handle = {};
+	let work = null;
+	sandbox.uloop = {
+		task(fn) { work = fn; return {}; },
+		timer() { return {}; },
+	};
+	assert.equal(sandbox.rpc.get_credentials.call({ defer: () => handle, reply() {} }), handle);
+	assert.equal(typeof work, 'function');
+	assert.equal(fixture.reads, 0);
+	delete sandbox.uloop;
 }
 
 let result = sandbox.overview();
@@ -552,8 +572,8 @@ sandbox.prepare_yaml_job = (token, expected, candidate, kind) => {
 };
 sandbox.join = (separator, values) => values.join(separator);
 sandbox.credential_record = () => ({
-	username: 'admin', name_line: 1, name_prefix: '  - name: ', record_count: 1,
-	lines: [ 'users:', '  - name: admin' ],
+	username: 'admin', name_line: 0, name_prefix: '  - name: ', record_count: 1,
+	start: 0, section: 'users:\n  - name: admin', fields: /\n[^\n]+/g,
 });
 vm.runInContext(extractFunction('update_yaml'), sandbox);
 const editCredentials = () => sandbox.rpc.set_credentials.call({ args: {

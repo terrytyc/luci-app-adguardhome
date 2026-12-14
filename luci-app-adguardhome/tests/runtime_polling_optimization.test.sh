@@ -382,6 +382,7 @@ fi
 	for name in install_check integration_status_locked; do
 		eval "$(function_body "$init_file" "$name")"
 	done
+	monitors_running() { :; }
 	open_integration_read_lock() { :; }
 	read_settings() { :; }
 	load_runtime_dns_port() { dns_port=53335; }

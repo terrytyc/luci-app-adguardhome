@@ -167,6 +167,22 @@ after=$(fd_count)
 [ "$after" -le "$before" ] || fail "rpcd descriptors grew from $before to $after"
 echo "ok - deferred overview timeout, concurrent reads and recovery, rpcd descriptors $before -> $after"
 
+# Exercise real rpcd workers near the 512 KiB limit. Keep the active
+# configuration byte-for-byte intact underneath this private bind mount.
+config=/etc/AdGuardHome/AdGuardHome.yaml
+awk 'BEGIN { for (i = 0; i < 245000; i++) print "#" } { print }' "$config" >/tmp/many-lines
+[ "$(wc -c </tmp/many-lines)" -le 524288 ] || fail 'Large YAML fixture exceeds the editor limit'
+mount -o bind /tmp/many-lines "$config"
+ubus -t 5 call luci.adguardhome get_credentials >/tmp/account-probe &
+account_probe=$!
+ubus -t 1 call session list >/dev/null || fail 'Account lookup blocked rpcd'
+wait "$account_probe" || fail 'Account lookup timed out'
+[ "$(jsonfilter -i /tmp/account-probe -e '@.available')" = true ] ||
+	fail 'Account lookup missed the large YAML user record'
+check_overview
+umount "$config"
+echo 'ok - account and overview probes recovered the large YAML fields'
+
 # Confirm a real writer can submit and poll a settings transaction.
 revision=$(call "$reader" luci.adguardhome get_settings '{}' | jsonfilter -e '@.result[1].revision')
 change=$(printf '{"enabled":false,"work_dir":"/etc/AdGuardHome","verbose":true,"redirect":"none","run_from_memory":false,"memory_writeback_interval":60,"revision":"%s"}' "$revision")
@@ -200,7 +216,16 @@ uci set adguardhome.luci.memory_writeback_interval=0
 uci commit adguardhome
 /etc/init.d/AdGuardHome start || fail 'RAM startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'RAM service verification failed'
+# procd starts the monitor asynchronously. Its first exclusive check may
+# overlap the first nonblocking status probe after install_check returns.
 status=$(ubus -t 5 call luci.adguardhome get_overview)
+attempt=0
+while [ "$(jsonfilter -s "$status" -e '@.status.dns_integration')" = unknown ] &&
+      [ "$attempt" -lt 3 ]; do
+	attempt=$((attempt + 1))
+	sleep 1
+	status=$(ubus -t 5 call luci.adguardhome get_overview)
+done
 [ "$(jsonfilter -s "$status" -e '@.status.running')" = true ] &&
 	[ "$(jsonfilter -s "$status" -e '@.status.memory_active')" = true ] ||
 	fail 'Target RPC did not report the running RAM service'
@@ -243,6 +268,32 @@ ubus -t 1 call luci.adguardhome get_settings >/dev/null || fail 'Write-back stal
 ubus -t 1 call session list >/dev/null || fail 'Write-back stalled sessions'
 wrong_method get_settings_update "$wb"
 wrong_method get_yaml_update "$wb"
+# A forked read must drop rpcd's copy of the live writer lock before
+# spawning its pipeline. Observe descriptors inside the actual log reader.
+writer_lock=/var/run/luci-app-adguardhome-yaml/update.lock
+held=0
+for fd in /proc/"$rpc_pid"/fd/*; do
+	if [ "$fd" -ef "$writer_lock" ]; then held=1; fi
+done
+[ "$held" = 1 ] || fail 'Write-back lock was not held during the reader test'
+cp -L /sbin/logread /tmp/logread
+mv /sbin/logread /sbin/logread.saved
+cat >/sbin/logread <<'CHECK_FDS'
+#!/bin/sh
+for fd in /proc/self/fd/*; do
+	if [ "$fd" -ef /var/run/luci-app-adguardhome-yaml/update.lock ]; then
+		: >/tmp/leaked-write-lock
+	fi
+done
+: >/tmp/checked-log-reader
+exec /tmp/logread "$@"
+CHECK_FDS
+chmod 0755 /sbin/logread
+ubus -t 2 call luci.adguardhome get_log '{"source":"plugin","lines":100}' >/tmp/reader-result
+mv /sbin/logread.saved /sbin/logread
+[ -e /tmp/checked-log-reader ] && [ ! -e /tmp/leaked-write-lock ] &&
+	[ -z "$(jsonfilter -i /tmp/reader-result -e '@.error')" ] ||
+	fail 'A deferred log reader retained the live writer lock or could not read the log'
 kill -CONT "$supervisor"
 wait "$probing"
 [ "$(jsonfilter -i /tmp/probe-response -e '@.status.dns_integration')" = unknown ] ||
@@ -301,11 +352,56 @@ echo stopped >"$file"
 /etc/init.d/AdGuardHome stop || fail 'Target stopped write-back failed'
 [ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = stopped ] ||
 	fail 'RAM data was not persisted and unmounted'
-echo 'TARGET_APK_OK install=real acl=guest,reader,writer rpcd=deferred ram=live,stopped'
+
+# A direct call does not exercise ash's saved descriptors at the timer
+# boundary. Use the installed procd command and two real one-minute rounds.
+uci set adguardhome.luci.memory_writeback_interval=1
+uci commit adguardhome
+/etc/init.d/AdGuardHome start || fail 'Scheduled RAM startup failed'
+/etc/init.d/AdGuardHome install_check || fail 'Scheduled service was not ready'
+for marker in first second; do
+	echo "$marker" >"$file"
+	attempt=0
+	while [ "$(cat "$disk")" != "$marker" ]; do
+		attempt=$((attempt + 1))
+		[ "$attempt" -lt 110 ] || fail "Scheduled copy $marker stalled"
+		sleep 1
+	done
+	/usr/bin/flock -w 8 /var/lock/AdGuardHome-integration.lock /bin/true ||
+		fail "Scheduled copy $marker kept the integration lock"
+	if [ "$marker" = first ]; then
+		echo manual >"$file"
+		/etc/init.d/AdGuardHome memory_writeback || fail 'Manual copy after timer failed'
+		[ "$(cat "$disk")" = manual ] || fail 'Manual copy after timer lost data'
+	fi
+done
+/etc/init.d/AdGuardHome stop || fail 'Stop after scheduled write-back failed'
+[ "$(cat "$file")" = second ] || fail 'Last timer result was not durable'
+echo 'ok - two real timer deadlines, manual copy, lock release and stop'
+
+# Simulate the writer exiting just before a guard tick on an exhausted
+# private /tmp. No watchdog marker can be created until the log is removed.
+uci set adguardhome.luci.memory_writeback_interval=0
+uci commit adguardhome
+/etc/init.d/AdGuardHome start || fail 'Recovery fixture startup failed'
+/etc/init.d/AdGuardHome install_check || fail 'Recovery fixture was not ready'
+/etc/init.d/adguardhome stop || fail 'Unable to stop isolated writer'
+sleep 1
+if /etc/init.d/adguardhome running; then fail 'Writer was still running'; fi
+echo recover >"$file"
+mount -t tmpfs -o remount,size=32m tmpfs /tmp || fail 'Could not limit private tmpfs'
+: >"$log"
+chown 853:853 "$log"
+dd if=/dev/zero of="$log" bs=4096 count=8200 2>/dev/null || :
+[ "$(df -Pk /tmp | awk 'NR == 2 { print $4 }')" = 0 ] || fail 'tmpfs did not fill'
+/etc/init.d/AdGuardHome stop || fail 'Could not recover from full tmpfs with no writer'
+[ ! -e /tmp/luci-app-adguardhome-memory ] && [ "$(cat "$file")" = recover ] ||
+	fail 'Full tmpfs stop did not persist ordinary data and unmount'
+echo 'TARGET_APK_OK install=real acl=guest,reader,writer rpcd=deferred ram=live,stopped,timer,full'
 DRIVER
 
 # No host services, mounts or interfaces are visible to the installed scripts.
-timeout --kill-after=3s 120s unshare --mount --pid --net --fork --kill-child bash -ec '
+timeout --kill-after=3s 375s unshare --mount --pid --net --fork --kill-child bash -ec '
 	mount --make-rprivate /
 	mount --bind "$1" "$1"
 	mount -t proc proc "$1/proc"

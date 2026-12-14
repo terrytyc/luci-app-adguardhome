@@ -272,7 +272,12 @@ events="${test_tmp}/monitor"
 			memory_writeback_locked_command)
 				[ -z "$2" ] && [ "$3" = "$interval" ] || exit 1
 				record "writeback:$ROUND"
-				case "$ROUND" in 8) return 1 ;; 12) return 2 ;; esac
+				case "$ROUND" in
+					8) printf '1,2:3\n'; return 1 ;;
+					10) [ -z "$4" ] || exit 1; printf '4,5:6\n' ;;
+					12) [ "$4" = 4,5:6 ] || exit 1; return 2 ;;
+					*) [ -z "$4" ] || exit 1 ;;
+				esac
 				;;
 			*) exit 1 ;;
 		esac

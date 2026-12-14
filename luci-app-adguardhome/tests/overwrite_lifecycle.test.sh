@@ -142,13 +142,14 @@ logger() { printf '%s\n' "$*" >>"$test_tmp/check-log"; }
 open_integration_read_lock() { [ "$lock_ready" = 1 ]; }
 read_settings() { [ "$settings_ready" = 1 ]; }
 official_running() { [ "$core_running" = 1 ]; }
+monitors_running() { [ "$scenario" != no_monitor ]; }
 load_runtime_dns_port() { dns_port=53335; [ "$yaml_ready" = 1 ]; }
 official_socket_snapshot() { [ "$core_running" = 1 ]; }
 official_memory_data_mount_visible() { [ "$memory_visible" = 1 ]; }
 dns_port_listening() { [ "$dns_ready:$memory_visible" = 1:1 ]; }
 integration_status_locked() { [ "$1:$2" = 53335:none ]; return "$integration_rc"; }
 redirect_mode=none
-for scenario in disabled disabled_running ready lock settings yaml no_core no_memory no_listener no_integration invalid_integration; do
+for scenario in disabled disabled_running ready lock settings yaml no_core no_monitor no_memory no_listener no_integration invalid_integration; do
 	service_enabled=1 core_running=1 dns_ready=1 integration_rc=0 expected=0
 	lock_ready=1 settings_ready=1 yaml_ready=1 memory_visible=1 reason=''
 	case "$scenario" in
@@ -158,6 +159,7 @@ for scenario in disabled disabled_running ready lock settings yaml no_core no_me
 		settings) settings_ready=0 reason='unable to read valid service settings and runtime paths' ;;
 		yaml) yaml_ready=0 reason='unable to read a valid DNS port from the active YAML' ;;
 		no_core) core_running=0 reason='the supervised core has no owned sockets' ;;
+		no_monitor) reason='the service monitor or query log monitor is not running' ;;
 		no_memory) memory_visible=0 reason='the supervised core cannot see the active RAM data mount' ;;
 		no_listener) dns_ready=0 reason='the supervised core is not listening on DNS port 53335 for none' ;;
 		no_integration) integration_rc=1 reason='DNS integration does not match none on port 53335' ;;

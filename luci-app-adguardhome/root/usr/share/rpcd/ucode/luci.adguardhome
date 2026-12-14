@@ -19,6 +19,9 @@ const YAML_JOB_DIRECTORY = '/var/run/luci-app-adguardhome-yaml';
 const YAML_JOB_LOCK = `${YAML_JOB_DIRECTORY}/update.lock`;
 const YAML_MAINTENANCE_MARKER = `${YAML_JOB_DIRECTORY}/removing`;
 const YAML_JOB_STATE_LIMIT = 256;
+// rpcd holds one writer lock until the child-exit callback.
+// A forked read worker must close its copy before starting any subprocess.
+let active_write_lock = null;
 const CONFIG_NAME = 'adguardhome';
 const CONFIG_SECTION = 'config';
 const LUCI_SECTION = 'luci';
@@ -1087,18 +1090,15 @@ function prepare_yaml_job(token, expected_hash, candidate_hash, kind) {
 	};
 }
 
-function finish_yaml_process(token, expected_hash, candidate_hash, stage, original) {
-	let lock = open_yaml_job_lock();
-	if (!lock.file)
-		return;
-
+function finish_yaml_process(token, expected_hash, candidate_hash, stage, original, held_lock) {
 	let record = read_yaml_job(token);
 	if (record && (record.state == 'pending' || record.state == 'running'))
 		replace_yaml_job(token,
 			`indeterminate:${expected_hash}:${candidate_hash}:yaml\n`);
 
 	remove_yaml_stage(token, original, stage);
-	close_yaml_job_lock(lock);
+	close_yaml_job_lock({ file: held_lock });
+	active_write_lock = null;
 }
 
 function finish_settings_process(token, expected_hash, candidate_hash,
@@ -1131,11 +1131,14 @@ function start_settings_process(job, expected_hash, candidate_hash, args) {
 		let child = uloop.process(YAML_UPDATE_COMMAND, args,
 			{ PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, function() {
 				finish_settings_process(token, expected_hash, candidate_hash, job.lock, job.kind);
+				active_write_lock = null;
 			});
 		// Keep the parent descriptor until the callback, including the short
 		// child-exit handoff. Settings, YAML and write-back share this lock.
-		if (child)
+		if (child) {
+			active_write_lock = job.lock;
 			return { accepted: true, token, reused: false };
+		}
 	}
 	catch (error) { }
 	discard_yaml_job(token);
@@ -1344,7 +1347,7 @@ function update_yaml(content, expected_revision, verified_yaml) {
 			'yaml_update_job', expected_hash, candidate_hash, stage,
 			`${descriptor}`, `${job.lock_descriptor}`, token,
 		], { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, function(status) {
-			finish_yaml_process(token, expected_hash, candidate_hash, stage, metadata);
+			finish_yaml_process(token, expected_hash, candidate_hash, stage, metadata, job.lock);
 		});
 		if (!child) {
 			file.close();
@@ -1355,11 +1358,11 @@ function update_yaml(content, expected_revision, verified_yaml) {
 			return { error: 'Unable to start YAML update transaction' };
 		}
 		launched = true;
-
+		// Keep polling and the next writer behind staging cleanup even if
+		// the child exits just before uloop dispatches its callback.
+		active_write_lock = job.lock;
 		file.close();
 		file = null;
-		close_yaml_job_lock({ file: job.lock });
-		job.lock = null;
 		// A failed parent-side close cannot revoke the descriptor already inherited
 		// by the worker.  Let the persistent job result remain authoritative.
 	}
@@ -1369,10 +1372,7 @@ function update_yaml(content, expected_revision, verified_yaml) {
 			catch (close_error) { }
 		}
 		if (launched)
-		{
-			close_yaml_job_lock({ file: job.lock });
 			return { accepted: true, token, reused: false };
-		}
 		if (stage_created)
 			unlink(stage);
 		discard_yaml_job(token);
@@ -1515,28 +1515,25 @@ function credential_record(content) {
 	if (type(content) != 'string')
 		return null;
 
-	let lines = split(content, '\n');
-	let first = -1;
-	let last = length(lines);
-	let sections = 0;
-
-	for (let i = 0; i < length(lines); i++) {
-		if (match(lines[i], /^[^ \t#]/) &&
-		    trim(replace(lines[i], /[ \t]+#.*$/, '')) == 'users:') {
-			if (first < 0)
-				first = i;
-			sections++;
-		}
-	}
-	if (sections != 1)
+	// Locate the single top-level users mapping with literal searches.
+	// A large rule list must not allocate one string or run a regex per
+	// unrelated line in rpcd's synchronous credential update path.
+	let start = index('\n' + content, '\nusers:');
+	if (start < 0)
 		return null;
-
-	for (let i = first + 1; i < length(lines); i++) {
-		if (match(lines[i], /^[^ \t#][^:]*:/)) {
-			last = i;
-			break;
-		}
-	}
+	let tail = substr(content, start);
+	if (index(tail, '\nusers:') >= 0)
+		return null;
+	let next = match(tail, /\n[^ \t#\r\n][^:\r\n]*:/);
+	let end = next ? index(tail, next[0]) : length(tail);
+	let section = substr(tail, 0, end);
+	let header = match(section, /^[^\n]*/);
+	if (!header || trim(replace(header[0], /[ \t]+#.*$/, '')) != 'users:')
+		return null;
+	// Only number non-comment lines. Reuse exactly this pattern on update
+	// so untouched lines and line endings remain byte-for-byte identical.
+	let fields = /\n[ \t]*[^ \t#\r\n][^\r\n]*/g;
+	let lines = match(section, fields);
 
 	let list_indent = 0;
 	let have_entry = false;
@@ -1549,11 +1546,9 @@ function credential_record(content) {
 	let current_name_prefix = '';
 	let records = [];
 
-	for (let i = first + 1; i < last; i++) {
-		if (match(lines[i], /^[ \t]*($|#)/))
-			continue;
-
-		let sequence = match(lines[i], /^( +)-[ \t]*(.*)$/);
+	for (let i = 0; i < length(lines); i++) {
+		let line = substr(lines[i][0], 1);
+		let sequence = match(line, /^( +)-[ \t]*(.*)$/);
 		if (sequence) {
 			let indent = length(sequence[1]);
 			if (!list_indent)
@@ -1609,7 +1604,7 @@ function credential_record(content) {
 
 		if (!have_entry || !list_indent)
 			return null;
-		let field = match(lines[i], /^( +)([^:]+):[ \t]*(.*)$/);
+		let field = match(line, /^( +)([^:]+):[ \t]*(.*)$/);
 		if (!field || length(field[1]) != list_indent + 2)
 			continue;
 
@@ -1662,9 +1657,27 @@ function credential_record(content) {
 	if (!target)
 		return null;
 
-	target.lines = lines;
+	target.start = start;
+	target.section = section;
+	target.fields = fields;
 	target.record_count = length(records);
 	return target;
+}
+
+function credential_content(content, record, username, password_hash) {
+	let i = -1;
+	let updated = replace(record.section, record.fields, function(line) {
+		i++;
+		// Quote even boolean-like or numeric usernames. Validation excludes
+		// apostrophes, so single-quoting needs no escaping.
+		if (username && i == record.name_line)
+			return `\n${record.name_prefix}'${username}'`;
+		if (password_hash && i == record.password_line)
+			return `\n${record.password_prefix}${password_hash}`;
+		return line;
+	});
+	return substr(content, 0, record.start) + updated +
+		substr(content, record.start + length(record.section));
 }
 
 function credentials_info() {
@@ -1710,21 +1723,12 @@ function update_credentials(username, password_hash, expected_hash) {
 	if (!change_username && !change_password)
 		return { error: 'No username or password change was requested' };
 
-	if (change_username) {
-		if (record.record_count > 1)
-			return {
-				error: 'Cannot change the username while multiple YAML user accounts are configured; change only the password or use the YAML editor',
-			};
-		// Always emit a quoted YAML string.  Plain values such as true, null or
-		// an all-numeric username would otherwise be parsed as another YAML type.
-		// USERNAME_RE excludes apostrophes, so single-quoting needs no escaping.
-		record.lines[record.name_line] = `${record.name_prefix}'${username}'`;
-	}
-	if (change_password)
-		record.lines[record.password_line] =
-			`${record.password_prefix}${password_hash}`;
+	if (change_username && record.record_count > 1)
+		return {
+			error: 'Cannot change the username while multiple YAML user accounts are configured; change only the password or use the YAML editor',
+		};
 
-	let content = join('\n', record.lines);
+	let content = credential_content(yaml.content, record, change_username ? username : '', password_hash);
 	if (content == yaml.content)
 		return { error: 'No username or password change was requested' };
 	return update_yaml(content, expected_hash, yaml);
@@ -1747,50 +1751,39 @@ function reset_yaml(expected_hash) {
 
 function yaml_config_values(content) {
 	let sections = {};
-	let current = null;
-
-	// Scan only the three mappings needed by the status link.  This is not a
-	// general YAML parser: the core still validates the complete configuration.
-	for (let line in split(content, /\r\n?|\n/)) {
-		if (match(line, /^[ \t]*($|#)/))
+	// Select complete top-level blocks in one native pass. In particular,
+	// user_rules, filter lists and unrelated comments need no line objects.
+	let blocks = match(content,
+		/(^|[\r\n])((dns|http|tls):[^\r\n]*([\r\n]+[ \t#][^\r\n]*)*)/g);
+	for (let block in blocks) {
+		let name = block[3];
+		if (sections[name]) {
+			sections[name].count++;
 			continue;
-		if (match(line, /^[^ \t#][^:]*:/)) {
-			current = null;
-			let header = match(trim(replace(line, /[ \t]+#.*$/, '')),
-				/^(dns|http|tls):$/);
-			if (header) {
-				let name = header[1];
-				current = sections[name];
-				if (current)
-					current.count++;
-				else {
-					current = { count: 1, depth: 0, values: {}, counts: {} };
-					sections[name] = current;
-				}
+		}
+		let current = { count: 1, depth: 0, values: {}, counts: {} };
+		sections[name] = current;
+		let header = match(block[2], /^[^\r\n]*/);
+		if (!header || trim(replace(header[0], /[ \t]+#.*$/, '')) != name + ':')
+			continue;
+
+		for (let row in match(block[2], /[\r\n]( +)([^ \t#\r\n][^\r\n]*)/g)) {
+			let depth = length(row[1]);
+			if (!current.depth || depth < current.depth) {
+				current.depth = depth;
+				current.values = {};
+				current.counts = {};
 			}
-			continue;
-		}
-		if (!current || current.count != 1)
-			continue;
+			if (depth != current.depth || substr(row[2], 0, 1) == '-')
+				continue;
 
-		let indent = match(line, /^( +)\S/);
-		if (!indent)
-			continue;
-		let depth = length(indent[1]);
-		if (!current.depth || depth < current.depth) {
-			current.depth = depth;
-			current.values = {};
-			current.counts = {};
+			let item = match(row[2], /^([^:]+):[ \t]*(.*)$/);
+			let key = item ? trim(item[1]) : null;
+			if (!key || !match(key, /^(port|address|enabled|server_name|port_https|force_https|certificate_path|private_key_path|certificate_chain|private_key)$/))
+				continue;
+			current.values[key] = yaml_scalar(item[2]);
+			current.counts[key] = (current.counts[key] || 0) + 1;
 		}
-		if (depth != current.depth)
-			continue;
-
-		let item = match(line, /^( +)([^:]+):[ \t]*(.*)$/);
-		let key = item ? trim(item[2]) : null;
-		if (!key || !match(key, /^(port|address|enabled|server_name|port_https|force_https|certificate_path|private_key_path|certificate_chain|private_key)$/))
-			continue;
-		current.values[key] = yaml_scalar(item[3]);
-		current.counts[key] = (current.counts[key] || 0) + 1;
 	}
 
 	return sections;
@@ -2064,6 +2057,10 @@ function core_version() {
 // OpenWrt 25.12. Reserve those slots only in the worker so neither a job
 // lock nor a subprocess pipe is mistaken for stdin, stdout or stderr.
 function worker_read(read, snapshot) {
+	// This runs only in uloop.task's fork. Never unlock the shared open
+	// file description: the writer and rpcd must retain their own copies.
+	if (active_write_lock && !active_write_lock.close())
+		return null;
 	let reserved = [];
 	for (let fd = 0; fd < 3; fd++) {
 		if (lstat(`/proc/self/fd/${fd}`))
@@ -2186,8 +2183,8 @@ const methods = {
 		},
 	},
 	get_credentials: {
-		call: function() {
-			return credentials_info();
+		call: function(request) {
+			return deferred_read(request, () => credentials_info());
 		},
 	},
 	set_credentials: {

@@ -170,6 +170,22 @@ done
 
 # The alias must be safe for a future in-place update before RAM is exposed.
 # Exercise actual service credentials, including a linked backup outside data.
+# A bad source must never contaminate the backing tree. Correcting only the
+# source must be enough for a clean subsequent stop.
+set_fixture source_permissions
+seed_data
+memory_prepare_runtime_locked
+mkdir -m 0700 "$MEMORY_DATA_DIR/userfilters"
+rule="$MEMORY_DATA_DIR/userfilters/manual.txt"
+printf 'rule\n' >"$rule"
+chown -R 853:853 "$MEMORY_DATA_DIR/userfilters"
+chmod 0444 "$rule"
+if memory_copy_live_data_locked 0; then exit 1; fi
+[ ! -e "$MEMORY_BACKING_DATA_MOUNT/userfilters/manual.txt" ]
+chmod 0644 "$rule"
+remove_prepared
+[ "$(cat "$persistent_work_dir/data/userfilters/manual.txt")" = rule ]
+
 for scenario in readonly readonly-leaf readonly-child foreign hardlink hardlink-out pressure; do
 	set_fixture "$scenario"
 	seed_data

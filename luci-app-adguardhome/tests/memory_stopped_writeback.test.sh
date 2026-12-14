@@ -46,6 +46,7 @@ trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 	MEMORY_BACKING_DATA_MOUNT="$temporary/cli-alias"
 	load_settings() { printf 'load:%s\n' "${1:-full}" >>"$events"; }
 	official_running() { return 1; }
+	querylog_recover_stopped() { :; }
 	memory_state_load() { printf 'state:%s\n' "${1:-full}" >>"$events"; return 1; }
 	memory_quarantine_stopped_conflicts_locked() { return 2; }
 	memory_prune_stopped_data_locked() { printf 'unexpected prune\n' >>"$events"; }

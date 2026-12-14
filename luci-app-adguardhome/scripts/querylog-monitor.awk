@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# Build a small, self-contained procd entry point from the same expanded
+# functions as the coordinator. Reject missing or duplicate definitions.
+BEGIN {
+	n = split("CORE_BINARY ADGUARD_UID ADGUARD_GID MAX_WORK_DIR_LENGTH MAX_WORK_DIR_COMPONENT_LENGTH", names)
+	for (i = 1; i <= n; i++) variables[names[i]] = 1
+	n = split("log_error validate_work_dir validate_managed_work_dir_namespace check_work_dir_fstab_mount validate_work_dir_mount_dependency path_contains_symlink pid_is_supervised_descendant official_core_pids querylog_kill_group querylog_guard querylog_check_running monitor_terminate querylog_monitor", names)
+	for (i = 1; i <= n; i++) functions[names[i]] = 1
+	print "#!/bin/sh\n# SPDX-License-Identifier: Apache-2.0\n. /lib/functions.sh"
+}
+/^[A-Z_]+=/ {
+	key = substr($0, 1, index($0, "=") - 1)
+	if (key in variables) {
+		found[key]++
+		print
+	}
+}
+/^[a-z_]+\(\) [({]$/ {
+	key = substr($1, 1, length($1) - 2)
+	if (key in functions) {
+		found[key]++
+		copying = 1
+	}
+}
+copying { print }
+/^[})]$/ { copying = 0 }
+END {
+	for (key in variables) if (found[key] != 1) exit 1
+	for (key in functions) if (found[key] != 1) exit 1
+	if (copying) exit 1
+	print "querylog_monitor"
+}

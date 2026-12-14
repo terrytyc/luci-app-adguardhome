@@ -12,6 +12,17 @@ INTEGRATION_LOCK="$fixture/integration.lock"
 MEMORY_BACKING_WORK_DIR="$fixture/work"
 MEMORY_BACKING_DATA_MOUNT="$fixture/backing"
 mkdir "$MEMORY_BACKING_WORK_DIR" "$MEMORY_BACKING_DATA_MOUNT"
+init_source "$init" >"$fixture/init"
+awk -f "$script_dir/../scripts/querylog-monitor.awk" "$fixture/init" >"$fixture/monitor"
+busybox ash -n "$fixture/monitor"
+[ "$(wc -c <"$fixture/monitor")" -lt 32768 ]
+for name in querylog_guard querylog_check_running querylog_monitor official_core_pids; do
+	[ "$(function_body "$fixture/monitor" "$name")" = "$(function_body "$init" "$name")" ]
+done
+if sed '/^official_core_pids() {/d' "$fixture/init" |
+	awk -f "$script_dir/../scripts/querylog-monitor.awk" >/dev/null; then
+	exit 1
+fi
 
 # Keep real lock ownership, session creation, signalling and result pipes.
 # Substitute only the account/ucode boundary and shorten the test deadline.
@@ -31,6 +42,15 @@ for file in integration.lock control.lock; do
 done
 case "$PROBE" in
 	success) [ "$1" != save ] || printf '. 2\n' ;;
+	live)
+		[ "$1" = live ]
+		if [ "$#" = 3 ]; then
+			printf '%s/work proof\n' "$fixture"
+		else
+			[ "$4" = "$fixture/work proof" ]
+			printf 'verified\n' >"$fixture/authorized"
+		fi
+		;;
 	failed) printf 'partial 2\n'; exit 7 ;;
 	stalled)
 		printf 'partial 2\n'
@@ -43,7 +63,8 @@ esac
 SH
 chmod 0700 "$fixture/probe"
 eval "$(function_body "$init" querylog_guard |
-	sed -e "s@/sbin/start-stop-daemon@$fixture/probe@g" -e 's/sleep 8$/sleep 1/')"
+	sed -e "s@/sbin/start-stop-daemon@$fixture/probe@g" -e 's/sleep 8$/sleep 1/' \
+		-e 's@/usr/bin/setsid /bin/sh@/usr/bin/setsid busybox ash@g')"
 mktemp() { return 1; }
 log_error() { printf '%s\n' "$*" >>"$fixture/log"; }
 reconcile_core_locked() {
@@ -73,6 +94,16 @@ exec 187>"$fixture/control.lock"
 /usr/bin/flock -x 187
 export PROBE=success
 [ "$(run_locked querylog_guard save /work /backing)" = '. 2' ]
+assert_released
+# Redirected callers give BusyBox ash additional saved descriptors.
+run_locked querylog_guard save /work /backing >"$fixture/decision" 2>&1
+[ "$(cat "$fixture/decision")" = '. 2' ]
+assert_released
+PROBE=live
+if run_locked querylog_guard live /work 99999999; then exit 1; fi
+[ ! -e "$fixture/authorized" ]
+run_locked querylog_guard live /work "$$"
+[ "$(cat "$fixture/authorized")" = verified ]
 assert_released
 PROBE=failed
 rc=0
@@ -117,4 +148,58 @@ exec 187>&-
 	querylog_monitor
 )
 [ "$(cat "$fixture/live")" = live ]
+# Emergency cleanup must fail closed with unavailable service state, a
+# remaining writer or unverified mounts. No temporary marker is available.
+(
+	MEMORY_RUNTIME_DIR="$fixture"
+	MEMORY_STATE_FILE="$fixture/state"
+	: >"$MEMORY_STATE_FILE"
+	pidof() { echo "$$"; }
+	df() {
+		case "$scenario" in
+			available) echo 'tmpfs 32768 0 32768 0% /tmp' ;;
+			df-failure) return 1 ;;
+			*) echo 'tmpfs 32768 32768 0 100% /tmp' ;;
+		esac
+	}
+	ubus() {
+		case "$scenario" in
+			ubus-failure) echo '{}'; return 1 ;;
+			malformed) echo invalid ;;
+			running|stopped) echo instances ;;
+			*) echo '{}' ;;
+		esac
+	}
+	jsonfilter() {
+		[ "$2" = instances ] || return 1
+		case "$4" in
+			'@.adguardhome.instances') echo instance ;;
+			'@.adguardhome.instances[*].running')
+				if [ "$scenario" = stopped ]; then echo false; else echo true; fi ;;
+			*) return 1 ;;
+		esac
+	}
+	memory_state_load() {
+		[ "$1" = light ] && [ "$scenario" != invalid-state ] || return 2
+		MEMORY_STATE_PERSISTENT_WORK_DIR="$fixture/work"
+	}
+	validate_work_dir_mount_dependency() { [ "$scenario" != unmounted ]; }
+	adguard_uid_process_exists() { [ "$scenario" = uid ]; }
+	querylog_guard() { printf '%s\n' "$*" >>"$fixture/recover"; }
+	for scenario in available df-failure uid ubus-failure malformed running invalid-state unmounted; do
+		querylog_recover_stopped
+		[ ! -e "$fixture/recover" ]
+	done
+	scenario=absent
+	MEMORY_MOUNTS_SUSPENDED=1 querylog_recover_stopped
+	: >"$fixture/mount-mismatch"
+	querylog_recover_stopped
+	[ ! -e "$fixture/recover" ]
+	rm "$fixture/mount-mismatch"
+	for scenario in absent stopped; do
+		querylog_recover_stopped
+		[ "$(cat "$fixture/recover")" = "stopped $fixture/work" ]
+		rm "$fixture/recover"
+	done
+)
 printf 'ok - no-file query log deadline, lock isolation and monitor recovery\n'

@@ -86,8 +86,23 @@ check(wait(call('set_credentials', { username: 'admin2', password_hash: '', sha2
 	'get_yaml_update').ok, 'Credential update failed');
 check(call('get_credentials').username == 'admin2', 'Credential update did not reach YAML');
 let yaml = call('get_yaml');
-check(wait(call('set_yaml', { content: `${yaml.content}# test\n`, sha256: yaml.sha256 }),
-	'get_yaml_update').ok, 'Direct YAML update failed');
+let edit = call('set_yaml', { content: `${yaml.content}# test\n`, sha256: yaml.sha256 });
+check(edit.accepted, 'Direct YAML update rejected');
+// Delay the uloop callback beyond publication and child exit. Polling
+// cannot report completion until the parent has cleaned up the stage.
+let published = false;
+for (let attempt = 0; attempt < 300; attempt++) {
+	if (index(readfile(`${JOBS}/${edit.token}`), 'success:') == 0) {
+		published = true;
+		break;
+	}
+	sleep(10);
+}
+check(published, 'YAML worker did not publish');
+sleep(50);
+check(call('get_yaml_update', { token: edit.token }).state == 'running',
+	'YAML status finished before stage cleanup');
+check(wait(edit, 'get_yaml_update').ok, 'Direct YAML update failed');
 check(length(filter(lsdir('/mnt/adguardhome'), (name) => index(name, '.luci-') >= 0)) == 0,
 	'YAML callback left its staging file');
 check(length(lsdir('/proc/self/fd')) == descriptors, 'YAML callback leaked a descriptor');

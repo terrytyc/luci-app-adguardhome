@@ -20,28 +20,68 @@ function directory(path) {
 	return true;
 }
 
+function same_entry(path, original) {
+	let current = lstat(path);
+	return original && current && current.type == original.type && current.inode == original.inode &&
+		current.dev.major == original.dev.major && current.dev.minor == original.dev.minor;
+}
+
 // Only trust the canonical, unambiguous scalar emitted by the core. An
 // unrecognized custom path must never redirect cleanup to the default path.
-function log_directory(work) {
+function log_directory(work, live) {
 	let path = work + '/AdGuardHome.yaml', st = lstat(path);
 	if (st?.type != 'file' || st.nlink != 1 || st.size > 524288)
 		return null;
 	let yaml = readfile(path, 524289);
-	if (!yaml || length(yaml) != st.size || lstat(path)?.inode != st.inode)
+	if (!yaml || length(yaml) != st.size || !same_entry(path, st))
 		return null;
-	let section = false, seen = false, dir = null;
-	for (let line in split(yaml, '\n')) {
-		if (match(line, /^\s*(#|$)/))
-			continue;
-		if (match(line, /^\S/)) {
-			section = !!match(line, /^querylog:\s*(#.*)?$/);
-			if (section && seen)
-				return null;
-			seen ||= section;
+	if (live)
+		live.content = yaml;
+	let section = false, seen = false, dir = null, indent = null;
+	// Keep the line array bounded even for a file containing 500k newlines.
+	// End each batch on a real newline so a split key cannot bypass checks.
+	for (let start = 0; start < length(yaml); ) {
+		let chunk = substr(yaml, start, 8192);
+		if (start + length(chunk) < length(yaml)) {
+			let end = rindex(chunk, '\n');
+			if (end == -1) {
+				chunk = substr(yaml, start);
+				end = index(chunk, '\n');
+			}
+			if (end != -1)
+				chunk = substr(chunk, 0, end + 1);
 		}
-		else if (section && match(line, /^\s+dir_path:/)) {
-			let value = match(line, /^\s+dir_path:\s*("([^"]*)"|'([^']*)'|(\/[^[:space:]]*))\s*(#.*)?$/);
-			if (!value || dir != null)
+		start += length(chunk);
+		for (let line in split(chunk, '\n')) {
+			if (!line)
+				continue;
+			let first = ord(line);
+			if (first == 35 || first == 13)
+				continue;
+			if (first != 32 && first != 9) {
+				section = false;
+				if (first != 113 && first != 34 && first != 39)
+					continue;
+				if (!match(line, /^(querylog|"querylog"|'querylog')\s*:/))
+					continue;
+				if (seen || !match(line, /^querylog:\s*(#.*)?$/))
+					return null;
+				section = seen = true;
+				continue;
+			}
+			if (!section)
+				continue;
+			let item = ltrim(line);
+			if (!item || ord(item) == 35)
+				continue;
+			let padding = length(line) - length(item);
+			indent ??= padding;
+			if (ord(item) != 100 && ord(item) != 34 && ord(item) != 39)
+				continue;
+			if (!match(item, /^(dir_path|"dir_path"|'dir_path')\s*:/))
+				continue;
+			let value = match(line, /^ +dir_path:\s*("([^"]*)"|'([^']*)'|(\/[^[:space:]]*))\s*(#.*)?$/);
+			if (!value || dir != null || padding != indent)
 				return null;
 			dir = value[2] || value[3] || value[4] || '';
 		}
@@ -154,11 +194,58 @@ function sparse_equal(from, to, src, dst) {
 	return equal;
 }
 
+// The monitor remembers a bounded set of previously verified file pairs in
+// its own process only. A manual/stop copy always rechecks the full content.
+// Only use local filesystems with normal Linux ctime semantics.
+function scheduled_cache(previous, source, backing) {
+	let a = lstat(source), b = lstat(backing);
+	if (!a || !b)
+		return null;
+	let dev = b.dev.major + ':' + b.dev.minor, local = false;
+	for (let line in split(readfile('/proc/self/mountinfo', 65536) || '', '\n')) {
+		if (split(line, ' ')[2] == dev && match(line, / - (tmpfs|ext[234]|f2fs|btrfs|xfs|overlay|jffs2|ubifs) /)) {
+			local = true;
+			break;
+		}
+	}
+	let now = time(), up = int(split(readfile('/proc/uptime', 128) || '', '.')[0]);
+	if (!local || !up || !now)
+		return null;
+	let id = join(':', [ a.dev.major, a.dev.minor, a.inode, dev, b.inode ]);
+	let old = split(previous, ','), last = int(old[0]), elapsed = up - int(old[1]);
+	let drift = now - last - elapsed;
+	if (old[2] != id || elapsed <= 0 || drift < -1 || drift > 1)
+		old = [];
+	return { old, next: [ now, up, id ], skip: [], now };
+}
+
+function remember_pair(cache, name, src, dst) {
+	// Do not infer equality for databases, sparse files or arbitrary paths.
+	// Require timestamps to predate this walk by more than a whole second,
+	// since fs.stat() exposes only whole seconds. Replacements and even
+	// same-size rewrites with restored mtime change the inode or ctime.
+	if (length(cache.next) >= 35 || !dst || src.type != 'file' ||
+	    src.size < 1048576 || src.size != dst.size || src.mode != dst.mode ||
+	    src.mtime != dst.mtime || length(name) > 160 ||
+	    !match(name, /^([A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(txt|json|json\.1)$/))
+		return;
+	for (let st in [ src, dst ])
+		if (!st.ctime || st.ctime >= cache.now - 1 || st.mtime >= cache.now - 1 ||
+		    st.uid != 853 || st.gid != 853 || st.nlink != 1 || st.blocks * 512 < st.size)
+			return;
+	let pair = join(':', [ src.inode, dst.inode, src.size, src.mode,
+	                       src.mtime, src.ctime, dst.ctime ]);
+	push(cache.next, pair);
+	if (index(cache.old, pair) >= 3)
+		push(cache.skip, name);
+}
+
 // Consume the existing walk's NUL stream. Only the managed log pair is
 // accounted for separately. A slash cannot be a relative filename.
 function plan(source, backing, key, block, phase) {
 	let bytes = 0, name, conflict = false, sparse = false;
 	let prefix = key == '.' ? '' : key + '/';
+	let cache = phase == 'online' && ARGV[5] ? scheduled_cache(ARGV[5], source, backing) : null;
 	while ((name = stdin.read('\u0000')) != null) {
 		if (substr(name, -1) != '\u0000')
 			die('Incomplete RAM file list\n');
@@ -167,10 +254,15 @@ function plan(source, backing, key, block, phase) {
 			conflict = true;
 			continue;
 		}
-		if (conflict || name == prefix + FILES[0] || name == prefix + FILES[1])
+		let log = name == prefix + FILES[0] || name == prefix + FILES[1];
+		if (conflict || (log && !cache))
 			continue;
 		let src = lstat(source + '/' + name);
 		let dst = lstat(backing + '/' + name);
+		if (cache && src)
+			remember_pair(cache, name, src, dst);
+		if (log)
+			continue;
 		if (!src || (src.type != 'file' && src.type != 'directory') ||
 		    (dst && dst.type != src.type))
 			die('RAM data changed during write-back preflight\n');
@@ -182,7 +274,10 @@ function plan(source, backing, key, block, phase) {
 		}
 		bytes += amount;
 	}
-	print(conflict ? 'conflict' : (sparse ? 'sparse ' : '') + ((bytes + 1023) / 1024) + ' ' + key, '\n');
+	print(conflict ? 'conflict' : (sparse ? 'sparse ' : '') + ((bytes + 1023) / 1024) + ' ' + key);
+	if (!conflict && cache && length(cache.next) > 3)
+		print('|', join(',', cache.next), '|', join(' ', cache.skip));
+	print('\n');
 }
 
 function require_space(volume, required) {
@@ -196,10 +291,8 @@ function require_space(volume, required) {
 	}
 }
 
-function same_entry(path, original) {
-	let current = lstat(path);
-	return original && current && current.type == original.type && current.inode == original.inode &&
-		current.dev.major == original.dev.major && current.dev.minor == original.dev.minor;
+function identity(st) {
+	return st.dev.major + ':' + st.dev.minor + ':' + st.inode;
 }
 
 function report_cleanup(file) {
@@ -242,12 +335,21 @@ function protect(dir, memory, from, fallback, required, block, live) {
 		skip = i + 1;
 		let name = FILES[i], file = dir + '/' + name;
 		if (volume == dir && log_stat(dir, name)) {
-			// The live watchdog runs independently of service transactions.
-			// A stop, reload or mount change invalidates its cleanup decision.
-			if (live && (!same_entry(live.proc, live.process) ||
-			    !same_entry(live.config, live.yaml) || !directory(dir) ||
-			    !same_entry(dir, original) || log_directory(live.work) != dir))
-				return 0;
+			if (live) {
+				// Only root can compare the final path with the jailed process's
+				// view. Ask for that comparison only when an unlink is needed.
+				let proof = dir + ' ' + identity(original) + ' ' +
+					identity(live.process) + ' ' + identity(live.yaml);
+				if (!live.proof) {
+					print(proof + '\n');
+					return 0;
+				}
+				if (live.proof != proof || !same_entry(live.proc, live.process) ||
+				    !directory(dir) || !same_entry(dir, original) ||
+				    readfile(live.config, 524289) != live.content ||
+				    !same_entry(live.config, live.yaml))
+					die('Live query log identity changed\n');
+			}
 			if (!unlink(file))
 				die('Unable to remove query log\n');
 			report_cleanup(file);
@@ -286,13 +388,20 @@ function main(mode, work, backing, arg) {
 		if (!match(backing || '', /^[1-9][0-9]*$/))
 			return;
 		let proc = '/proc/' + backing, config = work + '/AdGuardHome.yaml';
-		live = { work, proc, config, process: lstat(proc), yaml: lstat(config) };
+		live = { proc, config, process: lstat(proc), yaml: lstat(config), proof: arg };
 		if (!live.process || !live.yaml)
 			return;
 	}
-	let path = log_directory(work);
+	let path = log_directory(work, live);
 	let data = work + '/data';
 	let internal = path && (path == data || index(path, data + '/') == 0) && directory(path);
+	if (mode == 'stopped') {
+		// No process root is available for external directories. The caller
+		// authenticated the RAM bind pair before entering this mode.
+		if (internal)
+			protect(path, true, null, null, 0, 0);
+		return;
+	}
 	// For ambiguous or external log paths, budget every file under data
 	// as ordinary growth and never guess which files could be deleted.
 	let key = internal ? (path == data ? '.' : substr(path, length(data) + 1)) : '/';

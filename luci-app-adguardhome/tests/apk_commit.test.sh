@@ -44,6 +44,7 @@ config_load() { [ "$*" = adguardhome ] && [ "$APK_TEST_FAILURE" != config ]; }
 validate_loaded_merged_sections() { [ "$APK_TEST_FAILURE" != sections ]; }
 config_get_bool() { [ "$*" = 'service_enabled config enabled 0' ]; service_enabled="$TEST_ENABLED"; }
 official_running() { [ "$TEST_RUNNING" = 1 ]; }
+monitors_running() { [ "${TEST_MONITORS:-1}" = 1 ]; }
 ubus() { [ "$*" = '-S call service list {"name":"AdGuardHome"}' ]; printf '%s\n' "$TEST_COORDINATOR"; }
 jsonfilter() { [ "$*" = '-e @.AdGuardHome' ]; sed '/^$/d'; }
 TEST_COORDINATOR='{}'
@@ -114,6 +115,12 @@ for TEST_ENABLED in 0 1; do
 		assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable\nstop-wrapper:0\nmonitor')"
 	fi
 done
+
+TEST_ENABLED=1 TEST_RUNNING=1 TEST_MONITORS=0
+reset_events
+network_ready
+assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable\nmonitor')"
+TEST_MONITORS=1
 
 # A new pre-commit replaces interrupted state, without taking the service lock.
 TEST_ENABLED=1 TEST_RUNNING=1
@@ -261,10 +268,9 @@ assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 	done
 	reset_events
 	TEST_ENABLED=1 WRAPPER_BOOT=0 APK_TEST_FAILURE=disable
-	if start_service; then exit 1; fi
-	[ "$START_PREPARED:$START_DISABLED" = 0:0 ]
+	# An ordinary return still lets rc.common submit an empty instance map.
+	if (start_service || :); then exit 1; fi
 	assert_events 'official:disable'
-	if service_started; then exit 1; fi
 	! grep -qx orchestrate "$events" || exit 1
 	! grep -qx 'AdGuard Home coordinator started' "$logs" || exit 1
 
