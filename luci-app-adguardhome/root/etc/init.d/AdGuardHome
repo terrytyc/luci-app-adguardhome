@@ -257,6 +257,12 @@ run_locked_body() {
 	done
 	[ -n "$lock_fd" ] || exit 1
 	/usr/bin/flock -x "$lock_fd" || exit 1
+	# A queued start/reload may have passed the outer guard before an
+	# upgrade began. Still allow stop and explicit recovery while blocked.
+	case "$1" in
+		prepare_wrapper_locked|orchestrate_core_locked|reconcile_core_locked|monitor_interval_locked|settings_update_job_locked)
+			installation_complete || exit 1 ;;
+	esac
 	"$@"
 }
 
@@ -569,6 +575,14 @@ validate_dedicated_work_dir() {
 }
 
 check_work_dir() {
+	if [ "${2:-}" = handoff ]; then
+		read_settings light && [ "$MEMORY_ACTIVE" = 1 ] &&
+			[ "$service_enabled" = 1 ] && [ "$memory_requested" = 1 ] &&
+			[ "$MEMORY_BACKING_WORK_DIR" = "$persistent_work_dir" ] &&
+			[ ! -e "$MEMORY_RUNTIME_DIR/mount-mismatch" ] && [ ! -L "$MEMORY_RUNTIME_DIR/mount-mismatch" ] &&
+			validate_work_dir_mount_dependency "$persistent_work_dir"
+		return
+	fi
 	if [ "${2:-}" = volatile ]; then
 		# A missing external mount below /tmp is not a volatile installation.
 		validate_work_dir_mount_dependency "$1" &&
@@ -1402,6 +1416,50 @@ memory_finish_busy_copy() (
 		memory_bindings_valid "$1"
 )
 
+memory_busy_holders() {
+	# Best effort, only after the last EBUSY. Bind aliases share inodes
+	# but have different mount IDs. Never emit paths, argv or process names.
+	local path="$2" holders
+	[ "$1" != backing ] || path="$MEMORY_BACKING_DATA_MOUNT"
+	holders="$(run_bounded 3 1 /usr/bin/ucode -e '
+		import * as fs from "fs";
+		function mount_id(info) {
+			return match(fs.readfile(info, 256) || "", /\nmnt_id:\s*([0-9]+)/)?.[1];
+		}
+		function directory_id(path) {
+			let dir = fs.open(path, "r");
+			if (!dir) return null;
+			let id = mount_id("/proc/self/fdinfo/" + dir.fileno());
+			dir.close();
+			return id;
+		}
+		let wanted = directory_id(ARGV[0]), proc = fs.opendir("/proc");
+		if (!wanted || !proc) exit(1);
+		let found = [], pid, budget = 8192;
+		while (length(found) < 4 && budget > 0 && (pid = proc.read())) {
+			if (!match(pid, /^[0-9]+$/)) continue;
+			let base = "/proc/" + pid + "/";
+			budget--;
+			if (directory_id(base + "cwd") == wanted) {
+				push(found, "pid=" + pid + " cwd");
+				continue;
+			}
+			let fds = fs.opendir(base + "fdinfo"), fd;
+			while (fds && budget > 0 && (fd = fds.read())) {
+				if (!match(fd, /^[0-9]+$/)) continue;
+				budget--;
+				if (mount_id(base + "fdinfo/" + fd) == wanted) {
+					push(found, "pid=" + pid + " fd=" + fd);
+					break;
+				}
+			}
+			fds?.close();
+		}
+		print(join(", ", found));
+	' "$path" 2>/dev/null)" || holders=""
+	memory_stop_error "$1 mount busy after retries${holders:+ ($holders)}. Run cd / in affected shells and close open files"
+}
+
 memory_suspend_data_bindings() {
 	local backing="${1%/}" target stage message delay=1
 	[ -n "$backing" ] || return 1
@@ -1438,7 +1496,7 @@ memory_suspend_data_bindings() {
 			*) memory_stop_error "$stage cleanup failed"; return 1 ;;
 		esac
 		if [ "$delay" -gt 4 ]; then
-			memory_stop_error "$stage mount busy after retries"
+			memory_busy_holders "$stage" "$target"
 			return 1
 		fi
 		log_error "AdGuard Home RAM stop: $stage mount busy, retrying in ${delay}s"
@@ -1514,6 +1572,11 @@ memory_restore_data_bindings_after_suspend_failure() {
 		[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = \
 			"$MEMORY_STATE_MEMORY_DATA_DEVICE:$MEMORY_STATE_MEMORY_DATA_INODE" ] || return 1
 	else
+		# The alias can still point at the original disk inode after the
+		# exposed directory has been replaced. Never hide that change.
+		[ -d "$target" ] && [ ! -L "$target" ] &&
+			tree_is_mount_free "$target" &&
+			[ "$target" -ef "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
 		/bin/mount -o bind "$MEMORY_DATA_DIR" "$target" || return 1
 	fi
 	MEMORY_MOUNTS_SUSPENDED=0
@@ -1529,6 +1592,10 @@ memory_remove_incomplete_bindings() {
 		/bin/umount "$target" || return 1
 	fi
 	if path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT"; then
+		[ -d "$target" ] && [ ! -L "$target" ] &&
+			tree_is_mount_free "$target" &&
+			tree_has_no_nested_mounts "$MEMORY_BACKING_DATA_MOUNT" &&
+			[ "$target" -ef "$MEMORY_BACKING_DATA_MOUNT" ] || return 1
 		/bin/umount "$MEMORY_BACKING_DATA_MOUNT" || return 1
 	fi
 	if [ -e "$MEMORY_BACKING_DATA_MOUNT" ] || [ -L "$MEMORY_BACKING_DATA_MOUNT" ]; then
@@ -6516,7 +6583,7 @@ querylog_tmp_ready() (
 querylog_prepare_stop() {
 	# The last burst may have filled /tmp since the independent monitor ran.
 	# Free only verified logs before settings validation or the core's DB flush.
-	querylog_check_running live ||
+	querylog_check_running live before-stop ||
 		log_error "Live query log cleanup not authorized or failed before stop"
 	querylog_recover_stopped emergency ||
 		log_error "Unable to check stopped RAM query log space"
@@ -6593,6 +6660,9 @@ querylog_check_running() {
 			QUERYLOG_TICK_IDLE=1
 			return 0
 		fi
+		# No live cleanup is needed on an idempotent stop or repair.
+		# Stopped recovery still requires its own procd and UID checks.
+		[ "${2:-}" != before-stop ] || return 0
 		[ ! -e "${NORMALIZER_RUNTIME_DIR:-}/querylog-runtime" ] || return 1
 		return 0
 	fi
@@ -7792,6 +7862,14 @@ stop_wrapper_locked() {
 		[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped emergency ||
 			log_error "Unable to check RAM query log space after core shutdown"
 		[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_tmp_ready pair || return 1
+		if [ "${2:-}" = restart ] && [ "$MEMORY_STOP_COMMITTED" = 0 ] &&
+		   [ "$service_enabled" = 1 ] && [ "$memory_requested" = 1 ] &&
+		   [ "$MEMORY_BACKING_WORK_DIR" = "$persistent_work_dir" ]; then
+			# The same lock covers monitor replacement and the stopped
+			# checkpoint in orchestrate_core_locked. Keep both binds.
+			memory_bindings_valid "$MEMORY_BACKING_WORK_DIR"
+			return
+		fi
 		memory_deactivate_locked || return 1
 		[ -z "${NORMALIZER_RUNTIME_DIR:-}" ] || querylog_release_slot || true
 	fi
@@ -7800,7 +7878,7 @@ stop_wrapper_locked() {
 
 restart_wrapper_locked() {
 	local remaining=10 state
-	stop_wrapper_locked 0 || return 1
+	stop_wrapper_locked 0 restart || return 1
 	# Recreate the coordinator too: submitting an unchanged monitor definition
 	# preserves its PID. procd deletes the object only after that monitor exits.
 	state="$(ubus -S call service list '{"name":"AdGuardHome"}')" || return 1

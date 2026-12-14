@@ -165,6 +165,7 @@ function loadView(name, operation, ui, rpcHandlers = {}) {
 	loadedView.beforeUnloadListenerCount = () => getEventListeners(windowEvents, 'beforeunload').length;
 	loadedView.translatedMessages = translatedMessages;
 	loadedView.pageHideListenerCount = () => getEventListeners(windowEvents, 'pagehide').length;
+	loadedView.resizeListenerCount = () => getEventListeners(windowEvents, 'resize').length;
 	loadedView.dispatchWindowEvent = event => {
 		// Node 18 Event has a getter only, unlike browser BeforeUnloadEvent.
 		if (event.type === 'beforeunload')
@@ -914,19 +915,30 @@ async function testYamlEditing() {
 		'a queued editor redraw must not renumber an inactive page');
 
 	failRead = false;
+	let observers = 0;
+	view.browserWindow.ResizeObserver = class {
+		observe() { observers++; }
+		disconnect() { observers--; }
+	};
 	for (let i = 0; i < 32; i++) {
 		state.operation.createPageScope();
+		assert.equal(view.beforeUnloadListenerCount(), 0, 'switching to another view must release the old draft');
+		assert.equal(view.pageHideListenerCount(), 0);
+		assert.equal(view.resizeListenerCount(), 0);
+		assert.equal(view.pendingAnimationFrames(), 0);
+		assert.equal(observers, 0);
 		const leaveOldView = new Event('beforeunload', { cancelable: true });
 		view.dispatchWindowEvent(leaveOldView);
 		assert.equal(leaveOldView.defaultPrevented, false,
 			'a previous YAML draft must not warn after switching to another view');
 		view.render(await view.load());
-		assert.equal(view.pageHideListenerCount(), 1,
-			're-entering YAML must replace its previous pagehide listener');
+		assert.equal(view.resizeListenerCount(), 1);
+		assert.equal(observers, 1);
 		assert.equal(view.beforeUnloadListenerCount(), 0,
 			'a freshly loaded YAML view must have no old draft listener');
 		view.yamlEditor.value += '# draft\n';
-		view.updateDraftStatus();
+		view.yamlEditor.attrs.input();
+		assert.equal(view.pendingAnimationFrames(), 1);
 		assert.equal(view.beforeUnloadListenerCount(), 1);
 		const leaveDraft = new Event('beforeunload', { cancelable: true });
 		view.dispatchWindowEvent(leaveDraft);
@@ -935,6 +947,7 @@ async function testYamlEditing() {
 	}
 	state.dispatch('pagehide');
 	view.dispatchWindowEvent(new Event('pagehide'));
+	assert.equal(observers, 0);
 	assert.equal(view.pageHideListenerCount(), 0);
 	assert.equal(view.beforeUnloadListenerCount(), 0,
 		'leaving YAML must remove its current draft warning');
@@ -1088,7 +1101,7 @@ async function testYamlHighlightResume() {
 	input('x'.repeat(32769));
 	input('x'.repeat(32768));
 	assert.equal(timers.size, 1);
-	view.dispatchWindowEvent(new Event('pagehide'));
+	state.dispatch('pagehide');
 	assert.equal(timers.size, 0, 'leaving the view cancels the pending restore');
 }
 
@@ -1197,7 +1210,7 @@ async function testYamlTypography() {
 		assert.equal(view.yamlPlainText, true, mismatch);
 		assertYamlLineNumbers(view, 2);
 		assert.equal(probes, 0);
-		view.dispatchWindowEvent(new Event('pagehide'));
+		state.dispatch('pagehide');
 		assert.equal(getEventListeners(fonts, 'loadingdone').length, 0);
 	}
 }

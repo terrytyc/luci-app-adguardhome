@@ -515,6 +515,20 @@ official_delta_is_clean || {
 	echo "Commit or revert pending official adguardhome changes first." >&2
 	exit 1
 }
+ram_state=/tmp/luci-app-adguardhome-memory/state
+checkpoint=/var/run/luci-app-adguardhome-yaml/ram-checkpoint
+if [ -e "$ram_state" ] || [ -L "$ram_state" ] ||
+   [ -e "$checkpoint" ] || [ -L "$checkpoint" ]; then
+	# Never interpret an active generation as a fresh installation, even
+	# when extraction proceeded after a failed pre-upgrade.
+	root_private_directory "${checkpoint%/*}" && root_private_file "$checkpoint" &&
+		run_bounded 10 1 /etc/init.d/AdGuardHome check_work_dir "" handoff &&
+		cmp -s "$checkpoint" "$ram_state" &&
+		rm -f "$checkpoint" || {
+			echo "Cannot verify the AdGuard Home RAM checkpoint. Keep the router running and repair the package." >&2
+			exit 1
+		}
+fi
 if [ "$(uci -q get "$UCI_CONFIG.$LUCI_SECTION")" = luci ]; then
 	managed_config_is_valid || {
 		echo "The installed AdGuard Home configuration is invalid." >&2

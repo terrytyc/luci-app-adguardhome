@@ -37,7 +37,7 @@ function loadOverview() {
 			revision: 'a'.repeat(64),
 		}),
 	};
-	const scope = { attach: node => node };
+	const scope = { attach(node, cleanup) { this.dispose = cleanup; return node; } };
 	const operation = {
 		stylesheet: () => '/luci-static/resources/adguardhome/style.css?v=mock',
 		createPageScope: () => scope,
@@ -787,6 +787,9 @@ async function main() {
 	const beforeInactive = state.updates.length;
 	const pending = callback();
 	state.setActive(false);
+	state.view.pageScope.dispose();
+	assert.equal(state.polls.size, 0, 'leaving the page must remove the poll before the outstanding request resolves');
+	assert.equal(state.view.statusPollCallback, null);
 	resolveReply({ status: { running: true }, config: { dns_port: 53 } });
 	await pending;
 	assert.equal(state.updates.length, beforeInactive,

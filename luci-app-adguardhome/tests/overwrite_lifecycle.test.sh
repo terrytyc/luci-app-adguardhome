@@ -76,7 +76,7 @@ runtime_overwrite="$(printf '%s\n' "$overwrite_block" |
 (
 	eval "$(function_body "$init_file" run_bounded)"
 	eval "$(printf '%s\n' "$runtime_overwrite" | sed -n '/^coordinator_budget() {/,/^stop_coordinator() {/p' | sed '$d')"
-	eval "$(printf '%s\n' "$runtime_overwrite" | sed -n '/^stop_coordinator() {/,/^}/p')"
+	eval "$(printf '%s\n' "$runtime_overwrite" | sed -n '/^stop_coordinator() {/,/^cleanup_incomplete() {/p' | sed '$d')"
 	printf '#!/bin/sh\nsleep 12 &\nexit 0\n' >"$coordinator"
 	read -r begin ignore </proc/uptime
 	coordinator_start=$((${begin%%.*} - 179))

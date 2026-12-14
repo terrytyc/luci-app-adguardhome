@@ -44,9 +44,11 @@ return baseclass.extend({
 	createPageScope() {
 		this._installPageShowGuard();
 
-		if (this._activeScope != null) {
-			this._clearTimer();
-			this._generation++;
+		// Switching LuCI views in the same document never fires pagehide.
+		// Release the old view immediately, even if it is never rendered again.
+		if (this._pageHideGuard != null) {
+			window.removeEventListener('pagehide', this._pageHideGuard);
+			this._pageHideGuard();
 			if (this._modalVisible)
 				this._hide();
 		}
@@ -54,11 +56,13 @@ return baseclass.extend({
 		const generation = ++this._scopeGeneration;
 		let hidden = false;
 		let root = null;
+		let dispose = null;
 		let wasConnected = false;
 
 		const scope = {
-			attach(node) {
+			attach(node, cleanup) {
 				root = node;
+				dispose = cleanup;
 				return node;
 			},
 
@@ -77,15 +81,18 @@ return baseclass.extend({
 			},
 		};
 
-		// Same-document navigation does not fire pagehide for the previous view.
-		if (this._pageHideGuard != null)
-			window.removeEventListener('pagehide', this._pageHideGuard);
 		this._pageHideGuard = () => {
+			if (hidden)
+				return;
 			hidden = true;
+			root = null;
 			if (this._activeScope === scope) {
 				this._clearTimer();
 				this._generation++;
 			}
+			const cleanup = dispose;
+			dispose = null;
+			cleanup?.();
 		};
 		window.addEventListener('pagehide', this._pageHideGuard, { once: true });
 

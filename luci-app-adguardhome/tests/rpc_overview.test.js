@@ -55,6 +55,7 @@ const template = 'users:\n  - name: admin\n    password: template-hash\ndns:\n  
 const sandbox = {
 	running_log_batch: null, CORE_BINARY: '/usr/bin/AdGuardHome', version_cache: null,
 	active_reads: {}, MAX_READ_WAITERS: 16, overview_cache: null,
+	index: (value, text) => value.indexOf(text),
 	read_logs: () => {}, slice: (list, ...args) => list.slice(...args), join: (separator, arr) => arr.join(separator),
 	CONFIG_NAME: 'adguardhome', CONFIG_SECTION: 'config', LUCI_SECTION: 'luci',
 	CONFIG_FILENAME: 'AdGuardHome.yaml', SERVICE_NAME: 'adguardhome',
@@ -143,7 +144,7 @@ const sandbox = {
 		return {
 			fileno: () => 42,
 			read(limit) {
-				assert.equal(limit, 512 * 1024 + 1);
+				assert.equal(limit, metadata().size + 1, 'request one byte past the checked file size');
 				fixture.reads++;
 				if (fixture.throwRead)
 					throw new Error('read failed');
@@ -726,6 +727,12 @@ for (const failure of [ 'badInode', 'badDevice', 'badSize', 'fileCloseSucceeds' 
 }
 
 reset();
+fixture.yaml += '\0extra: data\n';
+assert.ok(sandbox.rpc.get_yaml.call().error, 'an editor cannot safely round-trip a NUL through ubus');
+assert.equal(sandbox.rpc.get_credentials.call().available, false);
+assert.equal(sandbox.overview().config.dns_port, null);
+
+reset();
 assert.equal(sandbox.rpc.get_overview.call().config.dns_port, 53335);
 assert.equal(fixture.hashes, 0, 'the overview RPC must use the hashless reader');
 const editor = sandbox.rpc.get_yaml.call();
@@ -787,7 +794,6 @@ reset();
 let pathReads = 0;
 let submissions = 0;
 sandbox.config_path = () => { pathReads++; return fixture.configFile; };
-sandbox.index = (value, text) => value.indexOf(text);
 sandbox.random_token = () => 'a'.repeat(32);
 sandbox.prepare_yaml_job = (token, expected, candidate, kind) => {
 	assert.equal(kind, 'yaml', 'editor and account jobs share the YAML status method');

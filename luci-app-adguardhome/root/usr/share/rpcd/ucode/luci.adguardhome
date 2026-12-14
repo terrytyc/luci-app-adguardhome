@@ -465,7 +465,9 @@ function read_yaml(configuration, include_hash) {
 		opened = type(descriptor) == 'int'
 			? stat(`/proc/self/fd/${descriptor}`)
 			: null;
-		content = file.read(MAX_CONFIG_LENGTH + 1);
+		// Ask for just one byte beyond the checked size to detect growth.
+		// Small files need no 512 KiB read request on every status poll.
+		content = file.read(before.size + 1);
 		digest = include_hash && type(content) == 'string' ? sha256(content) : null;
 		// Keep the descriptor open until the pathname has been checked again.
 		// This proves that the bytes read came from the same inode observed at
@@ -475,7 +477,8 @@ function read_yaml(configuration, include_hash) {
 			before.size == opened.size && before.size == after.size &&
 			type(content) == 'string' && length(content) > 0 &&
 			length(content) <= MAX_CONFIG_LENGTH &&
-			length(content) == opened.size && (!include_hash || !!digest);
+			length(content) == opened.size && index(content, "\u0000") < 0 &&
+			(!include_hash || !!digest);
 		if (!file.close())
 			valid = false;
 		file = null;
@@ -545,7 +548,7 @@ function read_template() {
 		opened = type(descriptor) == 'int'
 			? stat(`/proc/self/fd/${descriptor}`)
 			: null;
-		content = file.read(MAX_CONFIG_LENGTH + 1);
+		content = file.read(before.size + 1);
 		after = lstat(TEMPLATE_PATH);
 		valid = same_inode(before, opened) && same_inode(before, after) &&
 			opened.uid == 0 && opened.gid == 0 && opened.mode == 0o644 &&

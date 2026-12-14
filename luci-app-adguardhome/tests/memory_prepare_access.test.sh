@@ -63,6 +63,13 @@ test_mount() {
 run_bounded() {
 	local executable operation=""
 	shift 2
+	if [ "$1" = /usr/bin/ucode ]; then
+		[ -n "${UCODE:-}" ] || return 125
+		shift
+		"$runtime/lib/ld-musl-x86_64.so.1" --library-path "$runtime/lib" \
+			"$runtime/ucode" -L "$runtime/modules" "$@"
+		return
+	fi
 	if [ "$1" = /sbin/start-stop-daemon ]; then
 		shift
 		while [ "$1" != -x ]; do
@@ -377,6 +384,13 @@ for side in overlay backing; do
 			else
 				[ "$(cat "$test_tmp/waits")" = "$(printf '1\n2\n4')" ]
 				grep -Fq "$side mount busy after retries" "$test_tmp/diagnostic"
+				if [ -n "${UCODE:-}" ]; then
+					grep -Eq 'pid=[0-9]+ fd=173' "$test_tmp/diagnostic" || {
+						cat "$test_tmp/diagnostic" >&2
+						exit 1
+					}
+					if grep -Fq "$held" "$test_tmp/diagnostic"; then exit 1; fi
+				fi
 				exec 173<&-
 			fi
 			[ -f "$MEMORY_STATE_FILE" ] && [ ! -e "$MEMORY_STATE_FILE.retired" ] || exit 1
@@ -393,6 +407,59 @@ for side in overlay backing; do
 		[ "$(cat "$persistent_work_dir/data/saved")" = "$expected" ]
 	); done
 done
+
+# A private alias left before publication can only be removed if it still
+# refers to this workdir's disk data. A mount at the expected name is not
+# proof of ownership, even if both directories have the same permissions.
+(
+	set_fixture unpublished-foreign-alias
+	seed_data
+	memory_create_runtime_parent
+	mkdir -m 0700 "$MEMORY_BACKING_DATA_MOUNT" "$persistent_work_dir/other"
+	printf 'unrelated\n' >"$persistent_work_dir/other/value"
+	chown -R 853:853 "$persistent_work_dir/other"
+	/bin/mount -o bind "$persistent_work_dir/other" "$MEMORY_BACKING_DATA_MOUNT"
+	if memory_discard_incomplete_runtime_locked "$persistent_work_dir"; then
+		printf 'unpublished cleanup accepted a foreign backing mount\n' >&2
+		exit 1
+	fi
+	path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT"
+	[ "$MEMORY_BACKING_DATA_MOUNT" -ef "$persistent_work_dir/other" ]
+	[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/value")" = unrelated ]
+	/bin/umount "$MEMORY_BACKING_DATA_MOUNT"
+	/bin/mount -o bind "$persistent_work_dir/data" "$MEMORY_BACKING_DATA_MOUNT"
+	memory_discard_incomplete_runtime_locked "$persistent_work_dir"
+	[ ! -e "$MEMORY_RUNTIME_DIR" ]
+	[ "$(cat "$persistent_work_dir/data/saved")" = 'saved data' ]
+)
+
+# During rollback the alias may still be authentic, while the exposed disk
+# directory has been replaced. Never cover that replacement with the RAM bind.
+(
+	set_fixture restore-replaced-target
+	seed_data
+	memory_prepare_runtime_locked
+	/bin/umount "$persistent_work_dir/data"
+	mv "$persistent_work_dir/data" "$persistent_work_dir/original"
+	mkdir -m 0700 "$persistent_work_dir/data"
+	printf 'replacement\n' >"$persistent_work_dir/data/saved"
+	chown -R 853:853 "$persistent_work_dir/data"
+	if memory_restore_data_bindings_after_suspend_failure "$persistent_work_dir"; then
+		printf 'rollback covered a replacement disk directory\n' >&2
+		exit 1
+	fi
+	tree_is_mount_free "$persistent_work_dir/data"
+	path_is_exact_mountpoint "$MEMORY_BACKING_DATA_MOUNT"
+	[ "$MEMORY_BACKING_DATA_MOUNT" -ef "$persistent_work_dir/original" ]
+	[ "$(cat "$persistent_work_dir/data/saved")" = replacement ]
+	[ "$(cat "$MEMORY_BACKING_DATA_MOUNT/saved")" = 'saved data' ]
+	mv "$persistent_work_dir/data" "$persistent_work_dir/replacement"
+	mv "$persistent_work_dir/original" "$persistent_work_dir/data"
+	memory_restore_data_bindings_after_suspend_failure "$persistent_work_dir"
+	memory_state_load light
+	remove_prepared
+	[ "$(cat "$persistent_work_dir/replacement/saved")" = replacement ]
+)
 
 # If official path restoration cannot allocate scratch space, restore the
 # original pair without depending on a fresh scan or rewriting the record.

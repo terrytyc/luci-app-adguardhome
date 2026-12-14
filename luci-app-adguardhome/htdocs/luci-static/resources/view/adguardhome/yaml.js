@@ -246,7 +246,6 @@ return view.extend({
 		this.yamlHash = result.sha256;
 		this.yamlPath = result.path;
 		this.loadedYaml = result.content;
-		this.yamlPageHide?.();
 		this.operationBusy = false;
 		this.yamlMisaligned = false;
 		this.yamlStylesLoaded = false;
@@ -270,9 +269,8 @@ return view.extend({
 			event.returnValue = '';
 		};
 		this.yamlBeforeUnload = beforeUnload;
-		this.yamlPageHide = () => {
+		const dispose = () => {
 			window.removeEventListener('beforeunload', beforeUnload);
-			window.removeEventListener('pagehide', this.yamlPageHide);
 			window.removeEventListener('resize', checkLayout);
 			window.removeEventListener('orientationchange', checkLayout);
 			window.document?.fonts?.removeEventListener('loadingdone', checkLayout);
@@ -285,7 +283,6 @@ return view.extend({
 			}
 			this.cancelHighlightResume();
 		};
-		window.addEventListener('pagehide', this.yamlPageHide, { once: true });
 		window.addEventListener('resize', checkLayout);
 		window.addEventListener('orientationchange', checkLayout);
 		window.document?.fonts?.addEventListener('loadingdone', checkLayout);
@@ -416,7 +413,7 @@ return view.extend({
 				]),
 			]),
 		]);
-		return pageScope.attach(root);
+		return pageScope.attach(root, dispose);
 	},
 
 	async handleReload(discardDraft = false) {

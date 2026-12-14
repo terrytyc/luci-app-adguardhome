@@ -7,7 +7,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/run-bounded.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.6.2
+PKG_VERSION:=3.6.3
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -154,6 +154,8 @@ else
 	(umask 077; set -C; : >"$$install_marker") || exit 1
 fi
 trap - 0
+checkpoint="$$yaml_job_runtime/ram-checkpoint"
+rm -f "$$checkpoint" || exit 1
 
 $(AdGuardHome/UciPendingGuard)
 
@@ -243,19 +245,49 @@ coordinator_budget() {
 
 stop_coordinator() {
 	local details rc=0 adapter=""
+	ram_handoff=""
 	stop_reason=unknown
 	coordinator_budget || { stop_reason=timeout; return 1; }
 	# pre-upgrade runs BEFORE the new init script is installed. Keep the
-	# old service's own RAM layout and stop sequence, but override its
-	# racy timer inside rc.common for this invocation only. Never edit it.
+	# old service's stop sequence. Supply the fixed timer and a compatible
+	# RAM checkpoint inside rc.common for this invocation only. Never edit it.
 	if [ -f /etc/rc.common ] && grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome &&
-	   grep -q 'bounded_sleeper=' /etc/init.d/AdGuardHome; then
+	   { grep -q 'bounded_sleeper=' /etc/init.d/AdGuardHome ||
+	     { [ "$${PKG_UPGRADE:-}" = 1 ] && [ -f /tmp/luci-app-adguardhome-memory/state ]; }; }; then
 		stop_reason=adapter
 		adapter="$$(mktemp "$$yaml_job_runtime/.upgrade-stop.XXXXXX")" || return 1
 		if ! cat >"$$adapter" <<'AGH_UPGRADE_STOP'
+agh_receipt="$$initscript.ram"
 initscript=/etc/init.d/AdGuardHome
 . "$$initscript" || exit 125
 $(AdGuardHome/RunBounded)
+
+# Only hand off the exact v4 pair the old code has authenticated. Unsupported
+# coordinators and storage changes take their original full stop path.
+agh_same_ram() {
+	local header
+	[ "$${MEMORY_STATE_FILE:-}" = /tmp/luci-app-adguardhome-memory/state ] &&
+	[ "$${MEMORY_STATE_VALIDATED:-}" = 1 ] && [ "$${MEMORY_ACTIVE:-}" = 1 ] &&
+	[ "$${MEMORY_STOP_COMMITTED:-0}" = 0 ] &&
+	[ "$${service_enabled:-}" = 1 ] && [ "$${memory_requested:-}" = 1 ] &&
+	[ -n "$$persistent_work_dir" ] && [ "$$persistent_work_dir" = "$$MEMORY_BACKING_WORK_DIR" ] &&
+	[ "$$persistent_work_dir" = "$$MEMORY_STATE_PERSISTENT_WORK_DIR" ] &&
+	[ ! -e "$$MEMORY_RUNTIME_DIR/mount-mismatch" ] && [ ! -L "$$MEMORY_RUNTIME_DIR/mount-mismatch" ] &&
+	IFS= read -r header <"$$MEMORY_STATE_FILE" && [ "$$header" = version=4 ]
+}
+if [ "$${PKG_UPGRADE:-}" = 1 ] && [ -f /tmp/luci-app-adguardhome-memory/state ] &&
+   type memory_copy_stopped_data_locked >/dev/null 2>&1 &&
+   type memory_bindings_valid >/dev/null 2>&1 &&
+   (read_settings light && agh_same_ram); then
+	# Called under the integration lock, after DNS withdrawal and writer
+	# shutdown. A zero exit alone is never proof of a completed checkpoint.
+	memory_deactivate_locked() {
+		agh_same_ram && ! official_running && ! adguard_uid_process_exists &&
+			memory_copy_stopped_data_locked && agh_same_ram &&
+			memory_bindings_valid "$$MEMORY_BACKING_WORK_DIR" &&
+			(umask 077; set -C; cat "$$MEMORY_STATE_FILE" >"$$agh_receipt") || return 1
+	}
+fi
 AGH_UPGRADE_STOP
 		then
 			rm -f "$$adapter"
@@ -276,7 +308,15 @@ AGH_UPGRADE_STOP
 			"$$1" stop 2>&1 >/dev/null | { dd bs=512 count=8 2>/dev/null; cat >/dev/null; }
 		fi
 	' AGHStop /etc/init.d/AdGuardHome "$$adapter")" || rc=$$?
-	[ -z "$$adapter" ] || rm -f "$$adapter"
+	if [ -n "$$adapter" ]; then
+		rm -f "$$adapter" || return 1
+		if [ "$$rc" = 0 ] && [ -f "$$adapter.ram" ]; then
+			ram_handoff="$$adapter.ram"
+			trap 'rm -f "$$ram_handoff"' 0
+		else
+			rm -f "$$adapter.ram" || return 1
+		fi
+	fi
 	[ "$$rc" != 0 ] || return 0
 	case "$$rc:$$details" in
 		124:*) stop_reason=timeout ;;
@@ -315,6 +355,7 @@ services="$$(ubus -t 5 -S call service list | adguardhome_inventory services)" |
 }
 coordinator_retry=0
 coordinator_start=
+ram_handoff=
 cd / || exit 1
 if [ -e /etc/init.d/AdGuardHome ] || [ -L /etc/init.d/AdGuardHome ]; then
 	if [ -f /etc/init.d/AdGuardHome ] && [ ! -L /etc/init.d/AdGuardHome ] &&
@@ -398,10 +439,16 @@ if [ "$$coordinator_retry" = 1 ]; then
 	fi
 	stop_coordinator || cleanup_incomplete
 fi
-if [ -e /tmp/luci-app-adguardhome-memory/state ] ||
-   [ -L /tmp/luci-app-adguardhome-memory/state ] ||
-   [ -e /tmp/luci-app-adguardhome-memory/state.retired ] ||
-   [ -L /tmp/luci-app-adguardhome-memory/state.retired ]; then
+ram_state=/tmp/luci-app-adguardhome-memory/state
+if [ -e "$$ram_state.retired" ] || [ -L "$$ram_state.retired" ]; then
+	cleanup_incomplete
+fi
+if [ -n "$$ram_handoff" ]; then
+	root_private_file "$$ram_handoff" && root_private_file "$$ram_state" &&
+		cmp -s "$$ram_handoff" "$$ram_state" || cleanup_incomplete
+	# The new defaults script must independently validate and consume it.
+	mv "$$ram_handoff" "$$checkpoint" || exit 1
+elif [ -e "$$ram_state" ] || [ -L "$$ram_state" ]; then
 	echo "AdGuard Home RAM write-back is incomplete; memory data was kept." >&2
 	exit 1
 fi

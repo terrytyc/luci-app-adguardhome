@@ -541,9 +541,10 @@ return view.extend({
 		let statusRequestId = 0;
 		let statusPending = false;
 		const removeStatusPoll = () => {
-			poll.remove(statusPollCallback);
-			if (this.statusPollCallback === statusPollCallback)
+			if (this.statusPollCallback === statusPollCallback) {
+				poll.remove(statusPollCallback);
 				this.statusPollCallback = null;
+			}
 		};
 		const statusPollCallback = async (force = false) => {
 			if (!operation.isPageActive(pageScope)) {
@@ -603,7 +604,7 @@ return view.extend({
 			rendered,
 			E('p', { class: 'adguardhome-version adguardhome-help' }, [
 				`${_('Plugin version')}: ${versions.plugin} · ${_('Core version')}: ${versions.core}` ]),
-		]));
+		]), removeStatusPoll);
 	},
 
 	addSettingsSection(map) {
