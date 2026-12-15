@@ -387,3 +387,36 @@ healthy=$(ubus -S call luci.adguardhome get_overview '{"poll":true}')
 	[ -z "$(jsonfilter -s "$healthy" -e '@.status.monitor_unavailable' || :)" ] ||
 	fail 'Stale monitor warning after recovery'
 check_route recovered-monitor "$direct" "$standalone"
+
+# After the final force-apply notification settles, change the policy between
+# the installed worker's UCI snapshot and the last committed owner check.
+sleep 2
+case "$app" in
+	passwall) mode_key=direct_dns_mode ;;
+	passwall2) mode_key=direct_dns_protocol ;;
+esac
+calls=$(wc -l </tmp/pw.calls)
+cp "$pw/var" /tmp/before-edit
+sed 's/127\.0\.0\.1#53335/127.0.0.3#53/g' /tmp/before-edit >"$pw/var"
+(
+	set +e
+	set -- '' 53335
+	sleep() { :; }
+	uci() {
+		local rc=0
+		/sbin/uci "$@" || rc=$?
+		case "$*" in
+			*managed_dnsmasq_upstream)
+				/sbin/uci set "$app.@global[0].$mode_key=udp" &&
+					/sbin/uci commit "$app" || return 2 ;;
+		esac
+		return "$rc"
+	}
+	. /usr/share/luci-app-adguardhome/passwall.sh
+)
+[ "$(uci -q get "$app.@global[0].$mode_key")" = udp ] || fail 'Missing concurrent manual DNS edit'
+[ "$(wc -l </tmp/pw.calls)" = "$calls" ] || fail 'Restarted after manual DNS selection'
+mv /tmp/before-edit "$pw/var"
+uci delete "$app.@global[0].$mode_key"
+uci commit "$app"
+check_route concurrent-edit "$direct" "$standalone"

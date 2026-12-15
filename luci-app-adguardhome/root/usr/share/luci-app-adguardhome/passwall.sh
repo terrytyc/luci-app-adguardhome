@@ -11,12 +11,15 @@ read_direct() {
 	direct=""
 	[ -f "$cache" ] && [ ! -L "$cache" ] || return 1
 	# These runtime files contain shell assignments. Never source or eval them.
-	while IFS= read -r line || [ -n "$line" ]; do
-		case "$line" in
-			"ENABLED_DEFAULT_ACL='1'"|'ENABLED_DEFAULT_ACL="1"') active=1 ;;
-			"$key="*) direct="${line#*=}" ;;
-		esac
-	done <"$cache"
+	{
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+				"ENABLED_DEFAULT_ACL='1'"|'ENABLED_DEFAULT_ACL="1"') active=1 ;;
+				"$key="*) direct="${line#*=}" ;;
+			esac
+		done
+		[ "$cache" -ef /proc/self/fd/0 ] || return 1
+	} <"$cache" || return 1
 	case "$direct" in
 		\'*\') direct="${direct#\'}"; direct="${direct%\'}" ;;
 		\"*\") direct="${direct#\"}"; direct="${direct%\"}" ;;
@@ -58,9 +61,13 @@ needs_refresh() {
 	# A UCI commit replaces the file. Pin both inodes across the reads so
 	# a late commit (including an equal-size edit) invalidates the decision.
 	# These are read-only descriptors, not locks. Close them before restart.
-	[ -f "/etc/config/$pw" ] && [ -f /etc/config/dhcp ] || return 1
+	[ -f "/etc/config/$pw" ] && [ -f /etc/config/dhcp ] || return 2
 	{
 		config_allows_refresh || result=$?
+		# Stop or replacement can remove the runtime cache during UCI reads.
+		if [ "$result" = 0 ]; then
+			read_direct && stale_direct || return 1
+		fi
 		[ "/etc/config/$pw" -ef /proc/self/fd/5 ] &&
 			[ /etc/config/dhcp -ef /proc/self/fd/6 ] &&
 			[ ! -s "/tmp/.uci/$pw" ] && [ ! -s /tmp/.uci/dhcp ] || return 2
@@ -69,13 +76,28 @@ needs_refresh() {
 }
 
 config_allows_refresh() {
-	local mode owner changes package
+	local allowed owner changes package
 	# The helper can commit both packages while regenerating the resolver.
 	# Leave edits in other, unrelated UCI packages alone.
 	for package in "$pw" dhcp; do
 		changes="$(uci -q changes "$package")" && [ -z "$changes" ] || return 2
 	done
-	owner="$(uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner')" || owner=""
+	# Read the optional settings and the owner from successfully loaded
+	# packages. Never treat a read failure as auto mode or a withdrawal.
+	allowed="$(/usr/bin/ucode -e '
+		import { cursor } from "uci";
+		let u = cursor(), app = ARGV[0], section = "@global[0]";
+		if (!u.load(app) || !u.load("dhcp")) exit(2);
+		let mode = u.get(app, section, ARGV[1]);
+		if (u.get(app, section, "enabled") !== "1" ||
+		    (mode !== null && mode !== "" && mode !== "auto") ||
+		    (app == "passwall" && (u.get(app, section, "dns_shunt") ?? "dnsmasq") !== "dnsmasq"))
+			exit(0);
+		let owner = u.get("dhcp", "@dnsmasq[0]", "luci_adguardhome_owner") ?? "";
+		if (type(owner) != "string") exit(2);
+		print("auto:", owner);
+	' "$pw" "$option")" || return 2
+	case "$allowed" in auto:*) owner="${allowed#auto:}" ;; *) return 1 ;; esac
 	if [ -n "$owner" ]; then
 		# Absolute tuples see committed state even if LuCI is editing AGH.
 		[ -n "$new" ] && [ "$owner" = "$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_owner)" ] &&
@@ -86,14 +108,6 @@ config_allows_refresh() {
 		target=""
 		stale_direct || return 1
 	fi
-	[ "$(uci -q get "$pw.@global[0].enabled")" = 1 ] || return 1
-	mode="$(uci -q get "$pw.@global[0].$option")" || mode=auto
-	[ "${mode:-auto}" = auto ] || return 1
-	if [ "$pw" = passwall ]; then
-		mode="$(uci -q get "$pw.@global[0].dns_shunt")" || mode=dnsmasq
-		[ "$mode" = dnsmasq ] || return 1
-	fi
-	return 0
 }
 
 sync_direct() {
@@ -122,8 +136,6 @@ sync_direct() {
 			2) continue ;;
 			3) return 1 ;;
 		esac
-		# A manual stop may have completed during the UCI reads.
-		read_direct && stale_direct || return 0
 		attempts=$((attempts + 1))
 		"$service" restart 7>&- || rc=$?
 		logger -t AdGuardHome "Requested $pw restart after the automatic direct DNS upstream changed"

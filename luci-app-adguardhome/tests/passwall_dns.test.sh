@@ -41,6 +41,24 @@ late_edit() {
 	mv "$box/replacement" "$box/etc/config/$package"
 	: >"$box/edited"
 }
+# The installed-package scenario exercises the real ucode decision.
+ucode() {
+	case "$3:$4" in
+		passwall:direct_dns_mode|passwall2:direct_dns_protocol) ;;
+		*) return 2 ;;
+	esac
+	case "$scenario" in
+		disabled|manual|smartdns) return 0 ;;
+		disable) [ ! -s "$box/events" ] || return 0 ;;
+		late_disable|late_manual) [ ! -f "$box/edited" ] || return 0 ;;
+		read_failed) echo auto:; return 2 ;;
+		stop_during_check) rm -f "$box/tmp/etc/$app/var" ;;
+		superseded) if [ -s "$box/events" ]; then echo auto:other; return; fi ;;
+		replaced) echo auto:other; return ;;
+	esac
+	late_edit
+	echo "auto:${target_port:+token}"
+}
 uci() {
 	[ "$1" != -q ] || shift
 	case "$1:${2:-}" in
@@ -49,26 +67,13 @@ uci() {
 			case "$scenario:$2" in
 				pending:dhcp|pending_pw:passwall|pending_pw:passwall2) echo "$2.pending=1" ;;
 			esac ;;
-		get:*.enabled)
-			if [ "$scenario" = late_disable ] && [ -f "$box/edited" ]; then echo 0; return; fi
-			if [ "$scenario" = disabled ] || { [ "$scenario" = disable ] && [ -s "$box/events" ]; }; then echo 0; else echo 1; fi ;;
-		get:passwall.*.direct_dns_mode|get:passwall2.*.direct_dns_protocol)
-			if [ "$scenario" = late_manual ] && [ -f "$box/edited" ]; then echo udp; return; fi
-			if [ "$app" = passwall2 ]; then late_edit; fi
-			[ "$scenario" = manual ] || return 1
-			echo udp ;;
-		get:*.dns_shunt) late_edit; if [ "$scenario" = smartdns ]; then echo smartdns; else echo dnsmasq; fi ;;
-		get:*.luci_adguardhome_owner)
-			if [ "$scenario" = stop_during_check ]; then rm -f "$box/tmp/etc/$app/var"; fi
-			if [ "$scenario" = superseded ] && [ -s "$box/events" ]; then echo other; return; fi
-			if [ "$scenario" = replaced ]; then echo other; elif [ -n "$target_port" ]; then echo token; fi ;;
 		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_owner) [ -n "$target_port" ] && echo token ;;
 		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_upstream) [ -n "$target_port" ] && echo "$target_port" ;;
 		*) return 1 ;;
 	esac
 }
 MOCK
-sed -e "s|/tmp/etc/|$box/tmp/etc/|g" -e "s|/etc/init.d/|$box/etc/init.d/|g" \
+sed -e 's|/usr/bin/ucode|ucode|g' -e "s|/tmp/etc/|$box/tmp/etc/|g" -e "s|/etc/init.d/|$box/etc/init.d/|g" \
 	-e "s|/etc/config/|$box/etc/config/|g" -e "s|/tmp/\\.uci/|$box/tmp/.uci/|g" \
 	-e "s|/var/run/luci-app-adguardhome-yaml/|$box/|g" \
 	-e "s|/var/run/luci-app-adguardhome/|$box/|g" \
@@ -149,13 +154,13 @@ check() {
 	fi
 	case "$scenario" in
 		failed|noop|mixed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15')" ] ;;
-		locked|pending|pending_pw|edit|late_pending|late_dhcp_pending) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15\n30\n60\n120\n240')" ] ;;
+		locked|pending|pending_pw|edit|late_pending|late_dhcp_pending|read_failed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15\n30\n60\n120\n240')" ] ;;
 		transient|late_cache|stale_cache|missing|disable|stopped|superseded|late_disable|late_manual|late_commit|late_dhcp)
 			[ "$(cat "$box/delays")" = "$(printf '1\n5')" ] ;;
 		failed_fresh) grep -q 'restart returned 1' "$box/log"; [ "$(cat "$box/delays")" = 1 ] ;;
 	esac
 	case "$scenario" in
-		pending|pending_pw|missing|stopped|locked|edit|failed|noop|mixed|late_pending|late_dhcp_pending) grep -q 'automatic refresh failed' "$box/log" ;;
+		pending|pending_pw|missing|stopped|locked|edit|failed|noop|mixed|late_pending|late_dhcp_pending|read_failed) grep -q 'automatic refresh failed' "$box/log" ;;
 		*) if grep -q 'automatic refresh failed' "$box/log"; then exit 1; fi ;;
 	esac
 }
@@ -174,6 +179,7 @@ for app in passwall passwall2; do
 	check matched '' 53335 "$agh"
 	check unrelated 53335 '' "$isp"
 	check disabled '' 53335 "$isp"
+	check read_failed '' 53335 "$isp"
 	check manual '' 53335 "$isp"
 	check pending '' 53335 "$isp"
 	check pending_pw 53335 '' "$agh"
