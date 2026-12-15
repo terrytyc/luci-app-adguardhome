@@ -132,6 +132,10 @@ view=$(jsonfilter -i /usr/share/luci/menu.d/luci-app-adguardhome.json \
 	-e '@["admin/services/adguardhome/log"].action.path')
 [ "$view" = "adguardhome/log_${version//./_}" ] &&
 	[ -s "/www/luci-static/resources/view/$view.js" ] || fail 'Missing versioned log view'
+view=$(jsonfilter -i /usr/share/luci/menu.d/luci-app-adguardhome.json \
+	-e '@["admin/services/adguardhome/yaml"].action.path')
+[ "$view" = "adguardhome/yaml_${version//./_}" ] &&
+	[ -s "/www/luci-static/resources/view/$view.js" ] || fail 'Missing versioned YAML view'
 echo "ok - target package solver and install hooks loaded release $version"
 if [ -f /test/scenario ]; then
 	. /test/scenario

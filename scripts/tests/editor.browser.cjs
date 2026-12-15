@@ -13,6 +13,12 @@ const playwright = require('playwright');
 
 const resources = path.resolve(__dirname, '../../luci-app-adguardhome/htdocs/luci-static/resources');
 const read = filename => fs.readFileSync(filename, 'utf8');
+function readPackagedEditor(root) {
+	const dir = path.join(root, 'view/adguardhome');
+	const views = fs.readdirSync(dir).filter(name => /^yaml(?:_\d+_\d+_\d+)?\.js$/.test(name));
+	assert.equal(views.length, 1, 'Expected a single packaged editor');
+	return read(path.join(dir, views[0]));
+}
 const sources = {
 	view: read(path.join(resources, 'view/adguardhome/yaml.js')),
 	operation: read(path.join(resources, 'adguardhome/operation.js')),
@@ -82,7 +88,7 @@ async function mount(page, stylesheet, label) {
 		await window.frame();
 		await window.frame();
 	}, label === 'apk' && process.env.AGH_APK_RESOURCES ? {
-		view: read(path.join(process.env.AGH_APK_RESOURCES, 'view/adguardhome/yaml.js')),
+		view: readPackagedEditor(process.env.AGH_APK_RESOURCES),
 		operation: read(path.join(process.env.AGH_APK_RESOURCES, 'adguardhome/operation.js')),
 	} : sources);
 	assert.deepEqual(requests, [ '?v=' + version ]);

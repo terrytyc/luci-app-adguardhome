@@ -287,6 +287,7 @@ return view.extend({
 		};
 		this.yamlBeforeUnload = beforeUnload;
 		const dispose = () => {
+			this.dismissYamlConfirmation?.();
 			window.removeEventListener('beforeunload', beforeUnload);
 			window.removeEventListener('resize', checkLayout);
 			window.removeEventListener('orientationchange', checkLayout);
@@ -325,7 +326,12 @@ return view.extend({
 			autocorrect: 'off',
 			wrap: 'off',
 			readonly: result.error || !result.sha256 || !L.hasViewPermission() ? 'readonly' : null,
-			input: () => this.scheduleYamlEditorRefresh(),
+			input: () => {
+				if (!operation.isPageActive(pageScope))
+					return;
+				this.dismissYamlConfirmation?.();
+				this.scheduleYamlEditorRefresh();
+			},
 			compositionstart: () => {
 				this.yamlComposing = true;
 				this.cancelHighlightResume();
@@ -437,22 +443,41 @@ return view.extend({
 		return pageScope.attach(root, dispose);
 	},
 
+	confirmYaml(title, text, label, action, style = 'action') {
+		const scope = this.pageScope;
+		// Only the current prompt may act on this draft or close a modal.
+		// Input and navigation revoke it without retaining a copy of the YAML.
+		const dismiss = () => {
+			if (this.dismissYamlConfirmation !== dismiss)
+				return false;
+			this.dismissYamlConfirmation = null;
+			if (accept.isConnected === false)
+				return false;
+			ui.hideModal();
+			return operation.isPageActive(scope);
+		};
+		const accept = E('button', {
+			class: 'cbi-button cbi-button-' + style, type: 'button',
+			click: () => { if (dismiss()) return action(); },
+		}, label);
+		this.dismissYamlConfirmation = dismiss;
+		ui.showModal(title, [
+			E('p', {}, text),
+			E('div', { class: 'right' }, [
+				E('button', { class: 'cbi-button', type: 'button', click: dismiss }, _('Cancel')),
+				' ', accept,
+			]),
+		]);
+	},
+
 	async handleReload(discardDraft = false) {
 		const scope = this.pageScope;
 		if (this.operationBusy || !operation.isPageActive(scope))
 			return;
 		if (discardDraft !== true && this.hasDraft()) {
-			ui.showModal(_('Discard unsaved changes?'), [
-				E('p', {}, _('Reloading from disk will replace your unsaved editor text.')),
-				E('div', { class: 'right' }, [
-					E('button', { class: 'cbi-button', type: 'button', click: ui.hideModal }, _('Cancel')),
-					' ',
-					E('button', {
-						class: 'cbi-button cbi-button-action', type: 'button',
-						click: () => { ui.hideModal(); return this.handleReload(true); },
-					}, _('Reload from disk')),
-				]),
-			]);
+			this.confirmYaml(_('Discard unsaved changes?'),
+				_('Reloading from disk will replace your unsaved editor text.'),
+				_('Reload from disk'), () => this.handleReload(true));
 			return;
 		}
 		this.setBusy(true);
@@ -742,6 +767,8 @@ return view.extend({
 	},
 
 	setBusy(busy) {
+		if (busy)
+			this.dismissYamlConfirmation?.();
 		this.operationBusy = busy === true;
 		this.yamlEditor.readOnly = this.operationBusy || !this.yamlHash || !L.hasViewPermission();
 		this.reloadButton.disabled = this.operationBusy;
@@ -752,25 +779,9 @@ return view.extend({
 	handleSaveClick() {
 		if (!this.yamlHash || this.operationBusy || !operation.isPageActive(this.pageScope) || !L.hasViewPermission())
 			return;
-		ui.showModal(_('Save YAML Configuration'), [
-			E('p', {}, _('The configuration will be validated and applied atomically. A running service will restart; a disabled service will remain stopped. Continue?')),
-			E('div', { class: 'right' }, [
-				E('button', {
-					class: 'cbi-button',
-					type: 'button',
-					click: ui.hideModal,
-				}, _('Cancel')),
-				' ',
-				E('button', {
-					class: 'cbi-button cbi-button-positive',
-					type: 'button',
-					click: ui.createHandlerFn(this, async () => {
-						ui.hideModal();
-						await this.saveYaml();
-					}),
-				}, _('Validate, Save & Apply')),
-			]),
-		]);
+		this.confirmYaml(_('Save YAML Configuration'),
+			_('The configuration will be validated and applied atomically. A running service will restart; a disabled service will remain stopped. Continue?'),
+			_('Validate, Save & Apply'), () => this.saveYaml(), 'positive');
 	},
 
 	async saveYaml() {
@@ -853,17 +864,9 @@ return view.extend({
 		if (!this.yamlHash || this.operationBusy || !operation.isPageActive(scope) || !L.hasViewPermission())
 			return;
 		if (discardDraft !== true && this.hasDraft()) {
-			ui.showModal(_('Discard unsaved changes?'), [
-				E('p', {}, _('Loading the template will replace your unsaved editor text.')),
-				E('div', { class: 'right' }, [
-					E('button', { class: 'cbi-button', type: 'button', click: ui.hideModal }, _('Cancel')),
-					' ',
-					E('button', {
-						class: 'cbi-button cbi-button-action', type: 'button',
-						click: () => { ui.hideModal(); return this.resetYaml(true); },
-					}, _('Load Template')),
-				]),
-			]);
+			this.confirmYaml(_('Discard unsaved changes?'),
+				_('Loading the template will replace your unsaved editor text.'),
+				_('Load Template'), () => this.resetYaml(true));
 			return;
 		}
 
