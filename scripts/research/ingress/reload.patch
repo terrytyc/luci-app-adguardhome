@@ -1,0 +1,39 @@
+--- a/src/dnsmasq.h
++++ b/src/dnsmasq.h
+@@ -1884,0 +1885 @@
++int lab_receiver(struct dns_header *header, size_t plen, struct server *target);
+--- a/src/edns0.c
++++ b/src/edns0.c
+@@ -400,3 +400,2 @@
+-/* Offline experiment only. No DNS server changes while queries are in flight.
+-   Require one dedicated endpoint, never a mixed pool or arbitrary loopback. */
+-static int lab_receiver(struct dns_header *header, size_t plen)
++/* Offline only. Compare the selected server with the current route too. */
++int lab_receiver(struct dns_header *header, size_t plen, struct server *target)
+@@ -412 +411 @@
+-  return !(s->flags & (SERV_LITERAL_ADDRESS | SERV_USE_RESOLV)) &&
++  return (!target || target == s) && !(s->flags & (SERV_LITERAL_ADDRESS | SERV_USE_RESOLV)) &&
+@@ -429 +428 @@
+-  if (option_bool(OPT_CLIENT_SUBNET) && option_bool(OPT_STRIP_ECS) && lab_receiver(header, plen))
++  if (option_bool(OPT_CLIENT_SUBNET) && option_bool(OPT_STRIP_ECS) && lab_receiver(header, plen, NULL))
+--- a/src/forward.c
++++ b/src/forward.c
+@@ -518,0 +519,13 @@
++  /* Offline UDP experiment: a saved packet may outlive its original route.
++     Recheck the selected group before sending, even on a fast retry. */
++  if ((forward->flags & FREC_NO_CACHE) && option_bool(OPT_CLIENT_SUBNET) && option_bool(OPT_STRIP_ECS) &&
++      (last != first + 1 || !lab_receiver(header, plen, daemon->serverarray[start])))
++    {
++      unsigned char *opt;
++      plen = add_pseudoheader(header, plen, (unsigned char *)header + daemon->edns_pktsz,
++                              EDNS0_OPTION_CLIENT_SUBNET, NULL, 0, 0, 2);
++      opt = find_pseudoheader(header, plen, NULL, NULL, NULL, NULL);
++      if (opt && !check_source(header, plen, opt, NULL))
++        goto send_failed;
++    }
++
+@@ -551 +564 @@
+-	      daemon->srv_save = srv;
++	      daemon->srv_save = (forward->flags & FREC_NO_CACHE) ? NULL : srv;
+@@ -586,0 +600 @@
++ send_failed:

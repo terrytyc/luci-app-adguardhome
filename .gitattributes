@@ -6,6 +6,7 @@
 *.json text eol=lf
 *.po text eol=lf
 *.sh text eol=lf
+scripts/research/** text eol=lf
 *.mk text eol=lf
 *.awk text eol=lf
 *.yaml text eol=lf

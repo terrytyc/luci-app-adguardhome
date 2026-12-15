@@ -1,0 +1,60 @@
+--- a/src/forward.c
++++ b/src/forward.c
+@@ -20 +20 @@
+-static struct frec *lookup_frec(char *target, int class, int rrtype, int id, int flags, int flagmask);
++static struct frec *lookup_frec(char *target, int class, int rrtype, int id, int flags, int flagmask, const union mysockaddr *client);
+@@ -187,2 +187 @@
+-     Similarly FREC_NO_CACHE is never set in flags, so a query which is
+-     contigent on a particular source address EDNS0 option will never be matched. */
++     FREC_NO_CACHE can be set on BOTH sides. Compare the actual client too. */
+@@ -197 +196,2 @@
+-					     FREC_HAS_PHEADER | FREC_DNSKEY_QUERY | FREC_DS_QUERY | FREC_NO_CACHE)))
++					     FREC_HAS_PHEADER | FREC_DNSKEY_QUERY | FREC_DS_QUERY | FREC_NO_CACHE,
++					     (fwd_flags & FREC_NO_CACHE) ? udpaddr : NULL)))
+@@ -978 +978 @@
+-	  if ((old = lookup_frec(daemon->keyname, forward->class, -1, -1, flags, flags)))
++	  if ((old = lookup_frec(daemon->keyname, forward->class, -1, -1, flags, flags, NULL)))
+@@ -1168 +1168 @@
+-  if (!(forward = lookup_frec(daemon->namebuff, class, rrtype, ntohs(header->id), FREC_ANSWER, 0)))
++  if (!(forward = lookup_frec(daemon->namebuff, class, rrtype, ntohs(header->id), FREC_ANSWER, 0, NULL)))
+@@ -3197 +3197,13 @@
+-static struct frec *lookup_frec(char *target, int class, int rrtype, int id, int flags, int flagmask)
++/* Keep retransmissions from different source ports on the same client together. */
++static int same_client(const union mysockaddr *a, const union mysockaddr *b)
++{
++  if (a->sa.sa_family != b->sa.sa_family)
++    return 0;
++  if (a->sa.sa_family == AF_INET)
++    return a->in.sin_addr.s_addr == b->in.sin_addr.s_addr;
++  return a->sa.sa_family == AF_INET6 &&
++    a->in6.sin6_scope_id == b->in6.sin6_scope_id &&
++    IN6_ARE_ADDR_EQUAL(&a->in6.sin6_addr, &b->in6.sin6_addr);
++}
++
++static struct frec *lookup_frec(char *target, int class, int rrtype, int id, int flags, int flagmask, const union mysockaddr *client)
+@@ -3214,0 +3227 @@
++	(!client || same_client(&f->frec_src.source, client)) &&
+--- a/src/edns0.c
++++ b/src/edns0.c
+@@ -399,0 +400,18 @@
++/* Offline experiment only. No DNS server changes while queries are in flight.
++   Require one dedicated endpoint, never a mixed pool or arbitrary loopback. */
++static int lab_receiver(struct dns_header *header, size_t plen)
++{
++  int first, last;
++  struct server *s;
++  unsigned int flags = extract_request(header, plen, daemon->namebuff, NULL);
++
++  if (!flags || !lookup_domain(daemon->namebuff, flags, &first, &last) || last != first + 1)
++    return 0;
++
++  s = daemon->serverarray[first];
++  return !(s->flags & (SERV_LITERAL_ADDRESS | SERV_USE_RESOLV)) &&
++    s->addr.sa.sa_family == AF_INET &&
++    s->addr.in.sin_addr.s_addr == htonl(INADDR_LOOPBACK) &&
++    s->addr.in.sin_port == htons(15331);
++}
++
+@@ -411 +429 @@
+-  if (option_bool(OPT_CLIENT_SUBNET))
++  if (option_bool(OPT_CLIENT_SUBNET) && option_bool(OPT_STRIP_ECS) && lab_receiver(header, plen))

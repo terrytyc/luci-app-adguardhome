@@ -1,0 +1,65 @@
+# Only for the private chroot created by run.sh.
+schema_version: 35
+http:
+  address: 127.0.0.1:18300
+  doh:
+    insecure_enabled: false
+    routes:
+      - POST /dns-query
+users: []
+dns:
+  bind_hosts:
+    - 127.0.0.1
+  port: 15335
+  anonymize_client_ip: false
+  ratelimit: 0
+  trusted_proxies:
+    - 127.0.0.9/32
+  upstream_dns:
+    - 127.0.0.1:15336
+  bootstrap_dns:
+    - 127.0.0.1
+  fallback_dns: []
+  edns_client_subnet:
+    enabled: false
+  cache_enabled: true
+  use_private_ptr_resolvers: false
+  hostsfile_enabled: false
+  upstream_timeout: 4s
+tls:
+  enabled: true
+  port_https: 18443
+  port_dns_over_tls: 0
+  port_dns_over_quic: 0
+  server_name: doh.test
+  certificate_path: /cert.pem
+  private_key_path: /key.pem
+querylog:
+  enabled: true
+  interval: 7d
+  size_memory: 100
+  file_enabled: true
+statistics:
+  interval: 1d
+  enabled: true
+filters: []
+whitelist_filters: []
+user_rules:
+  - '||policy.test^$client=192.0.2.11'
+filtering:
+  protection_enabled: true
+  filtering_enabled: true
+  blocking_mode: null_ip
+clients:
+  runtime_sources:
+    whois: false
+    arp: false
+    rdns: false
+    dhcp: false
+    hosts: false
+  persistent: []
+dhcp:
+  enabled: false
+log:
+  enabled: true
+  verbose: false
