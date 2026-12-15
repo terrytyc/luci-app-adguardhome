@@ -91,3 +91,21 @@ for app in passwall passwall2; do
 	exec 7>&-
 done
 echo 'ok - PassWall locks preserve withdrawal, staged RAM state and both dnsmasq repair paths'
+
+# Force Apply deletes the current procd instance under this lock. Neither
+# monitor command may queue a job which could outlive that instance.
+exec 7>"$INTEGRATION_LOCK"
+flock -x 7
+# A regression must fail the test instead of hanging the entire runner.
+(sleep 2; flock -u 7) &
+release=$!
+for job in monitor_interval_locked memory_writeback_locked_command; do
+	rc=0
+	run_locked "$job" || rc=$?
+	[ "$rc" = 75 ] || exit 1
+done
+wait "$release"
+exec 7>&-
+mode=shared
+[ "$(run_locked monitor_interval_locked)" = 13 ]
+echo 'ok - monitor cannot block its own replacement behind an integration lock'

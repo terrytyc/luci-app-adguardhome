@@ -256,7 +256,13 @@ run_locked_body() {
 		break
 	done
 	[ -n "$lock_fd" ] || exit 1
-	/usr/bin/flock -x "$lock_fd" || exit 1
+	# A forced Apply can wait for this monitor to exit while holding the
+	# integration lock. Never queue an uncancellable transaction behind it.
+	case "${action:-}:$1" in
+		monitor:monitor_interval_locked|monitor:memory_writeback_locked_command)
+			/usr/bin/flock -x -n -E 75 "$lock_fd" || exit $? ;;
+		*) /usr/bin/flock -x "$lock_fd" || exit 1 ;;
+	esac
 	# A queued start/reload may have passed the outer guard before an
 	# upgrade began. Still allow stop and explicit recovery while blocked.
 	case "$1" in
@@ -7814,6 +7820,7 @@ monitor_dns_wait() {
 	case "${1:-}" in
 		4) lock=/var/lock/passwall.lock ;;
 		5) lock=/var/lock/passwall2.lock ;;
+		6) lock="$INTEGRATION_LOCK" ;;
 	esac
 	if [ -n "$lock" ]; then
 		if [ -f "$lock" ]; then
@@ -7853,7 +7860,13 @@ monitor() {
 	monitor_timer_open || true
 	while :; do
 		[ "$MONITOR_TIMER_READY" != 1 ] || monitor_writer_hint
-		interval="$(run_locked monitor_interval_locked)" || interval=busy
+		interval="$(run_locked monitor_interval_locked)" || {
+			if [ "$?" = 75 ]; then
+				monitor_dns_wait 6
+				continue
+			fi
+			interval=busy
+		}
 		deferred=""
 		case "$interval" in
 			[45]' '*) deferred="${interval%% *}"; interval="${interval#* }" ;;
@@ -7885,6 +7898,12 @@ monitor() {
 				# Capture only successful, bounded metadata. Do not redirect
 				# the shell function's diagnostics or retain a failed pass.
 				verified="$(run_locked memory_writeback_locked_command "" "$interval" "$last_verified")" || writeback_rc=$?
+				# Nothing ran. Keep the due time and validate the interval
+				# again after the competing transaction has finished.
+				if [ "$writeback_rc" = 75 ]; then
+					monitor_dns_wait 6
+					continue
+				fi
 				last_verified=""
 				if [ "$writeback_rc" = 0 ]; then
 					case "$verified" in *[!0-9,:]*) ;; *) last_verified="$verified" ;; esac

@@ -424,4 +424,30 @@ grep -q 'retrying in 60 seconds' "$events"
 grep -qx dns-reconcile-failed "$events"
 grep -qx settings-failed "$events"
 
+# A due write and the subsequent poll both meet a lock holder. Neither
+# attempt started. Retry after unlock without shifting the deadline.
+(
+	eval "$(function_body "$init_file" monitor | sed 's/while :; do/while monitor_next_round; do/')"
+	ROUND=0
+	monitor_next_round() { ROUND=$((ROUND + 1)); [ "$ROUND" -le 4 ]; }
+	monitor_timer_open() { :; }
+	monitor_terminate() { exit 0; }
+	monotonic_seconds() { if [ "$ROUND" = 1 ]; then echo 100; else echo 160; fi; }
+	run_locked() {
+		case "$1:$ROUND" in
+			monitor_interval_locked:3|memory_writeback_locked_command:2) return 75 ;;
+			monitor_interval_locked:*) echo 1 ;;
+			memory_writeback_locked_command:4) record caught-up ;;
+			*) record unexpected; return 1 ;;
+		esac
+	}
+	monitor_dns_wait() {
+		case "$ROUND:$1:$next_writeback" in
+			1::160|2:6:160|3:6:160|4::220) ;;
+			*) exit 1 ;;
+		esac
+	}
+	monitor
+)
+grep -qx caught-up "$events"
 printf 'ok - live lock-result scheduling, inactive RAM bypass and unchanged retry timing\n'
