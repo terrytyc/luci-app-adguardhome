@@ -48,6 +48,7 @@ ucode() {
 		*) return 2 ;;
 	esac
 	case "$scenario" in
+		cache_last|cache_fresh) : >"$box/final_read" ;;
 		disabled|manual|smartdns) return 0 ;;
 		disable) [ ! -s "$box/events" ] || return 0 ;;
 		late_disable|late_manual) [ ! -f "$box/edited" ] || return 0 ;;
@@ -58,6 +59,23 @@ ucode() {
 	esac
 	late_edit
 	echo "auto:${target_port:+token}"
+}
+# Both PassWall variants use sed -i even for unrelated runtime fields.
+# Change the file while the worker has the previous inode open.
+read() {
+	command read "$@" || return 1
+	case "$scenario" in
+		cache_first) ;;
+		cache_last|cache_fresh) [ -f "$box/final_read" ] || return 0 ;;
+		*) return 0 ;;
+	esac
+	[ ! -e "$box/edited" ] && [ "$cache" -ef /proc/self/fd/0 ] || return 0
+	if [ "$scenario" = cache_fresh ]; then
+		cp "$box/fresh" "$box/new_cache" && mv "$box/new_cache" "$cache"
+	else
+		sed -i '/^UNRELATED=/d' "$cache"
+	fi
+	: >"$box/edited"
 }
 uci() {
 	[ "$1" != -q ] || shift
@@ -129,7 +147,7 @@ cache() {
 
 check() {
 	export app scenario="$1" target_port="$3"
-	rm -f "$box/edited" "$box/tmp/.uci/$app" "$box/tmp/.uci/dhcp"
+	rm -f "$box/edited" "$box/final_read" "$box/tmp/.uci/$app" "$box/tmp/.uci/dhcp"
 	printf y >"$box/etc/config/$app"
 	printf y >"$box/etc/config/dhcp"
 	: >"$box/delays"
@@ -153,6 +171,8 @@ check() {
 		exit 1
 	fi
 	case "$scenario" in
+		cache_first|cache_last|cache_fresh)
+			[ -f "$box/edited" ] && [ "$(cat "$box/delays")" = "$(printf '1\n5')" ] || exit 1 ;;
 		failed|noop|mixed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15')" ] ;;
 		locked|pending|pending_pw|edit|late_pending|late_dhcp_pending|read_failed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15\n30\n60\n120\n240')" ] ;;
 		transient|late_cache|stale_cache|missing|disable|stopped|superseded|late_disable|late_manual|late_commit|late_dhcp)
@@ -196,6 +216,10 @@ for app in passwall passwall2; do
 	check transient 53335 '' "$agh" 2
 	check transient '' 53335 "$isp" 2
 	check stale_cache 53335 '' "$agh" 2
+	check cache_first 53335 '' "$agh" restart
+	check cache_last 53335 '' "$agh" restart
+	check cache_last '' 53335 "$isp" restart
+	check cache_fresh 53335 '' "$agh"
 	check late_cache 53335 '' "$agh" restart
 	check failed_fresh '' 53335 "$isp" restart
 	check failed 53335 '' "$agh" 3

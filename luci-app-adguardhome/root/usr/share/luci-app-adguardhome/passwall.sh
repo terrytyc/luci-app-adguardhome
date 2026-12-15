@@ -18,7 +18,9 @@ read_direct() {
 				"$key="*) direct="${line#*=}" ;;
 			esac
 		done
-		[ "$cache" -ef /proc/self/fd/0 ] || return 1
+		# A replacement may only change an unrelated field. Recheck it
+		# under the same bounded retry policy as a concurrent UCI edit.
+		[ "$cache" -ef /proc/self/fd/0 ] || return 2
 	} <"$cache" || return 1
 	case "$direct" in
 		\'*\') direct="${direct#\'}"; direct="${direct%\'}" ;;
@@ -45,10 +47,11 @@ needs_refresh() {
 	# PassWall removes its cache while restarting. Probe its lock without
 	# holding it across the service call or delaying the coordinator.
 	[ ! -f "$lock" ] || /usr/bin/flock -s -n 9 9<"$lock" || return 2
-	if ! read_direct; then
+	read_direct || {
+		[ "$?" != 2 ] || return 2
 		[ "$attempts" = 0 ] && return 1
 		return 3
-	fi
+	}
 	stale_direct || return 1
 	[ ! -e /var/run/luci-app-adguardhome-yaml/removing ] || return 2
 	# A core-only APK transaction has its own pre-stop gate. A stale marker
@@ -66,7 +69,8 @@ needs_refresh() {
 		config_allows_refresh || result=$?
 		# Stop or replacement can remove the runtime cache during UCI reads.
 		if [ "$result" = 0 ]; then
-			read_direct && stale_direct || return 1
+			read_direct || return
+			stale_direct || return 1
 		fi
 		[ "/etc/config/$pw" -ef /proc/self/fd/5 ] &&
 			[ /etc/config/dhcp -ef /proc/self/fd/6 ] &&
