@@ -144,11 +144,62 @@ READY_TIMEOUT=120
 READY_STABLE_COUNT=3
 runtime_settings_match() { record runtime-settings; }
 log_error() { record "error:$*"; }
+early_core_retry() { return 1; }
 sleep() { record "sleep:$*"; }
 wait_for_core_ready 53335 none /etc/AdGuardHome
 [ "$(grep -c '^sleep:1$' "$events")" = 2 ]
 [ "$(grep -c '^runtime-settings$' "$events")" = 3 ]
 [ "$(grep -c '^socket$' "$events")" = 3 ]
+
+# Only an initial miss gets a short retry. A slow transition keeps the
+# original number of one-second waits, including when the timer is absent.
+(
+	eval "$(function_body "$init_file" wait_for_core_stopped)"
+	early_core_retry() { record early; }
+	for path in fast slow never; do
+		case "$path" in fast) misses=1;; slow) misses=3;; never) misses=100;; esac
+		: >"$events"
+		READY_TIMEOUT=6
+		probes=0
+		dns_port_listening() {
+			record socket
+			probes=$((probes + 1))
+			[ "$probes" -gt "$misses" ]
+		}
+		rc=0
+		wait_for_core_ready 53335 none /etc/AdGuardHome || rc=$?
+		[ "$(grep -c '^early$' "$events")" = 1 ]
+		if [ "$path" = never ]; then
+			[ "$rc" = 1 ] && [ "$probes" = 7 ] || exit 1
+			[ "$(grep -c '^sleep:1$' "$events")" = 6 ]
+		else
+			[ "$rc" = 0 ]
+			[ "$(grep -c '^runtime-settings$' "$events")" = 3 ]
+			[ "$(grep -c '^sleep:1$' "$events")" = "$((misses + 1))" ]
+		fi
+		probes=0
+		: >"$events"
+		official_stopped() { probes=$((probes + 1)); [ "$probes" -gt "$misses" ]; }
+		adguard_uid_process_exists() { return 1; }
+		rc=0
+		wait_for_core_stopped || rc=$?
+		[ "$(grep -c '^early$' "$events")" = 1 ]
+		if [ "$path" = never ]; then
+			[ "$rc" = 1 ] && [ "$probes" = 11 ] || exit 1
+			[ "$(grep -c '^sleep:1$' "$events")" = 10 ]
+		else
+			[ "$rc" = 0 ]
+			[ "$(grep -c '^sleep:1$' "$events" || :)" = "$((misses - 1))" ]
+		fi
+	done
+	# A PID-free procd response does not waive the UID check.
+	: >"$events"
+	official_stopped() { return 0; }
+	adguard_uid_process_exists() { return 0; }
+	if wait_for_core_stopped; then exit 1; fi
+	[ "$(grep -c '^early$' "$events")" = 1 ]
+	[ "$(grep -c '^sleep:1$' "$events")" = 10 ]
+)
 
 # A failed listener resets the consecutive-success count without rereading
 # settings/YAML. Every successful listener probe still validates its inputs.

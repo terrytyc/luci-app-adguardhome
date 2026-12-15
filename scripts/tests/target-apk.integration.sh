@@ -89,6 +89,26 @@ active=busy' ] || return 1
 	return 1
 }
 
+# Exercise the same submitted settings and polling path as the web UI.
+apply_luci_settings() {
+	local settings token attempt
+	settings=$(ubus -S call luci.adguardhome get_settings '{}' | ucode -e '
+		let s = json(require("fs").stdin.read("all"));
+		if (!s.enabled || !s.revision) exit(1);
+		s.force_restart = ARGV[0] == "true";
+		printf("%J", s);
+	' "$1") || fail 'Settings snapshot unavailable'
+	token=$(ubus -S call luci.adguardhome set_settings "$settings" | jsonfilter -e '@.token') ||
+		fail 'settings job not accepted'
+	for attempt in $(seq 1 60); do
+		settings_result=$(ubus -S call luci.adguardhome get_settings_update "{\"token\":\"$token\"}") ||
+			fail 'Cannot poll settings job'
+		[ "$(jsonfilter -s "$settings_result" -e '@.state')" != done ] || return 0
+		sleep 1
+	done
+	fail 'settings job timeout'
+}
+
 ip link set lo up
 # netifd normally creates dnsmasq's default resolver directory.
 mkdir -p /tmp/resolv.conf.d

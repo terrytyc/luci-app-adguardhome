@@ -58,6 +58,7 @@ fake_service() {
 	[ "$1" != stop ] || CORE_RUNNING=0
 }
 OFFICIAL_SERVICE=fake_service
+disable_official_if_linked() { "$OFFICIAL_SERVICE" disable; }
 wait_for_core_stopped() { [ "$CORE_RUNNING" = 0 ] && [ "$FAILURE" != wait ]; }
 memory_reconcile_requested_storage_locked() { :; }
 memory_verify_running_mount() { :; }

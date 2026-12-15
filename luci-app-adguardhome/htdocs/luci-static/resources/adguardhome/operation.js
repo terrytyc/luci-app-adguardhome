@@ -157,9 +157,14 @@ return baseclass.extend({
 		}
 	},
 
-	async waitForJob(statusFn, token, scope, messages, makeError = message => new Error(message)) {
+	async waitForJob(statusFn, token, scope, messages, makeError = message => new Error(message), initialDelay = 0) {
 		let consecutiveErrors = 0;
 		let lastError = null;
+
+		// Split the first interval only. Hidden tabs can throttle short timers.
+		const delay = initialDelay && !document.hidden ? initialDelay : 0;
+		if (delay)
+			await new Promise(resolve => window.setTimeout(resolve, delay));
 
 		for (let attempt = 0; attempt < JOB_POLL_LIMIT; attempt++) {
 			let result = null;
@@ -191,7 +196,8 @@ return baseclass.extend({
 				throw makeError(messages.unknown);
 			}
 
-			await new Promise(resolve => window.setTimeout(resolve, JOB_POLL_INTERVAL));
+			const interval = attempt === 0 ? JOB_POLL_INTERVAL - delay : JOB_POLL_INTERVAL;
+			await new Promise(resolve => window.setTimeout(resolve, interval));
 		}
 
 		throw makeError(lastError

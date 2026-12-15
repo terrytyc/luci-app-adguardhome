@@ -233,10 +233,12 @@ done
 # the orchestrator must restore that same runtime before reporting failure.
 (
 	eval "$orchestrate_body"
+	eval "$(function_body "$init_file" disable_official_if_linked | sed "s@/etc/rc.d@$test_tmp@")"
+	eval "$(function_body "$init_file" official_unregistered)"
 	events="$test_tmp/orchestrate-writeback.events"
-	: >"$events"
 	export TEST_EVENTS="$events"
 	OFFICIAL_SERVICE="$test_tmp/orchestrate-service"
+	ln -s "$OFFICIAL_SERVICE" "$test_tmp/S99adguardhome"
 	printf '%s\n' '#!/bin/sh' 'printf "service:%s\n" "$1" >>"$TEST_EVENTS"' \
 		>"$OFFICIAL_SERVICE"
 	chmod 0700 "$OFFICIAL_SERVICE"
@@ -258,23 +260,30 @@ done
 	# Force Apply removes both monitors before reaching the write-back.
 	eval "$(function_body "$init_file" restart_wrapper_locked)"
 	stop_wrapper_locked() { [ "$*" = '0 restart' ]; }
+	adguard_uid_process_exists() { return 1; }
 	jsonfilter() { cat; }
-	registered=1
 	ubus() {
 		case "$*" in
+			*'service list {"name":"adguardhome"}') echo "$official" ;;
 			*'service list'*) [ "$registered" = 0 ] || echo registered ;;
 			*'service delete'*) registered=0; printf 'delete\n' >>"$events" ;;
 			*) return 1 ;;
 		esac
 	}
-	if restart_wrapper_locked; then
-		printf 'orchestrator accepted a failed stopped RAM write-back\n' >&2
-		exit 1
-	fi
-	[ "$(cat "$events")" = "$(printf 'delete\nservice:disable\ncleanup\nservice:stop\nwait\ncopy\nresume:1\nmonitors')" ] || {
-		printf 'orchestrator did not restore service after stopped RAM write-back failure\n' >&2
-		exit 1
-	}
+	for official in '{}' '{"adguardhome":{}}'; do
+		registered=1
+		: >"$events"
+		if restart_wrapper_locked; then
+			printf 'orchestrator accepted a failed stopped RAM write-back\n' >&2
+			exit 1
+		fi
+		expected='delete\nservice:disable\ncleanup\n'
+		[ "$official" = '{}' ] || expected="${expected}service:stop\nwait\n"
+		[ "$(cat "$events")" = "$(printf '%b' "${expected}copy\nresume:1\nmonitors")" ] || {
+			printf 'orchestrator did not restore service after stopped RAM write-back failure\n' >&2
+			exit 1
+		}
+	done
 )
 
 # A stopped RAM copy is not complete until both pruning and the durability

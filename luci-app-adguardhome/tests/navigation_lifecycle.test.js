@@ -208,7 +208,8 @@ async function runSettingsSubmissionScenario(kind, mode) {
 	const optionCache = new Map(values);
 	const visibleValues = new Map(optionCache);
 
-	const operation = Object.assign(loadOperation().operation, {
+	const state = loadOperation();
+	const operation = Object.assign(state.operation, {
 		isPageActive: () => active,
 		pageInactiveError: () => Object.assign(new Error('inactive'), { pageInactive: true }),
 		isPageInactiveError: error => error?.pageInactive === true,
@@ -317,6 +318,7 @@ async function runSettingsSubmissionScenario(kind, mode) {
 		setCalls,
 		setArguments,
 		statusCalls,
+		timerDelays: state.timerDelays,
 		successes,
 		values,
 		visibleValues,
@@ -1448,6 +1450,31 @@ async function main() {
 		'job polling must continue every two seconds even while the document is hidden');
 	state.document.hidden = false;
 
+	{
+		const delayed = loadOperation();
+		const scope = delayed.operation.createPageScope();
+		let reads = 0;
+		const check = async () => { reads++; return { state: 'done', ok: true }; };
+		const result = delayed.operation.waitForJob(check, 'token', scope, jobMessages, undefined, 300);
+		delayed.dispatch('pagehide');
+		await assert.rejects(result, error => error?.pageInactive === true);
+		assert.equal(reads, 0, 'leaving during the initial delay must suppress the first status RPC');
+
+		const nextScope = delayed.operation.createPageScope();
+		delayed.document.hidden = true;
+		const resumed = delayed.operation.waitForJob(async () => {
+			if (++reads === 1) {
+				delayed.document.hidden = false;
+				return { state: 'running' };
+			}
+			return { state: 'done', ok: true };
+		}, 'token', nextScope, jobMessages, undefined, 300);
+		assert.equal(reads, 1, 'a hidden tab must not queue an extra throttled timer');
+		await resumed;
+		assert.deepEqual(delayed.timerDelays, [ 300, 2000 ],
+			'restoring visibility must not shorten the second poll after an immediate first read');
+	}
+
 	const sharedResult = { state: 'done', ok: true };
 	const sharedReads = [];
 	const sharedStatus = async (...args) => {
@@ -1478,7 +1505,7 @@ async function main() {
 	await assert.rejects(state.operation.waitForJob(async () => {
 		pendingReads++;
 		return { state: 'running' };
-	}, 'token', currentScope, jobMessages), /job still pending/);
+	}, 'token', currentScope, jobMessages, undefined, 300), /job still pending/);
 	assert.equal(pendingReads, 180, 'job polling must have a bounded attempt count');
 	assert.equal(state.timerDelays.slice(beforePendingTimers).reduce((sum, delay) => sum + delay, 0), 360000,
 		'the retry-delay budget stays at six minutes, excluding RPC response times');
@@ -1612,6 +1639,8 @@ async function main() {
 	const statusTransport = await runSettingsSubmissionScenario('status-transport');
 	assert.equal(statusTransport.statusCalls, 6,
 		'settings status transport failures must be bounded before the form is locked');
+	assert.deepEqual(statusTransport.timerDelays, [ 300, 1700, 2000, 2000, 2000, 2000 ],
+		'ordinary Apply must split only the first two seconds, including after transport errors');
 	const leftSettings = await runSettingsSubmissionScenario('leave-reload');
 	assert.equal(leftSettings.context.committedSettings.revision, 'a'.repeat(64));
 	assert.equal(leftSettings.failures.length, 0);
@@ -1642,6 +1671,8 @@ async function main() {
 			...successfulSettings.setArguments.slice(0, -1), mode === '1',
 		], `Apply mode ${mode} must propagate its restart choice to the settings RPC`);
 		assert.equal(result.setCalls, 1, 'each Apply action must submit exactly one transaction');
+		assert.deepEqual(result.timerDelays, mode === '1' ? [] : [ 300 ],
+			'only ordinary Apply delays its first status read');
 		assert.equal(result.failures.length, 0);
 		assert.equal(result.successes, 1);
 	}
@@ -1709,7 +1740,7 @@ async function main() {
 	);
 	assert.match(
 		overview,
-		/operation\.waitForJob\(callGetSettingsUpdate,[\s\S]*?uncertainSettingsUpdateError\);/,
+		/operation\.waitForJob\(callGetSettingsUpdate,[\s\S]*?uncertainSettingsUpdateError,/,
 		'lost settings job status must preserve the uncertain update error semantics',
 	);
 	assert.match(

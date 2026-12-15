@@ -362,32 +362,13 @@ check_route all-restored "$direct" "$standalone"
 # Use the actual LuCI job, not the coordinator's lighter CLI restart.
 # service set can return success just before an instance exits. A listening
 # core is not evidence either background monitor can perform its job.
-force_settings() {
-	local settings token attempt
-	settings=$(ubus -S call luci.adguardhome get_settings '{}' | ucode -e '
-		let s = json(require("fs").stdin.read("all"));
-		if (!s.enabled || !s.revision) exit(1);
-		s.force_restart = true;
-		printf("%J", s);
-	') || fail 'Settings snapshot unavailable'
-	token=$(ubus -S call luci.adguardhome set_settings "$settings" | jsonfilter -e '@.token') ||
-		fail 'Force Apply not accepted'
-	for attempt in $(seq 1 60); do
-		forced=$(ubus -S call luci.adguardhome get_settings_update "{\"token\":\"$token\"}") ||
-			fail 'Cannot poll Force Apply'
-		[ "$(jsonfilter -s "$forced" -e '@.state')" != done ] || return 0
-		sleep 1
-	done
-	fail 'Force Apply timeout'
-}
-
 guard=/usr/share/luci-app-adguardhome/monitor.sh
 [ "$app" = passwall ] || guard=/usr/share/luci-app-adguardhome/querylog-monitor.sh
 mv "$guard" "$guard.original"
 printf '#!/bin/sh\nexit 42\n' >"$guard"
-force_settings
-[ "$(jsonfilter -s "$forced" -e '@.ok')" = false ] &&
-	[ "$(jsonfilter -s "$forced" -e '@.indeterminate')" = true ] ||
+apply_luci_settings true
+[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = false ] &&
+	[ "$(jsonfilter -s "$settings_result" -e '@.indeterminate')" = true ] ||
 	fail 'Success with a failed monitor'
 degraded=$(ubus -S call luci.adguardhome get_overview '{"poll":true}')
 [ "$(jsonfilter -s "$degraded" -e '@.status.monitor_unavailable')" = true ] &&
@@ -396,9 +377,9 @@ degraded=$(ubus -S call luci.adguardhome get_overview '{"poll":true}')
 if "$coordinator" install_check >/dev/null 2>&1; then fail 'Unhealthy installation passed'; fi
 check_route missing-monitor "$direct" "$standalone"
 mv "$guard.original" "$guard"
-force_settings
-[ "$(jsonfilter -s "$forced" -e '@.ok')" = true ] &&
-	[ "$(jsonfilter -s "$forced" -e '@.restarted')" = true ] ||
+apply_luci_settings true
+[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
+	[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = true ] ||
 	fail 'Unable to recover monitors with Force Apply'
 "$coordinator" install_check || fail 'Monitor health after Force Apply'
 healthy=$(ubus -S call luci.adguardhome get_overview '{"poll":true}')

@@ -86,6 +86,7 @@ for STOP_RC in 0 6; do
 done
 
 sleep() { :; }
+early_core_retry() { return 1; }
 official_running() { return 0; }
 adguard_uid_process_exists() { return 0; }
 : >"$log_file"

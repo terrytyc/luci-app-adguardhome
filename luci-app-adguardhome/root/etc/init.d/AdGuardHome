@@ -5363,9 +5363,16 @@ web_listening() {
 	return 1
 }
 
+# procd often returns just before the process actually exits or binds.
+# BusyBox sleep and ash read -t may only accept integer seconds. Try one
+# early recheck, then retain the entire normal slow-start/stop allowance.
+early_core_retry() {
+	/usr/bin/ucode -e 'sleep(180);' >/dev/null 2>&1
+}
+
 wait_for_core_ready() {
 	local expected_port="$1" expected_mode="$2" expected_work_dir="$3"
-	local elapsed=0 stable=0
+	local elapsed=0 stable=0 early=1
 	dns_port="$expected_port"
 	redirect_mode="$expected_mode"
 	work_dir="$expected_work_dir"
@@ -5387,6 +5394,11 @@ wait_for_core_ready() {
 			fi
 		else
 			stable=0
+			# Never shorten the spacing of successful listener checks.
+			if [ "$elapsed:$early" = 0:1 ]; then
+				early=0
+				early_core_retry && continue
+			fi
 		fi
 		sleep 1
 		elapsed=$((elapsed + 1))
@@ -5396,10 +5408,14 @@ wait_for_core_ready() {
 }
 
 wait_for_core_stopped() {
-	local elapsed=0
+	local elapsed=0 early=1
 	while [ "$elapsed" -lt 10 ]; do
 		if official_stopped && ! adguard_uid_process_exists; then
 			return 0
+		fi
+		if [ "$elapsed:$early" = 0:1 ]; then
+			early=0
+			early_core_retry && continue
 		fi
 		sleep 1
 		elapsed=$((elapsed + 1))
@@ -6968,6 +6984,18 @@ prepare_wrapper_locked() {
 
 # @include core-runtime
 
+# rc.common disable removes exactly these boot entries. Even a dangling
+# link must go through the official script, and a missing script is an error.
+disable_official_if_linked() {
+	local dir=/etc/rc.d
+	[ -f "$OFFICIAL_SERVICE" ] && [ -x "$OFFICIAL_SERVICE" ] || return 1
+	if [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ]; then
+		set -- "$dir"/[SK]??adguardhome
+		[ "$#" -gt 1 ] || [ -e "$1" ] || [ -L "$1" ] || return 0
+	fi
+	"$OFFICIAL_SERVICE" disable >/dev/null 2>&1
+}
+
 settings_update_locked() {
 	local requested_enabled="$1" requested_work_dir="${2%/}" requested_verbose="$3"
 	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
@@ -7058,7 +7086,7 @@ settings_update_locked() {
 	       apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir" &&
 	       core_runtime_matches && dns_port_listening; }; } &&
 	   OFFICIAL_SOCKET_SNAPSHOT_READY=0 &&
-	   "$OFFICIAL_SERVICE" disable >/dev/null 2>&1 &&
+	   disable_official_if_linked &&
 	   sync_monitor_instance; then
 		SETTINGS_CORE_RESTARTED=0
 		log_error "Applied AdGuard Home settings without restarting the unchanged core"
@@ -7169,6 +7197,12 @@ settings_update() {
 		"$6" "$7" "$8" "$9" "${11}"
 }
 
+official_unregistered() {
+	local listing
+	listing="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null)" &&
+		[ "$listing" = '{}' ]
+}
+
 orchestrate_core_locked() {
 	local runtime_fingerprint="" validation=full
 	# Force Apply has already checked and stopped the writer under this lock.
@@ -7195,12 +7229,17 @@ orchestrate_core_locked() {
 	# In particular an out-of-band YAML edit must not turn a healthy
 	# RAM service into a stopped generation that cannot be restarted.
 	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_paths_verified || return 1
-	"$OFFICIAL_SERVICE" disable >/dev/null 2>&1 || return 1
+	disable_official_if_linked || return 1
 	clear_recorded_integration_locked || return 1
-	# Delete even a stopped official instance and its pending trigger rules.
 	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
-	"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
-	wait_for_core_stopped || return 1
+	# Only Force Apply already stopped the service under this lock. Check
+	# registration on both sides of the writer check: a respawn or trigger
+	# can exist without a running PID and still needs the official stop.
+	if [ "${2:-}" != stopped ] || ! official_unregistered ||
+	   adguard_uid_process_exists || ! official_unregistered; then
+		"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
+		wait_for_core_stopped || return 1
+	fi
 	# A coordinated reload/restart reaches this stopped-core boundary.  Directly
 	# overwrite matching persistent data while retaining the same RAM generation.
 	if [ "$MEMORY_ACTIVE" = 1 ] && [ "$service_enabled" = 1 ] &&

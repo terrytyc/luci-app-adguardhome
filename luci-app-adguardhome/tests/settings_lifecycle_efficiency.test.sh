@@ -273,6 +273,24 @@ done
 	assert_count 0 commit
 )
 
+# A healthy Apply must still repair official autostart if it was re-enabled.
+(
+	reset_settings_fixture
+	mkdir "$test_tmp/rc.d"
+	eval "$(function_body "$init_file" disable_official_if_linked | sed "s@/etc/rc.d@$test_tmp/rc.d@")"
+	OFFICIAL_SERVICE="$test_tmp/official"
+	export APPLY_EVENTS="$events"
+	printf '%s\n' '#!/bin/sh' 'echo "$1" >>"$APPLY_EVENTS"' >"$OFFICIAL_SERVICE"
+	chmod 0700 "$OFFICIAL_SERVICE"
+	revision="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 1 60)"
+	settings_update_locked 1 /persistent 0 dnsmasq-upstream 1 60 "$revision"
+	[ "$(cat "$events")" = monitor ]
+	ln -s "$OFFICIAL_SERVICE" "$test_tmp/rc.d/S99adguardhome"
+	ln -s "$OFFICIAL_SERVICE" "$test_tmp/rc.d/K01adguardhome"
+	settings_update_locked 1 /persistent 0 dnsmasq-upstream 1 60 "$revision"
+	[ "$(cat "$events")" = "$(printf 'monitor\ndisable\nmonitor')" ]
+)
+
 # A matching revision does not imply healthy background instances.
 for final_fault in monitor core; do (
 	reset_settings_fixture

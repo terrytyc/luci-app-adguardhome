@@ -14,13 +14,16 @@ trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
 YAML_JOB_RUNTIME_DIR="$test_tmp"
-for name in record_ready_core_runtime monitor_needed declare_monitor_instance sync_monitor_instance installation_complete apk_preserve_manual_stop start_service \
+for name in official_unregistered \
+	record_ready_core_runtime monitor_needed declare_monitor_instance sync_monitor_instance installation_complete apk_preserve_manual_stop start_service \
 	orchestrate_core_locked reconcile_core_locked monitor_interval_locked; do
 	eval "$(function_body "$init_file" "$name")"
 done
 
 initscript=/etc/init.d/AdGuardHome
 OFFICIAL_SERVICE=/bin/true
+mkdir "$test_tmp/rc.d"
+eval "$(function_body "$init_file" disable_official_if_linked | sed "s@/etc/rc.d@$test_tmp/rc.d@")"
 TEST_ENABLED=0
 TEST_RUNNING=0
 TEST_RAM=0
@@ -281,6 +284,7 @@ done
 	chmod 0755 "$OFFICIAL_SERVICE"
 	clear_recorded_integration_locked() { printf 'cleanup\n' >>"$MONITOR_TEST_OFFICIAL_LOG"; }
 	TEST_ENABLED=1 TEST_RUNNING=1 TEST_RAM=0 TEST_MODE=dnsmasq-upstream TEST_COMMIT_FAIL=0
+	ln -s "$OFFICIAL_SERVICE" "$test_tmp/rc.d/S99adguardhome"
 	for action in orchestrate_core_locked reload_service; do
 		: >"$MONITOR_TEST_OFFICIAL_LOG"
 		MONITOR_TEST_FAILURE=""
@@ -293,6 +297,49 @@ done
 		[ "$(cat "$MONITOR_TEST_OFFICIAL_LOG")" = disable ]
 		[ "$TEST_RUNNING:$CORE_STARTS" = "1:$previous_starts" ]
 	done
+	rm "$test_tmp/rc.d/S99adguardhome"
+	ln -s "$test_tmp/missing" "$test_tmp/rc.d/K01adguardhome"
+	if disable_official_if_linked; then exit 1; fi
+	rm "$test_tmp/rc.d/K01adguardhome"
+	rmdir "$test_tmp/rc.d"
+	if disable_official_if_linked; then exit 1; fi
+	mkdir "$test_tmp/rc.d"
+	: >"$MONITOR_TEST_OFFICIAL_LOG"
+	reload_service
+	[ "$(cat "$MONITOR_TEST_OFFICIAL_LOG")" = "$(printf 'cleanup\nstop\nstart')" ]
+
+	# On a forced restart only an empty registry before and after writer
+	# verification can skip the second stop. Simulate a late registration
+	# even when the new instance has no PID yet.
+	sync_monitor_instance() { :; }
+	wait_for_core_stopped() { printf 'wait\n' >>"$MONITOR_TEST_OFFICIAL_LOG"; }
+	adguard_uid_process_exists() { printf 'uid\n' >>"$MONITOR_TEST_OFFICIAL_LOG"; [ "$scenario" = writer ]; }
+	ubus() {
+		[ "$*" = '-t 2 -S call service list {"name":"adguardhome"}' ] || return 1
+		case "$scenario" in
+			absent|writer) echo '{}' ;;
+			trigger) echo '{"adguardhome":{}}' ;;
+			active) echo '{"adguardhome":{"instances":{"core":{"running":true}}}}' ;;
+			respawn) echo '{"adguardhome":{"instances":{"core":{"running":false}}}}' ;;
+			late) if grep -qx uid "$MONITOR_TEST_OFFICIAL_LOG"; then echo '{"adguardhome":{}}'; else echo '{}'; fi ;;
+			malformed) echo '{' ;;
+			offline) echo '{}'; return 1 ;;
+		esac
+	}
+	for scenario in absent trigger active respawn late writer malformed offline; do
+		: >"$MONITOR_TEST_OFFICIAL_LOG"
+		orchestrate_core_locked "" stopped
+		case "$scenario" in
+			absent) expected='cleanup\nuid\nstart' ;;
+			late|writer) expected='cleanup\nuid\nstop\nwait\nstart' ;;
+			*) expected='cleanup\nstop\nwait\nstart' ;;
+		esac
+		[ "$(cat "$MONITOR_TEST_OFFICIAL_LOG")" = "$(printf '%b' "$expected")" ]
+	done
+	: >"$MONITOR_TEST_OFFICIAL_LOG"
+	rm "$OFFICIAL_SERVICE"
+	if orchestrate_core_locked "" stopped; then exit 1; fi
+	[ ! -s "$MONITOR_TEST_OFFICIAL_LOG" ]
 )
 
 # A full restart finishes the stopped-core/data boundary, deletes the old
@@ -301,7 +348,7 @@ done
 	eval "$(function_body "$init_file" restart_wrapper_locked)"
 	events="$test_tmp/full-restart-events"
 	stop_wrapper_locked() { printf 'stop-data\n' >>"$events"; [ "$scenario" != stop-failed ]; }
-	orchestrate_core_locked() { printf 'start\n' >>"$events"; }
+	orchestrate_core_locked() { [ "$2" = stopped ] || return 1; printf 'start\n' >>"$events"; }
 	jsonfilter() { cat; }
 	sleep() { printf 'wait\n' >>"$events"; }
 	ubus() {

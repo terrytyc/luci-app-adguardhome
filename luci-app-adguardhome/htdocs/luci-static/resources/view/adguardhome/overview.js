@@ -138,12 +138,13 @@ function waitForYamlUpdate(token, scope) {
 	}, uncertainCredentialUpdateError);
 }
 
-function waitForSettingsUpdate(token, scope) {
+function waitForSettingsUpdate(token, scope, forceRestart) {
+	// Ordinary Apply often completes before a delayed first status read.
 	return operation.waitForJob(callGetSettingsUpdate, token, scope, {
 		unknown: _('The settings update returned an unknown job state.'),
 		unavailable: _('The settings update is still running, but its status is temporarily unavailable: %s. Do not submit it again; reload this page later.'),
 		pending: _('The settings update is still running. Do not submit it again; reload this page later.'),
-	}, uncertainSettingsUpdateError);
+	}, uncertainSettingsUpdateError, forceRestart ? 0 : 300);
 }
 
 async function getOverview(scope, poll = false) {
@@ -1128,7 +1129,7 @@ return view.extend({
 				throw uncertainSettingsUpdateError(
 					_('The server accepted the settings update job but did not return a valid status token. Reload this page before applying settings again.'),
 				);
-			const result = await waitForSettingsUpdate(response.token, scope);
+			const result = await waitForSettingsUpdate(response.token, scope, forceRestart);
 			if (result?.indeterminate === true)
 				throw uncertainSettingsUpdateError(typeof result?.error === 'string' && result.error
 					? _(result.error)

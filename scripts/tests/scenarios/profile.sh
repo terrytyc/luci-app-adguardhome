@@ -77,6 +77,41 @@ for mode do
 	"$service" restart || fail 'Profile restart'
 	budget_end "restart-$mode" "$restart_limit"
 	"$service" install_check || fail 'Restart health'
+	# A CLI restart and the two LuCI actions take different paths.
+	# Use a normalized YAML baseline and verify actual procd process IDs.
+	if [ "${AGH_PROFILE_DNS:-0}" = 1 ]; then
+		for force in false true; do
+			old_core=$(pidof AdGuardHome)
+			old=$(ubus -S call service list '{"name":"AdGuardHome"}')
+			case "$force" in
+				false) label=apply limit=360 ;;
+				true) label=force-apply limit=1850 ;;
+			esac
+			budget_start
+			apply_luci_settings "$force"
+			budget_end "$label" "$limit"
+			[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
+				[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = "$force" ] ||
+				fail "Wrong result for $label"
+			new=$(ubus -S call service list '{"name":"AdGuardHome"}')
+			for name in core monitor querylog_monitor; do
+				if [ "$name" = core ]; then
+					previous="$old_core"
+					current=$(pidof AdGuardHome)
+				else
+					key="@.AdGuardHome.instances.$name.pid"
+					previous=$(jsonfilter -s "$old" -e "$key")
+					current=$(jsonfilter -s "$new" -e "$key")
+				fi
+				[ -n "$previous" ] && [ -n "$current" ] || fail "Missing $name during $label"
+				changed=false
+				[ "$previous" = "$current" ] || changed=true
+				[ "$changed" = "$force" ] || fail "Unexpected PID change for $name during $label"
+			done
+			"$service" install_check && nslookup localhost. 127.0.0.1:5053 >/dev/null &&
+				nslookup localhost. 127.0.0.1:53335 >/dev/null || fail "DNS health after $label"
+		done
+	fi
 	budget_start
 	"$service" stop || fail 'Profile stop'
 	budget_end "stop-$mode" "$stop_limit"
