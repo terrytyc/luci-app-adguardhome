@@ -3891,7 +3891,11 @@ passwall_dns_idle() {
 	for lock in /var/lock/passwall.lock /var/lock/passwall2.lock; do
 		[ -f "$lock" ] || continue
 		/usr/bin/flock -s -w "$wait" 9 9<"$lock" || {
-			PW_DNS_DEFERRED=1
+			# These statuses also cross dnsmasq_integration_matches' subshell.
+			case "$lock" in
+				*/passwall.lock) PW_DNS_DEFERRED=4 ;;
+				*/passwall2.lock) PW_DNS_DEFERRED=5 ;;
+			esac
 			return 1
 		}
 	done
@@ -4665,7 +4669,7 @@ dnsmasq_recover_registered() {
 }
 
 dnsmasq_integration_matches() (
-	local noresolv owner current_owner
+	local noresolv owner current_owner PW_DNS_DEFERRED=""
 	EXPECTED_UPSTREAM="127.0.0.1#${dns_port}"
 	EXPECTED_UPSTREAM_COUNT=0
 	UNEXPECTED_GENERIC_SERVER=0
@@ -4684,7 +4688,7 @@ dnsmasq_integration_matches() (
 	[ "$EXPECTED_UPSTREAM_COUNT" = 1 ] && [ "$UNEXPECTED_GENERIC_SERVER" = 0 ] || exit 1
 	# A failed crash repair must not be retried by the takeover path.
 	if [ "${DNSMASQ_MONITOR:-0}" = 1 ]; then
-		dnsmasq_recover_registered "$owner" || exit 3
+		dnsmasq_recover_registered "$owner" || exit "${PW_DNS_DEFERRED:-3}"
 	fi
 	# Detect both a duplicate after an external restart and a missing default
 	# if PassWall removed its fragment but failed to restore dnsmasq.
@@ -4697,7 +4701,8 @@ dnsmasq_integration_matches() (
 				dnsmasq_frontend_listening && passwall_dns_idle &&
 				dnsmasq_retry_allowed dnsmasq-shared-retries "$owner" &&
 				reload_service_if_present /etc/init.d/dnsmasq restart &&
-				wait_for_dnsmasq_frontend && dnsmasq_generated_matches "$dns_port" || exit 3
+				wait_for_dnsmasq_frontend && dnsmasq_generated_matches "$dns_port" ||
+				exit "${PW_DNS_DEFERRED:-3}"
 			rm -f "$NORMALIZER_RUNTIME_DIR/dnsmasq-shared-retries"
 		}
 	fi
@@ -7219,7 +7224,7 @@ orchestrate_core_locked() {
 }
 
 reconcile_core_locked() {
-	local settings_rc=0 snapshot_rc=0 OFFICIAL_SOCKET_SNAPSHOT_READY=0
+	local settings_rc=0 snapshot_rc=0 match_rc OFFICIAL_SOCKET_SNAPSHOT_READY=0
 	# Periodic monitoring must not traverse every data file.  Any branch that
 	# copies, starts, switches or removes RAM state reaches a full guarded entry.
 	load_settings light || settings_rc=$?
@@ -7327,9 +7332,13 @@ reconcile_core_locked() {
 			return
 		fi
 		return 0
-	elif [ "$?" = 3 ]; then
+	else
 		# Do not bypass the restart budget by withdrawing and reapplying.
-		return 1
+		match_rc=$?
+		case "$match_rc" in
+			3) return 1 ;;
+			4|5) PW_DNS_DEFERRED=$match_rc; return 1 ;;
+		esac
 	fi
 	OFFICIAL_SOCKET_SNAPSHOT_READY=0
 	wait_for_core_ready "$dns_port" "$redirect_mode" "$work_dir" || {
@@ -7750,7 +7759,7 @@ querylog_monitor() {
 }
 
 monitor_interval_locked() {
-	local MONITOR_SETTINGS_READY=0 MONITOR_SETTINGS_BUSY=0 PW_DNS_DEFERRED=0
+	local MONITOR_SETTINGS_READY=0 MONITOR_SETTINGS_BUSY=0 PW_DNS_DEFERRED=""
 	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped ||
 		log_error "Unable to check stopped RAM query log space"
 	# Return only this round's normalized scheduling value across run_locked's
@@ -7758,7 +7767,7 @@ monitor_interval_locked() {
 	# deadline; failed settings/RAM loading leaves this local flag unset.
 	ADGUARDHOME_LOG_SILENT=1 reconcile_core_locked >/dev/null || true
 	# Report lock contention independently of the RAM schedule.
-	[ "$PW_DNS_DEFERRED" = 0 ] || printf 'retry '
+	[ -z "$PW_DNS_DEFERRED" ] || printf '%s ' "$PW_DNS_DEFERRED"
 	if [ "$MONITOR_SETTINGS_BUSY" = 1 ] && ! memory_read_committed_active; then
 		printf 'busy\n'
 		return 0
@@ -7799,7 +7808,26 @@ monitor_writer_hint() {
 }
 
 monitor_dns_wait() {
-	local before="$MONITOR_HINT" left="${1:-$MONITOR_INTERVAL}"
+	local before="$MONITOR_HINT" left="$MONITOR_INTERVAL" lock="" rc=0
+	# Wait for the specific writer outside the integration lock. Bound the
+	# wait to a normal round and reap the child on monitor termination.
+	case "${1:-}" in
+		4) lock=/var/lock/passwall.lock ;;
+		5) lock=/var/lock/passwall2.lock ;;
+	esac
+	if [ -n "$lock" ]; then
+		if [ -f "$lock" ]; then
+			/usr/bin/flock -s -w "$left" -E 75 9 2>/dev/null 9<"$lock" &
+			MONITOR_SLEEP_PID=$!
+			wait "$MONITOR_SLEEP_PID" || rc=$?
+			MONITOR_SLEEP_PID=""
+		fi
+		# Debounce rapid reacquisition. A timeout already spent this round.
+		case "$rc" in
+			0) monitor_wait 1; return ;;
+			75) return 0 ;;
+		esac
+	fi
 	# Never turn a failed FIFO timer into a stream of sleep processes.
 	while [ "$MONITOR_TIMER_READY" = 1 ] && [ "$left" -gt 2 ]; do
 		monitor_wait 2
@@ -7812,7 +7840,7 @@ monitor_dns_wait() {
 
 monitor() {
 	local MONITOR_TIMER_READY=0 MONITOR_SLEEP_PID=""
-	local MONITOR_HINT="" dns_retry=0 delay
+	local MONITOR_HINT="" deferred
 	local interval last_interval="" interval_seconds=0
 	local last_verified="" verified
 	local now=0 next_writeback=0 writeback_rc=0
@@ -7826,15 +7854,9 @@ monitor() {
 	while :; do
 		[ "$MONITOR_TIMER_READY" != 1 ] || monitor_writer_hint
 		interval="$(run_locked monitor_interval_locked)" || interval=busy
-		# A state change can coincide with PassWall's temporary UCI view.
-		# Retry once after releasing the integration lock, not on every tick.
-		delay="$MONITOR_INTERVAL"
+		deferred=""
 		case "$interval" in
-			'retry '*)
-				interval="${interval#retry }"
-				[ "$dns_retry" = 1 ] || delay=6
-				dns_retry=1 ;;
-			*) dns_retry=0 ;;
+			[45]' '*) deferred="${interval%% *}"; interval="${interval#* }" ;;
 		esac
 		if [ "$interval" = busy ]; then
 			: # A pending UCI edit does not cancel a previously scheduled write.
@@ -7881,7 +7903,7 @@ monitor() {
 				fi
 			fi
 		fi
-		monitor_dns_wait "$delay"
+		monitor_dns_wait "$deferred"
 	done
 }
 

@@ -328,6 +328,9 @@ events="${test_tmp}/monitor"
 	# Only bound the otherwise-infinite loop; all production scheduling branches
 	# and the real lock-result wrapper are executed unchanged.
 	eval "$(function_body "$init_file" monitor | sed 's/while :; do/while monitor_next_round; do/')"
+	eval "$(function_body "$init_file" monitor_dns_wait | sed "s|/var/lock/passwall|$test_tmp/passwall|g")"
+	: >"$test_tmp/passwall.lock"
+	: >"$test_tmp/passwall2.lock"
 	monitor_next_round() {
 		ROUND=$((ROUND + 1))
 		[ "$ROUND" -le 16 ]
@@ -336,7 +339,7 @@ events="${test_tmp}/monitor"
 	querylog_check_running() { record "guard:$ROUND"; }
 	reconcile_core_locked() {
 		record "reconcile:$ROUND"
-		case "$ROUND" in 6|7|8|14) PW_DNS_DEFERRED=1 ;; esac
+		case "$ROUND" in 6|7) PW_DNS_DEFERRED=4 ;; 8|14) PW_DNS_DEFERRED=5 ;; esac
 		MONITOR_SETTINGS_READY=1
 		service_enabled=1
 		memory_requested=1
@@ -397,7 +400,7 @@ events="${test_tmp}/monitor"
 	monitor_timer_open() { :; }
 	monitor_wait() {
 		case "$ROUND" in
-			6|14) [ "$*" = 6 ] || exit 1 ;;
+			6|7|8|14) [ "$*" = 1 ] || exit 1 ;;
 			*) [ "$*" = 30 ] || exit 1 ;;
 		esac
 		record "state:${ROUND}:${next_writeback}:${last_interval}"
