@@ -421,7 +421,7 @@ fi
 # its first listener check must still reject an unrelated RAM generation.
 (
 	YAML_JOB_RUNTIME_DIR="$test_tmp"
-	for name in installation_complete install_check integration_status_locked; do
+	for name in installation_complete apk_preserve_manual_stop install_check integration_status_locked; do
 		eval "$(function_body "$init_file" "$name")"
 	done
 	monitors_running() { :; }

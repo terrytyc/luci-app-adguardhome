@@ -18,7 +18,7 @@ awk -v helper_dir="$package_dir/scripts" -f "$package_dir/scripts/expand-helpers
 . "$script_dir/lib/function-body.sh"
 for name in entry_metadata root_private_directory root_private_file bounded_private_file \
 	yaml_job_runtime_is_private yaml_job_lock_file_is_private prepare_yaml_job_runtime \
-	core_package_fingerprint installation_complete apk_reconcile_locked apk_commit coordinator_present network_ready; do
+	core_package_fingerprint installation_complete apk_preserve_manual_stop apk_reconcile_locked apk_commit coordinator_present network_ready; do
 	eval "$(function_body "$test_tmp/init.sh" "$name")"
 done
 
@@ -49,6 +49,11 @@ config_get_bool() { [ "$*" = 'service_enabled config enabled 0' ]; service_enabl
 official_running() { [ "$TEST_RUNNING" = 1 ]; }
 monitors_running() { [ "${TEST_MONITORS:-1}" = 1 ]; }
 ubus() {
+	if [ "$*" = '-t 5 call service delete {"name":"AdGuardHome"}' ]; then
+		record delete-coordinator
+		TEST_COORDINATOR=""
+		return 0
+	fi
 	[ "$*" = '-t 2 -S call service list {"name":"AdGuardHome"}' ]
 	if [ -n "$TEST_COORDINATOR" ]; then printf '{"AdGuardHome":%s}\n' "$TEST_COORDINATOR"; else echo '{}'; fi
 }
@@ -203,6 +208,25 @@ assert_events() {
 	TEST_RUNNING=1
 	apk_commit post-commit core 103
 	assert_events "$(printf 'locked:apk_reconcile_locked stopped\nofficial:disable\nstop-wrapper:0')"
+	# A bare APK upgrade can replace just the plugin. Its default_postinst
+	# starts the coordinator, but both official package files stay unchanged.
+	initscript="$test_tmp/plugin"
+	: >"$initscript"
+	for result in plugin unrelated; do
+		reset_events
+		TEST_RUNNING=0 TEST_COORDINATOR=""
+		apk_commit pre-commit core 105
+		grep -qx 'stopped:105' "$snapshot"
+		[ "$result" != plugin ] || replace_file "$initscript"
+		TEST_RUNNING=1 TEST_COORDINATOR='{}'
+		apk_commit post-commit core 105
+		if [ "$result" = plugin ]; then
+			assert_events "$(printf 'locked:apk_reconcile_locked stopped\nofficial:disable\nstop-wrapper:0\ndelete-coordinator')"
+		else
+			# No package was replaced. Preserve a concurrent explicit start.
+			assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
+		fi
+	done
 	reset_events
 	TEST_RUNNING=1 TEST_COORDINATOR='{}'
 	apk_commit pre-commit core 104
@@ -434,6 +458,37 @@ assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 	declare_monitor_instance() { record declare-monitor; }
 	fail_safe_locked() { record fail-safe; }
 	start() { start_service && service_started; }
+	(
+		# Only the default post-upgrade start from this APK process should
+		# exit before rc.common can declare a coordinator or DNS instance.
+		eval "$(function_body "$init_file" apk_preserve_manual_stop |
+			sed 's|/proc/$PPID/status|$test_tmp/parent-status|')"
+		NORMALIZER_RUNTIME_DIR="$test_tmp/test-normalizer"
+		YAML_JOB_RUNTIME_DIR="$test_tmp/test-yaml"
+		mkdir -m 0700 "$NORMALIZER_RUNTIME_DIR" "$YAML_JOB_RUNTIME_DIR"
+		snapshot="$NORMALIZER_RUNTIME_DIR/apk-core-before"
+		printf 'Name:\tsh\nPPid:\t145\n' >"$test_tmp/parent-status"
+		printf 'stopped:145\n' >"$snapshot"
+		chmod 0600 "$snapshot"
+		action=start APK_SCRIPT=post-upgrade PKG_UPGRADE=1 pkgname=luci-app-adguardhome
+		TEST_ENABLED=1 WRAPPER_BOOT=0
+		if apk_preserve_manual_stop; then exit 1; fi
+		: >"$YAML_JOB_RUNTIME_DIR/removing"
+		apk_preserve_manual_stop
+		reset_events
+		(start; exit 2)
+		assert_events "$(printf 'official:disable\nlocked:prepare_wrapper_locked\nprepare')"
+		action=install_check apk_preserve_manual_stop
+		for op in boot restart reload network_ready; do
+			if action="$op" apk_preserve_manual_stop; then exit 1; fi
+		done
+		if pkgname=adguardhome apk_preserve_manual_stop; then exit 1; fi
+		if APK_SCRIPT=post-install apk_preserve_manual_stop; then exit 1; fi
+		for marker in stopped:146 restore:145 stopped:0; do
+			printf '%s\n' "$marker" >"$snapshot"
+			if apk_preserve_manual_stop; then exit 1; fi
+		done
+	)
 	for action in start boot; do
 		for TEST_ENABLED in 0 1; do
 			reset_events

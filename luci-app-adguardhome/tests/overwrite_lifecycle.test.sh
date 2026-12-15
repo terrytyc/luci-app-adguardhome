@@ -201,6 +201,7 @@ export managed_log
 [ "$(cat "$managed_log")" = "$(printf 'validated\nkept\nrefreshed')" ]
 
 eval "$(function_body "$init_file" install_check)"
+eval "$(function_body "$init_file" apk_preserve_manual_stop)"
 eval "$(function_body "$init_file" installation_complete)"
 YAML_JOB_RUNTIME_DIR="$test_tmp"
 disabled_integration_clean() { [ "$scenario" != disabled_dns ]; }

@@ -4923,6 +4923,27 @@ disabled_integration_clean() {
 	case "$dhcp" in *".${DNSMASQ_OWNER_OPTION}="*) return 1 ;; esac
 }
 
+# default_postinst calls the coordinator even after a manual stop. Match
+# both the generated package script and its parent APK process. A leftover
+# snapshot alone must never block boot or an independent explicit start.
+apk_preserve_manual_stop() {
+	local snapshot resume key parent rest
+	[ "${APK_SCRIPT:-}:${PKG_UPGRADE:-}:${pkgname:-}" = post-upgrade:1:luci-app-adguardhome ] || return 1
+	case "${action:-}" in start|install_check) ;; *) return 1 ;; esac
+	snapshot="$NORMALIZER_RUNTIME_DIR/apk-core-before"
+	[ -f "$YAML_JOB_RUNTIME_DIR/removing" ] || return 1
+	[ -f "$snapshot" ] && root_private_directory "$NORMALIZER_RUNTIME_DIR" &&
+		bounded_private_file "$snapshot" && IFS= read -r resume <"$snapshot" || return 1
+	case "$resume" in stopped:*) ;; *) return 1 ;; esac
+	while read -r key parent rest; do
+		[ "$key" = PPid: ] || continue
+		case "$parent" in ''|0*|*[!0-9]*) return 1 ;; esac
+		[ "$resume" = "stopped:$parent" ]
+		return
+	done 2>/dev/null <"/proc/$PPID/status"
+	return 1
+}
+
 # default_postinst does not propagate init-script start failures. Check the
 # resulting listener and DNS integration without repeating the startup work.
 install_check() (
@@ -4933,7 +4954,7 @@ install_check() (
 		failure='incomplete installation; resolve the upgrade error and run apk fix --reinstall luci-app-adguardhome'
 	elif ! read_settings; then
 		failure='unable to read valid service settings and runtime paths'
-	elif [ "$service_enabled" != 1 ]; then
+	elif [ "$service_enabled" != 1 ] || apk_preserve_manual_stop; then
 		if official_running; then
 			failure='the disabled core is still running'
 		elif [ "$?" != 1 ]; then
@@ -7353,18 +7374,22 @@ reconcile() {
 }
 
 core_package_fingerprint() {
-	local path
+	local path watch_plugin=0
 	# APK replaces package files by rename, including same-version reinstalls.
 	# ls includes inode/size/mtime without requiring the optional stat applet or
 	# reading the whole core binary. Never interpret this snapshot as shell code.
 	# ponytail: APK rename is the boundary; use a hash if in-place updates are supported.
+	# A bare upgrade may replace only the plugin. Its default_postinst
+	# starts the service even when the coordinator was manually stopped.
+	case "${1:-}" in stopped:*) watch_plugin=1 ;; esac
 	set -- "$CORE_BINARY" "$OFFICIAL_SERVICE"
 	if ! installation_complete; then
 		# Distinguish an old failed installation from a new failure.
 		# Reinstalling the plugin replaces this inode even at equal version.
 		printf 'incomplete\n'
-		set -- "$@" "${initscript:-/etc/init.d/AdGuardHome}"
+		watch_plugin=1
 	fi
+	[ "$watch_plugin" = 0 ] || set -- "$@" "${initscript:-/etc/init.d/AdGuardHome}"
 	for path in "$@"; do
 		if [ -e "$path" ] || [ -L "$path" ]; then
 			LC_ALL=C ls -lni "$path" 2>/dev/null || return 1
@@ -7434,7 +7459,6 @@ apk_commit() {
 		(umask 077; mkdir "$NORMALIZER_RUNTIME_DIR") || return 1
 	fi
 	root_private_directory "$NORMALIZER_RUNTIME_DIR" || return 1
-	current="$(core_package_fingerprint)" || return 1
 	if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
 		bounded_private_file "$snapshot" || return 1
 	fi
@@ -7485,6 +7509,7 @@ apk_commit() {
 			fi
 			[ "$operation" != remove ] || prestop=1
 		fi
+		current="$(core_package_fingerprint "$resume")" || return 1
 		temporary="$(mktemp "${NORMALIZER_RUNTIME_DIR}/.apk-core.XXXXXX")" || return 1
 		if ! { [ -z "$resume" ] || printf '%s\n' "$resume"; } >"$temporary" ||
 		   ! printf '%s\n' "$current" >>"$temporary" ||
@@ -7522,6 +7547,7 @@ apk_commit() {
 				{ IFS= read -r resume && previous="$(cat)"; } <"$snapshot" || return 1
 				;;
 		esac
+		current="$(core_package_fingerprint "$resume")" || return 1
 		[ "$previous" = "$current" ] || changed=1
 		if [ "$changed" = 0 ] && [ "$operation" != remove ]; then
 			case "$current" in
@@ -7908,7 +7934,11 @@ start_service() {
 	fi
 	run_locked prepare_wrapper_locked || prepare_rc=$?
 	case "$prepare_rc" in
-		0) START_PREPARED=1 ;;
+		0)
+			# A normal return would still submit an instance map to procd.
+			if apk_preserve_manual_stop; then exit 0; fi
+			START_PREPARED=1
+			;;
 		2)
 			START_PREPARED=1
 			START_DISABLED=1

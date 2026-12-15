@@ -14,7 +14,7 @@ trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
 YAML_JOB_RUNTIME_DIR="$test_tmp"
-for name in record_ready_core_runtime monitor_needed declare_monitor_instance sync_monitor_instance installation_complete start_service \
+for name in record_ready_core_runtime monitor_needed declare_monitor_instance sync_monitor_instance installation_complete apk_preserve_manual_stop start_service \
 	orchestrate_core_locked reconcile_core_locked monitor_interval_locked; do
 	eval "$(function_body "$init_file" "$name")"
 done

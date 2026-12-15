@@ -97,7 +97,15 @@ for mode in standalone batch; do
 done
 "$coordinator" memory_writeback || fail 'Live write-back after core reinstall'
 "$coordinator" stop || fail 'Manual stop'
+logger -t agh-test manual-stop-before-reinstall
 require_success luci-app-adguardhome
+# A final stopped state used to hide a complete start/stop in the middle
+# of the transaction. The existing procd and core both report startup.
+logread | awk '
+	/agh-test: manual-stop-before-reinstall/ { seen = 1; next }
+	seen && /AdGuard Home coordinator start|dnsproxy: listening to/ { started = 1 }
+	END { exit !(seen && !started) }
+' || fail 'Plugin reinstall transiently started the manually stopped service'
 if /etc/init.d/adguardhome running || [ -e "$ram" ] || uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner'; then
 	fail 'Plugin reinstall overrode a manual stop'
 fi
