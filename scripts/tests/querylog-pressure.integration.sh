@@ -133,7 +133,7 @@ rm "$data/$current" "$target/$current"
 	[[ -s "$target/$old" && -s "$target/$current" ]]
 	mount -o remount,rw "$target"
 	budget=$(plan)
-	[[ $budget == 'inodes 4 .' && $(probe save "$budget" online) == '. 1' ]]
+	[[ $budget == 'inodes=1 4 .' && $(probe save "$budget" online) == '. 1' ]]
 	[[ ! -e "$target/$old" && -s "$target/$current" ]]
 	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse --inplace \
 		--no-whole-file --fsync --exclude="/$old" -- "$data/" "$target/"
@@ -142,6 +142,45 @@ rm "$data/$current" "$target/$current"
 	rm "$data/$current" "$data/$old" "$data/ordinary"
 )
 echo 'ok - exhausted backing inodes release only the rotation, read-only targets retain both'
+# The two checks must share one inode budget. Both would pass separately
+# with one slot left, and rsync would create the log before stats.db.
+(
+	mount -t tmpfs -o size=8m,nr_inodes=3,uid=853,gid=853,mode=700 tmpfs "$target"
+	trap 'umount "$target"' EXIT
+	config ''
+	write "$data/$current" 4
+	write "$data/stats.db" 4
+	budget=$(plan)
+	decision=$(probe save "$budget" online)
+	[[ -z $decision ]]
+	# Consume one inode between the walk and the final space check.
+	write "$target/extra" 4
+	[[ $(probe save "$budget" online) == '. 2' ]]
+	[[ $(probe save "$(plan stopped)" stopped) == '. 2' ]]
+	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse --inplace \
+		--no-whole-file --fsync --exclude="/$old" --exclude="/$current" -- "$data/" "$target/"
+	cmp "$data/stats.db" "$target/stats.db"
+	[[ ! -e $target/$current && -s $data/$current && -s $target/extra ]]
+	rm "$target/stats.db" "$data/stats.db"
+	# Two new logs compete for that same last slot. Prefer the current log.
+	write "$data/$old" 4
+	[[ $(probe save "$(plan)" online) == '. 1' ]]
+	rm "$data/$current" "$data/$old"
+)
+# Even reclaiming the only log cannot fit two new ordinary entries.
+(
+	mount -t tmpfs -o size=8m,nr_inodes=2,uid=853,gid=853,mode=700 tmpfs "$target"
+	trap 'umount "$target"' EXIT
+	config ''
+	write "$target/$old" 4
+	write "$data/stats.db" 4
+	write "$data/rules.txt" 4
+	if probe save "$(plan)" online 2>"$base/inode-error"; then exit 1; fi
+	grep -q 'Insufficient inodes' "$base/inode-error"
+	[[ -s $target/$old ]]
+	rm "$data/stats.db" "$data/rules.txt"
+)
+echo 'ok - shared inode budget prioritizes the database and avoids futile log deletion'
 # A sparse non-log pair can fit its full allocation while the new current
 # log needs the last inode. The sparse fast path must still check that inode.
 (
@@ -238,7 +277,7 @@ echo 'ok - sparse log omissions require equal contents and never outlive one tra
 	write "$data/ordinary" 64
 	write "$target/fill" 6144
 	budget=$(plan stopped)
-	[[ $budget == '64 query logs' && $(probe save "$budget" stopped) == 'query logs 1' ]]
+	[[ $budget == 'inodes=1 64 query logs' && $(probe save "$budget" stopped) == 'query logs 1' ]]
 	[[ ! -e "$target/query logs/$old" ]]
 	mv "$data/query logs" "$data/previous"
 	mkdir "$data/query logs"
@@ -249,7 +288,7 @@ echo 'ok - sparse log omissions require equal contents and never outlive one tra
 	write "$target/query logs/$old" 64
 	cp "$work/AdGuardHome.yaml" "$work/new"
 	mv "$work/new" "$work/AdGuardHome.yaml"
-	[[ $(plan stopped) == '2048 /' ]]
+	[[ $(plan stopped) == 'inodes=1 2048 /' ]]
 	if probe save "$budget" stopped 2>/dev/null; then exit 1; fi
 	# A writer switching to the disk data tree must block the entire save,
 	# including a change between the planner and the final pressure check.
@@ -395,7 +434,7 @@ for extra in 1024 1536 2048; do
 	write "$target/$old" 512
 	write "$target/$current" 512
 	write "$data/stats.db" "$extra"
-	[[ $(plan) == "$((extra + 256)) ." ]]
+	[[ $(plan) == "inodes=1 $((extra + 256)) ." ]]
 	case "$extra" in
 		1024) [[ $(guard save) == '. 1' && -s $target/$current ]] ;;
 		1536) [[ $(guard save) == '. 2' && ! -e $target/$current ]] ;;
