@@ -194,18 +194,20 @@ for unprivileged_mutator in \
 	fi
 done
 
-# The persistent directory is always reused: cp overwrites matching files while
+# The persistent directory is always reused: rsync overwrites matching files while
 # retaining unrelated files.  No clear/recreate path is permitted.
 # shellcheck disable=SC2016
 printf '%s\n' "$copy_body" | grep -Fq -- 'uid853_data_tree_is_writable "$target"' || {
 	printf 'direct live data copy does not detect an unwritable persistent data tree\n' >&2
 	exit 1
 }
-# These are intentionally literal source fragments.
+# Exercise real hard links and foreign owners in memory_prepare_access.test.sh.
+# Keep each scan in one lowered process, independent of the file count.
 # shellcheck disable=SC2016
-for ownership_guard in '$3 != uid' '$4 != gid' '$2 == 1' '"$ADGUARD_UID" "$ADGUARD_GID"'; do
+for ownership_guard in '-c "${ADGUARD_UID}:${ADGUARD_GID}"' \
+	'-n AGHDataAccess -x /usr/bin/ucode -- "$RAM_RUNTIME_HELPER" writable "$1"'; do
 	if ! printf '%s\n' "$writable_body" | grep -Fq -- "$ownership_guard"; then
-		printf 'direct live data copy does not reject foreign-owned target entries: %s\n' \
+		printf 'direct live data copy lost the lowered metadata check: %s\n' \
 			"$ownership_guard" >&2
 		exit 1
 	fi

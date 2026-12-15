@@ -166,6 +166,8 @@ async function testLogErrorPresentation() {
 	partialFailure.definition.render.call(partialFailure.definition, initial);
 	assert.equal(partialFailure.definition.logOutputs.core.value, 'core-old');
 	assert.equal(partialFailure.definition.logOutputs.plugin.value, 'plugin-old');
+	assert.equal(partialFailure.definition.logOutputs.plugin.textContent, '',
+		'the first log must not remain in the defaultValue text node across refreshes');
 	partialFailure.definition.lineSelect.value = '100';
 	refresh = true;
 	await partialFailure.definition.handleRefresh.call(partialFailure.definition);
@@ -180,6 +182,23 @@ async function testLogErrorPresentation() {
 	assert.match(partialFailure.notifications[0].text, /Unable to read the AdGuard Home core log: core refresh failed/);
 	assert.equal(partialFailure.successes.length, 0,
 		'a partial refresh failure must not be reported as a successful refresh');
+
+	for (const broken of [ { source: 'core', lines: 0 }, { source: 'core', log: '', lines: null } ]) {
+		let reads = 0;
+		const state = loadLogView(() => ({
+			core: ++reads === 1 ? { source: 'core', log: 'keep me', lines: 1 } : broken,
+			plugin: { source: 'plugin', log: 'updated', lines: 1 },
+		}));
+		const view = state.definition;
+		view.render(await view.load());
+		const pending = view.handleRefresh();
+		await view.handleRefresh();
+		await pending;
+		assert.equal(reads, 2, 'one refresh at a time, even when called without a button');
+		assert.equal(view.logOutputs.core.value, 'keep me');
+		assert.equal(view.lineSelect.disabled, false);
+		assert.match(state.notifications[0].text, /log source response was invalid/);
+	}
 }
 
 const helpers = [
@@ -210,17 +229,28 @@ const sandbox = {
 	join: (separator, array) => array.join(separator),
 	substr: (value, start, count) => value.substr(start, count),
 	index: (value, search) => value.indexOf(search),
+	create_pipe: () => [ 8, 9 ].map(fd => ({ fileno: () => fd, close() {} })),
 	popen(command, mode) {
 		assert.equal(mode, 'r');
-		// Execute the actual session wrapper, substituting only the logd reader.
+		// Supply the watchdog's inherited descriptors and substitute logd.
 		const reader = stalled ? 'sleep 15' : `busybox grep -E "$2"; return ${logStatus}`;
-		const script = command
-			.replace('/usr/bin/setsid /bin/sh', '/usr/bin/setsid busybox ash')
-			.replace('exec 9>&1', `logread() { ${reader}; }\nexec 9>&1`)
+		const setup = `
+			dir=$(busybox mktemp -d) || exit 1
+			busybox mkfifo "$dir/watch" || exit 1
+			exec 8<>"$dir/watch" 9>&8
+			busybox rm "$dir/watch" && busybox rmdir "$dir" || exit 1
+		`;
+		// WSL may launch the shell as a process-group leader. In that
+		// case util-linux setsid forks and must wait for the real command.
+		const script = setup + command
+			.replace('/usr/bin/setsid /bin/sh', process.platform === 'win32'
+				? '/usr/bin/setsid --wait busybox ash' : '/usr/bin/setsid busybox ash')
+			.replace('guard=$!', `guard=$!\nlogread() { ${reader}; }`)
 			.replace('/sbin/logread', 'logread');
 		const args = [ 'ash', '-c', script ];
+		const distro = process.env.WSL_DISTRO_NAME ? [ '-d', process.env.WSL_DISTRO_NAME ] : [];
 		logProcess = process.platform === 'win32'
-			? spawnSync('wsl.exe', [ '--exec', 'busybox', ...args ], { input: logInput, encoding: 'utf8', windowsHide: true, timeout: 8000 })
+			? spawnSync('wsl.exe', [ ...distro, '--exec', 'busybox', ...args ], { input: logInput, encoding: 'utf8', windowsHide: true, timeout: 8000 })
 			: spawnSync('busybox', args, { input: logInput, encoding: 'utf8', timeout: 8000 });
 		assert.ifError(logProcess.error);
 		let offset = 0;

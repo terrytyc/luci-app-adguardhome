@@ -24,6 +24,19 @@ BEGIN {
 		copying = 1
 	}
 }
+# The installed init still accepts both legacy actions, but the wait loops
+# already live in the two procd entry points. Keep one copy of each.
+init_out {
+	if (/^(monitor_wait|monitor_terminate|monitor|querylog_monitor)\(\) \{$/) {
+		omit = 1
+		if (key == "monitor" || key == "querylog_monitor") {
+			script = key == "monitor" ? "monitor" : "querylog-monitor"
+			print key "() { exec /bin/sh /usr/share/luci-app-adguardhome/" script ".sh; }" > init_out
+		}
+	}
+	if (!omit) print > init_out
+	if (/^}$/) omit = 0
+}
 copying {
 	if (coordinator) sub(/run_locked /, "monitor_dispatch ")
 	print
@@ -32,7 +45,7 @@ copying {
 END {
 	for (key in variables) if (found[key] != 1) exit 1
 	for (key in functions) if (found[key] != 1) exit 1
-	if (copying) exit 1
+	if (copying || omit) exit 1
 	if (coordinator) {
 		# Keep lifecycle functions in the per-round command substitution.
 		# procd.sh acquires FD 1000 on load. Load only once before monitor()

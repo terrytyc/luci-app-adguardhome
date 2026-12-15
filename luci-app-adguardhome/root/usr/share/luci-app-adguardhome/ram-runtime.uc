@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 'use strict';
-import { lstat, open, opendir, realpath, stat } from 'fs';
+import { access, lstat, open, opendir, realpath, stat } from 'fs';
 
 const runtime = '/tmp/luci-app-adguardhome-memory';
 const work = runtime + '/work';
@@ -69,15 +69,94 @@ function layout(backing) {
 		stored === ARGV[4] + ':' + ARGV[5] && active === ARGV[6] + ':' + ARGV[7];
 }
 
-// APK handoff only, under uid 853 with both writers stopped. Stream bytes
-// instead of trusting a timestamp or constructing an in-memory manifest.
-function unchanged(path, before) {
-	let now = lstat(path);
+function same_node(now, before) {
 	return now && now.type == before.type && now.inode == before.inode &&
-		now.dev.major == before.dev.major && now.dev.minor == before.dev.minor &&
-		now.size == before.size && now.ctime == before.ctime && now.mtime == before.mtime;
+		now.dev.major == before.dev.major && now.dev.minor == before.dev.minor;
 }
 
+function opened(handle, before) {
+	return handle && same_node(stat('/proc/self/fd/' + handle.fileno()), before);
+}
+
+function unchanged(path, before) {
+	let now = lstat(path);
+	return same_node(now, before) && now.size == before.size &&
+		now.mode == before.mode && now.uid == before.uid &&
+		now.gid == before.gid && now.nlink == before.nlink &&
+		now.ctime == before.ctime && now.mtime == before.mtime;
+}
+
+// A workdir itself can be an external volume. Nothing inside it may be
+// another mount, including same-device binds. Hash the stream for root
+// walks: sha256_file() uses st_size, which is zero for this proc file.
+function mount_stamp(tree, mode) {
+	let mounts = open('/proc/self/mountinfo', 'r'), stamp = '';
+	let hash = mode == 'writable' ? null : require('digest').sha256;
+	if (!mounts)
+		return null;
+	for (let line; (line = mounts.read('line')); ) {
+		let path = split(line, ' ')[4];
+		if (!path || (path == tree && mode != 'official') || index(path, tree + '/') == 0)
+			return null;
+		stamp = hash ? hash(stamp + line) : true;
+	}
+	return mounts.error() || !mounts.close() ? null : stamp;
+}
+
+// Pin each directory and inspect one child at a time. Never open a regular
+// file as root. Neither chown nor in-place rsync may affect a second name.
+function scan(tree, mode, page) {
+	let root = lstat(tree), stack = [], writable = mode == 'writable';
+	let before = mount_stamp(tree, mode), blocks = 0, logical = 0;
+	if (!before || root?.type != 'directory' || realpath(tree) !== tree ||
+	    (writable && !access(tree, 'rwx')))
+		return false;
+	function enter(path, s, filters) {
+		if (writable && (s.uid != 853 || s.gid != 853 || (s.mode & 0700) != 0700))
+			return false;
+		let dir = opendir(path);
+		if (!opened(dir, s))
+			return false;
+		blocks += s.blocks;
+		push(stack, { dir, path, s, filters, base: '/proc/self/fd/' + dir.fileno() + '/' });
+		return true;
+	}
+	if (!enter(tree, root, false))
+		return false;
+	while (length(stack)) {
+		let p = stack[length(stack) - 1], name = p.dir.read();
+		if (name == null) {
+			if (p.dir.error() || !p.dir.close() || !unchanged(p.path, p.s))
+				return false;
+			pop(stack);
+			continue;
+		}
+		if (name == '.' || name == '..')
+			continue;
+		let path = p.base + name, s = lstat(path);
+		if (!s || s.dev.major != root.dev.major || s.dev.minor != root.dev.minor)
+			return false;
+		if (s.type == 'directory') {
+			if (!enter(path, s, length(stack) == 1 && name == 'filters'))
+				return false;
+		}
+		else if (s.type != 'file' || s.nlink != 1 ||
+		         (writable && (s.uid != 853 || s.gid != 853 || (s.mode & 0600) != 0600)))
+			return false;
+		else if (page && !(p.filters && match(name, /^\.[0-9]+\.txt[0-9]+$/))) {
+			blocks += s.blocks;
+			logical += ((s.size + page - 1) / page) * (page / 1024);
+		}
+	}
+	if (before !== mount_stamp(tree, mode))
+		return false;
+	if (page)
+		printf('%d\n', max((blocks + 1) / 2, logical));
+	return true;
+}
+
+// APK handoff only, under uid 853 with both writers stopped. Stream bytes
+// instead of trusting a timestamp or constructing an in-memory manifest.
 let budget = 100000;
 function same(src, dst, depth) {
 	if (depth > 24 || --budget < 0)
@@ -88,12 +167,13 @@ function same(src, dst, depth) {
 		return false;
 	if (x.type == 'directory') {
 		let a = opendir(src), b = opendir(dst), count = 0;
-		if (!a || !b)
+		if (!opened(a, x) || !opened(b, y))
 			return false;
+		let from = '/proc/self/fd/' + a.fileno() + '/', to = '/proc/self/fd/' + b.fileno() + '/';
 		for (let name; (name = a.read()) != null; ) {
 			if (name == '.' || name == '..')
 				continue;
-			if (!same(src + '/' + name, dst + '/' + name, depth + 1))
+			if (!same(from + name, to + name, depth + 1))
 				return false;
 			count++;
 		}
@@ -108,8 +188,7 @@ function same(src, dst, depth) {
 		if (x.type != 'file' || x.nlink != 1 || y.nlink != 1 || x.size != y.size)
 			return false;
 		let a = open(src, 'r'), b = open(dst, 'r');
-		if (!a || !b || stat('/proc/self/fd/' + a.fileno())?.inode != x.inode ||
-		    stat('/proc/self/fd/' + b.fileno())?.inode != y.inode)
+		if (!opened(a, x) || !opened(b, y))
 			return false;
 		for (let left = x.size; left > 0; left -= 65536) {
 			let size = min(left, 65536), bytes = a.read(size);
@@ -125,6 +204,10 @@ function same(src, dst, depth) {
 
 if (ARGV[0] == 'layout' && length(ARGV) == 8)
 	exit(layout(ARGV[1]) ? 0 : 1);
+if ((ARGV[0] == 'writable' || ARGV[0] == 'official') && length(ARGV) == 2)
+	exit(scan(ARGV[1], ARGV[0], 0) ? 0 : 1);
+if (ARGV[0] == 'size' && length(ARGV) == 3 && match(ARGV[2], /^(4|8|16|32|64)$/))
+	exit(scan(ARGV[1], 'size', +ARGV[2] * 1024) ? 0 : 1);
 if (ARGV[0] == 'same' && length(ARGV) == 2)
 	exit(same(ram, ARGV[1] + '/data', 0) ? 0 : 1);
 exit(2);

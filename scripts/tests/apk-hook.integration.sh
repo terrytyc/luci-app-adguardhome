@@ -77,7 +77,7 @@ official_running() { [ -f /core-running ]; }
 # Model procd independently of the official core PID. A manual coordinator
 # stop removes the object. Losing only the supervised core leaves it present.
 ubus() {
-	[ "$*" = '-S call service list {"name":"AdGuardHome"}' ] || return 1
+	[ "$*" = '-t 2 -S call service list {"name":"AdGuardHome"}' ] || return 1
 	if [ -f /coordinator-active ]; then printf '{"AdGuardHome":{}}\n'; else printf '{}\n'; fi
 }
 jsonfilter() { [ "$*" = '-e @.AdGuardHome' ] && sed -n 's/^{"AdGuardHome":{}}$/{}/p'; }

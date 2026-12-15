@@ -2,7 +2,7 @@
 set -eu
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 . "$script_dir/lib/function-body.sh"
-for name in memory_copy_live_data_locked memory_walk_data memory_verify_running_mount \
+for name in official_stopped memory_copy_live_data_locked memory_walk_data memory_verify_running_mount \
 	ram_paths_compatible memory_paths_verified \
 	memory_collect_old_rules; do
 	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" "$name")"
@@ -121,6 +121,12 @@ stat_value() { sed -n "s/^$1: *//p" "$temporary/stats" | tr -cd 0-9; }
 	done
 )
 
+(
+	official_pid() { return 2; }
+	if memory_copy_live_data_locked; then exit 1; else [ "$?" = 1 ]; fi
+	official_pid() { return 1; }
+	if memory_copy_live_data_locked; then exit 1; else [ "$?" = 2 ]; fi
+)
 memory_copy_live_data_locked
 [ "$(stat_value 'Number of regular files transferred')" = 3 ]
 [ "$(cat "$target/changed")" = 'new!' ]
@@ -385,6 +391,9 @@ cmp "$source/filters/100 101.txt.old" "$target/filters/100 101.txt.old"
 printf 'filters:\n  - id: 200\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 official_running() { return 0; }
 if memory_prune_stopped_data_locked; then exit 1; fi
+# A failed service lookup is also insufficient proof that no writer remains.
+official_running() { return 2; }
+if memory_prune_stopped_data_locked || memory_copy_stopped_data_locked; then exit 1; fi
 [ -f "$source/filters/100.txt.old" ]
 official_running() { return 1; }
 memory_copy_stopped_data_locked

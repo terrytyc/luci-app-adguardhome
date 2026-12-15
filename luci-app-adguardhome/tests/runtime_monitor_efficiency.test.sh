@@ -87,6 +87,12 @@ TEST_ENABLED=1
 TEST_MODE=dnsmasq-upstream
 reconcile_core_locked
 [ "$(cat "$events")" = "$(printf 'settings\ndns-port\nsnapshot\nsocket\nintegration')" ]
+(
+	: >"$events"
+	official_socket_snapshot() { record unavailable; return 2; }
+	if reconcile_core_locked; then exit 1; fi
+	[ "$(cat "$events")" = "$(printf 'settings\ndns-port\nunavailable')" ]
+)
 
 # A failed read can never establish DNS. Keep the previous route only when
 # the owned sockets and the complete previously managed rule still agree.

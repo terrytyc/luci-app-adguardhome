@@ -24,6 +24,10 @@ case "${AGH_SCENARIO:-}" in
 	'') ;;
 	core-package|ram-paths|profile)
 		cp "$(dirname -- "$0")/scenarios/$AGH_SCENARIO.sh" "$root/test/scenario"
+		if [[ $AGH_SCENARIO == profile && ${AGH_PROFILE_PEAKS:-0} == 1 ]]; then
+			cc -O2 -static -Wall -Wextra -Werror -o "$root/test/peak" \
+				"$(dirname -- "$0")/measure-processes.c"
+		fi
 		;;
 	*) echo "Unknown target APK scenario" >&2; exit 1 ;;
 esac
@@ -61,6 +65,25 @@ wait_for() {
 		[ "$attempts" -gt 0 ] || fail "Missing ubus object $1"
 		sleep 1
 	done
+}
+
+# Both startup and installation may release the lock just before the first
+# monitor tick. Only the documented, transient busy response is retryable.
+check_storage_mode() {
+	local mode="$1" status rc attempt
+	for attempt in 1 2 3 4 5; do
+		rc=0
+		status=$(/etc/init.d/AdGuardHome memory_status) || rc=$?
+		if [ "$rc" = 0 ]; then
+			printf '%s\n' "$status" | grep -x "active=$mode" >/dev/null
+			return
+		fi
+		[ "$rc" = 2 ] && [ "$status" = 'requested=unknown
+active=busy' ] || return 1
+		echo "Storage status busy, retry $attempt" >&2
+		sleep 1
+	done
+	return 1
 }
 
 ip link set lo up

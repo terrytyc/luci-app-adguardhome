@@ -204,6 +204,10 @@ config luci 'luci'
 
 确认数据已备份、占用或存储问题已解除，且软件源仍提供已安装版本后，可在根目录执行 `apk fix --reinstall luci-app-adguardhome` 恢复安装，再执行 `/etc/init.d/AdGuardHome install_check` 核对服务状态。`AdGuardHome.yaml.apk-new` 是软件包提供的候选文件，请保留自己的生效配置。
 
+## 性能与回归测试
+
+[3.8.0 后续审计与实测](docs/runtime-audit-3.8.md) 记录了启停、RAM 回写及日志读取的开销、测试环境与复测方法。
+
 ## 版本规则
 
 从 `3.5.1` 起，插件、中文包和 LuCI 概览使用相同的三段式版本号，Git 标签在版本号前加 `v`。已发布的历史版本保留原名。

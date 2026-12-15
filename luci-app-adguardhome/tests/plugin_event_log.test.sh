@@ -10,7 +10,7 @@ trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
-for name in record_ready_core_runtime service_started stop_service wait_for_core_stopped settings_update_locked \
+for name in official_stopped record_ready_core_runtime service_started stop_service wait_for_core_stopped settings_update_locked \
 	tls_refresh_locked start_official_core; do
 	eval "$(function_body "$init_file" "$name")"
 done
@@ -281,7 +281,10 @@ done
 		esac
 	}
 	sync_official_uci() { sync_tls_access; }
-	official_running() { [ "$CORE_RUNNING" = 1 ]; }
+	official_running() {
+		[ "$TLS_FAILURE" != status ] || return 2
+		[ "$CORE_RUNNING" = 1 ]
+	}
 	clear_recorded_integration_locked() { [ "$TLS_FAILURE" != cleanup ]; }
 	wait_for_core_stopped() { [ "$CORE_RUNNING" = 0 ]; }
 	OFFICIAL_SERVICE=acme_test_service
@@ -290,7 +293,7 @@ done
 		[ "$1" != "$TLS_FAILURE" ] || return 1
 		case "$1" in stop) CORE_RUNNING=0 ;; start) CORE_RUNNING=1 ;; esac
 	}
-	for TLS_FAILURE in cleanup stop start; do
+	for TLS_FAILURE in status cleanup stop start; do
 		CORE_RUNNING=1 UCI_FINGERPRINT=old SYNC_FINGERPRINT=new
 		: >"$official_log"
 		rc=0

@@ -10,6 +10,7 @@
 // ponytail: keep large files on the native textarea instead of rebuilding a full syntax DOM.
 const MAX_HIGHLIGHT_LENGTH = 128 * 1024;
 const MAX_HIGHLIGHT_LINES = 5000;
+const MAX_CONFIG_BYTES = 512 * 1024;
 // WebKit can give one very long line different widths in a textarea and pre.
 const MAX_HIGHLIGHT_LINE_LENGTH = 32 * 1024;
 const HIGHLIGHT_RESUME_DELAY = 500;
@@ -25,7 +26,7 @@ const callSetYaml = rpc.declare({
 	object: 'luci.adguardhome',
 	method: 'set_yaml',
 	params: [ 'content', 'sha256' ],
-	expect: { '': { accepted: false, token: '', reused: false } },
+	expect: { '': {} },
 	reject: true,
 });
 
@@ -46,12 +47,18 @@ const callGetYamlUpdate = rpc.declare({
 });
 
 function normalizeYaml(result) {
+	// The backend never returns an empty file. Do not turn a missing body
+	// into an empty but writable editor, especially on a post-save read.
+	if (typeof result?.error === 'string' && result.error)
+		throw new Error(result.error);
+	if (typeof result?.content !== 'string' || !result.content ||
+	    typeof result.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(result.sha256))
+		throw new Error(_('The YAML configuration is unavailable.'));
 	return {
-		content: typeof result?.content === 'string' ? result.content.replace(/\r\n?/g, '\n') : '',
-		sha256: typeof result?.sha256 === 'string' ? result.sha256 : '',
+		content: result.content.replace(/\r\n?/g, '\n'),
+		sha256: result.sha256,
 		contentHash: typeof result?.content_sha256 === 'string' ? result.content_sha256 : '',
 		path: typeof result?.path === 'string' ? result.path : '',
-		error: typeof result?.error === 'string' && result.error ? result.error : null,
 	};
 }
 
@@ -63,6 +70,13 @@ function uncertainYamlUpdateError(message = _('The YAML update outcome is unknow
 	const error = new Error(message);
 	error.yamlUpdateUncertain = true;
 	return error;
+}
+
+function validYamlPayload(content) {
+	// Match update_yaml() before LuCI serializes a large RPC request. A
+	// UTF-16 code unit uses at most three bytes after UTF-8 encoding.
+	return !!content && content.length <= MAX_CONFIG_BYTES && !content.includes('\0') &&
+		(content.length * 3 <= MAX_CONFIG_BYTES || new TextEncoder().encode(content).length <= MAX_CONFIG_BYTES);
 }
 
 function escapeHtml(value) {
@@ -157,8 +171,13 @@ function highlightYaml(lines, activeLine) {
 function yamlActiveLine(content, cursor) {
 	let activeLine = 0;
 	for (let offset = content.indexOf('\n'); offset >= 0 && offset < cursor;
-	     offset = content.indexOf('\n', offset + 1))
-		activeLine++;
+	     offset = content.indexOf('\n', offset)) {
+		// Skip runs of empty lines without calling indexOf for every byte.
+		do {
+			activeLine++;
+			offset++;
+		} while (offset < cursor && content.charCodeAt(offset) === 10);
+	}
 	return activeLine;
 }
 
@@ -228,9 +247,7 @@ return view.extend({
 				callGetYaml,
 				pageScope,
 			));
-			return result.error
-				? { ...result, error: new Error(result.error), pageScope }
-				: { ...result, pageScope };
+			return { ...result, pageScope };
 		} catch (error) {
 			if (operation.isPageInactiveError(error))
 				return operation.abandonInactiveLoad(error);
@@ -323,7 +340,11 @@ return view.extend({
 			keyup: () => this.updateActiveYamlLine(),
 			select: () => this.updateActiveYamlLine(),
 			selectionchange: () => this.updateActiveYamlLine(),
-		}, [ result.content ]);
+		});
+		// Avoid retaining the original file in a textarea defaultValue text
+		// node after a reload, including credentials from an old revision.
+		this.yamlEditor.value = result.content;
+		this.yamlEditor.setSelectionRange?.(0, 0);
 		// Both layers start at x=0 in a separate viewport. The gutter never
 		// contributes to the native textarea's padding or scroll offset.
 		this.yamlViewport = E('div', { class: 'adguardhome-yaml-viewport' }, [
@@ -454,11 +475,6 @@ return view.extend({
 			callGetYaml,
 			this.pageScope,
 		));
-		if (result.error)
-			throw new Error(result.error);
-		if (!result.sha256)
-			throw new Error(_('The YAML configuration is unavailable.'));
-
 		// The job reports the final bytes after any core migration. The CAS
 		// revision also includes the path and is only used for the next save.
 		if (saved && (!saved.path || result.path !== saved.path || result.contentHash !== saved.contentHash))
@@ -482,6 +498,8 @@ return view.extend({
 
 	updateDraftStatus() {
 		const dirty = this.hasDraft();
+		if (this.draftStatus.hidden === !dirty)
+			return;
 		this.draftStatus.hidden = !dirty;
 		if (this.yamlBeforeUnload) {
 			if (dirty)
@@ -611,8 +629,11 @@ return view.extend({
 		}
 
 		const content = String(this.yamlEditor.value ?? '');
-		const lines = this.yamlMisaligned || content.length > MAX_HIGHLIGHT_LENGTH ? null : content.split('\n');
-		const count = lines ? lines.length : yamlActiveLine(content, content.length) + 1;
+		// Count before splitting. A 128 KiB paste can contain 131073 lines
+		// even though it fits the character limit for syntax highlighting.
+		const count = yamlActiveLine(content, content.length) + 1;
+		const lines = this.yamlMisaligned || count > MAX_HIGHLIGHT_LINES || content.length > MAX_HIGHLIGHT_LENGTH
+			? null : content.split('\n');
 		let plainText = !fitsYamlHighlight(lines, content.length);
 		// Keep the native editor while typing near a limit. Restore once after
 		// an idle period, or immediately if the draft has shrunk substantially.
@@ -664,12 +685,13 @@ return view.extend({
 		const content = String(this.yamlEditor.value ?? '');
 		const activeLine = yamlSelectionLine(this.yamlEditor, content);
 
-		if (activeLine === this.activeYamlLine)
+		// selectionchange can run before input after a multiline insertion.
+		// Until the next redraw, only the old rows exist in the mirror.
+		const rows = this.yamlHighlight.children;
+		if (activeLine === this.activeYamlLine || !rows[activeLine])
 			return;
-		if (!this.yamlPlainText) {
-			this.yamlHighlight.children[this.activeYamlLine]?.classList.remove('active');
-			this.yamlHighlight.children[activeLine]?.classList.add('active');
-		}
+		rows[this.activeYamlLine]?.classList.remove('active');
+		rows[activeLine].classList.add('active');
 		this.activeYamlLine = activeLine;
 	},
 
@@ -728,6 +750,8 @@ return view.extend({
 	},
 
 	handleSaveClick() {
+		if (!this.yamlHash || this.operationBusy || !operation.isPageActive(this.pageScope) || !L.hasViewPermission())
+			return;
 		ui.showModal(_('Save YAML Configuration'), [
 			E('p', {}, _('The configuration will be validated and applied atomically. A running service will restart; a disabled service will remain stopped. Continue?')),
 			E('div', { class: 'right' }, [
@@ -751,12 +775,17 @@ return view.extend({
 
 	async saveYaml() {
 		const scope = this.pageScope;
-		if (!this.yamlHash || this.operationBusy || !operation.isPageActive(scope))
+		if (!this.yamlHash || this.operationBusy || !operation.isPageActive(scope) || !L.hasViewPermission())
 			return;
+
+		const content = String(this.yamlEditor.value ?? '').replace(/\r\n?/g, '\n');
+		if (!validYamlPayload(content)) {
+			operation.failure(_('YAML must be nonempty, contain no NUL characters and fit within 512 KiB in UTF-8.'));
+			return;
+		}
 
 		this.setBusy(true);
 		const path = this.yamlPath;
-		const content = String(this.yamlEditor.value ?? '').replace(/\r\n?/g, '\n');
 		const operationTicket = operation.start();
 
 		try {
@@ -768,9 +797,9 @@ return view.extend({
 				});
 			if (typeof accepted?.error === 'string' && accepted.error)
 				throw new Error(_(accepted.error));
-			if (accepted?.accepted !== true)
+			if (accepted?.accepted === false)
 				throw new Error(_('The server did not accept the YAML update job.'));
-			if (typeof accepted.token !== 'string' || !/^[0-9a-f]{32}$/.test(accepted.token))
+			if (accepted?.accepted !== true || typeof accepted.token !== 'string' || !/^[0-9a-f]{32}$/.test(accepted.token))
 				throw uncertainYamlUpdateError();
 
 			const result = await this.waitForYamlUpdate(accepted.token, scope);
@@ -821,7 +850,7 @@ return view.extend({
 
 	async resetYaml(discardDraft = false) {
 		const scope = this.pageScope;
-		if (!this.yamlHash || this.operationBusy || !operation.isPageActive(scope))
+		if (!this.yamlHash || this.operationBusy || !operation.isPageActive(scope) || !L.hasViewPermission())
 			return;
 		if (discardDraft !== true && this.hasDraft()) {
 			ui.showModal(_('Discard unsaved changes?'), [

@@ -58,11 +58,20 @@ return baseclass.extend({
 		let root = null;
 		let dispose = null;
 		let wasConnected = false;
+		let mountFrame = null;
 
 		const scope = {
 			attach(node, cleanup) {
 				root = node;
 				dispose = cleanup;
+				// LuCI inserts a rendered view after render() returns. Observe
+				// that first mount before a slow poll or request can complete.
+				wasConnected = node.isConnected === true;
+				if (node.isConnected === false && window.requestAnimationFrame)
+					mountFrame = window.requestAnimationFrame(() => {
+						mountFrame = null;
+						scope.active();
+					});
 				return node;
 			},
 
@@ -77,7 +86,16 @@ return baseclass.extend({
 					(document.documentElement?.contains(root) === true);
 				if (connected)
 					wasConnected = true;
-				return !wasConnected || connected;
+				if (!wasConnected || connected)
+					return true;
+
+				// Navigation outside the plugin need not create another scope.
+				// Retire this one permanently, even if its DOM is reattached.
+				window.removeEventListener('pagehide', this._pageHideGuard);
+				this._pageHideGuard();
+				if (this._modalVisible)
+					this._hide();
+				return false;
 			},
 		};
 
@@ -86,6 +104,10 @@ return baseclass.extend({
 				return;
 			hidden = true;
 			root = null;
+			if (mountFrame != null) {
+				window.cancelAnimationFrame(mountFrame);
+				mountFrame = null;
+			}
 			if (this._activeScope === scope) {
 				this._clearTimer();
 				this._generation++;
@@ -156,8 +178,13 @@ return baseclass.extend({
 			}
 
 			if (result != null) {
-				if (result.state === 'done')
+				if (result.state === 'done') {
+					// A truncated terminal reply cannot prove it is safe to retry.
+					if (typeof result.ok !== 'boolean' ||
+					    (result.indeterminate != null && typeof result.indeterminate !== 'boolean'))
+						throw makeError(messages.unknown);
 					return result;
+				}
 				if (typeof result.error === 'string' && result.error)
 					throw makeError(result.error);
 				if (result.state !== 'pending' && result.state !== 'running')

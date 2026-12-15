@@ -530,6 +530,7 @@ UCI_CONFIG_DIRECTORY="$test_tmp/config"
 UCI_DELTA_DIRECTORY="$test_tmp/delta"
 OFFICIAL_SERVICE=/bin/true
 CORE_RUNNING=1
+official_running() { [ "$CORE_RUNNING" = 1 ]; }
 CORE_STOPS=0
 DNS_CLEANUPS=0
 clear_recorded_integration_locked() { DNS_CLEANUPS=$((DNS_CLEANUPS + 1)); }
@@ -540,6 +541,11 @@ committed="$(cksum <"$test_tmp/config/adguardhome")"
 rc=0
 load_settings light || rc=$?
 [ "$rc:$MONITOR_SETTINGS_READY" = 2:0 ]
+(
+	official_running() { return 2; }
+	if reconcile_core_locked; then exit 1; fi
+	[ "$CORE_RUNNING:$CORE_STOPS:$DNS_CLEANUPS" = 1:0:0 ]
+)
 reconcile_core_locked
 [ "$CORE_RUNNING:$CORE_STOPS:$DNS_CLEANUPS" = 1:0:0 ]
 [ "$(uci changes adguardhome)" = "$before" ]

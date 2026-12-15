@@ -4,7 +4,7 @@ set -eu
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
 . "$script_dir/lib/function-body.sh"
-for name in check_core_config prepare_stopped_migration migrate_active_config; do
+for name in official_stopped check_core_config prepare_stopped_migration migrate_active_config; do
 	eval "$(function_body "$init_file" "$name")"
 done
 test_tmp="$(mktemp -d)"

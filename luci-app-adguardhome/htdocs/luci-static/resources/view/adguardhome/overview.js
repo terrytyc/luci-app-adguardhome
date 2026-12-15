@@ -57,7 +57,7 @@ const callSetSettings = rpc.declare({
 		'revision',
 		'force_restart',
 	],
-	expect: { '': { accepted: false, token: '', reused: false } },
+	expect: { '': {} },
 	reject: true,
 });
 
@@ -73,7 +73,7 @@ const callMemoryWriteback = rpc.declare({
 	object: 'luci.adguardhome',
 	method: 'memory_writeback',
 	params: [ 'revision' ],
-	expect: { '': { accepted: false, token: '', reused: false } },
+	expect: { '': {} },
 	reject: true,
 });
 
@@ -96,7 +96,7 @@ const callSetCredentials = rpc.declare({
 	object: 'luci.adguardhome',
 	method: 'set_credentials',
 	params: [ 'username', 'password_hash', 'sha256' ],
-	expect: { '': { accepted: false, token: '', reused: false } },
+	expect: { '': {} },
 	reject: true,
 });
 
@@ -198,6 +198,8 @@ async function getVersions(scope) {
 }
 
 function normalizePort(value) {
+	if (typeof value !== 'number' && (typeof value !== 'string' || !/^[0-9]{1,5}$/.test(value)))
+		return null;
 	const port = Number(value);
 	return Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null;
 }
@@ -209,9 +211,9 @@ function normalizeConfigInfo(result) {
 
 	if (rawWeb && (rawWeb.scheme === 'http' || rawWeb.scheme === 'https')) {
 		const port = normalizePort(rawWeb.port);
-		const host = rawWeb.host == null ? null : String(rawWeb.host);
+		const host = rawWeb.host ?? null;
 		const httpHostIsValid = rawWeb.scheme === 'http' && host == null;
-		const httpsHostIsValid = rawWeb.scheme === 'https' && host != null &&
+		const httpsHostIsValid = rawWeb.scheme === 'https' && typeof host === 'string' &&
 			/^[A-Za-z0-9.-]+$/.test(host) && !host.includes('..');
 
 		if (port != null && (httpHostIsValid || httpsHostIsValid))
@@ -372,7 +374,7 @@ function normalizeSettings(result) {
 	const workDir = typeof result?.work_dir === 'string'
 		? result.work_dir
 		: '';
-	const interval = Number(result?.memory_writeback_interval);
+	const interval = result?.memory_writeback_interval;
 	if (typeof result?.enabled !== 'boolean' ||
 	    typeof result?.verbose !== 'boolean' ||
 	    typeof result?.run_from_memory !== 'boolean' ||
@@ -534,7 +536,7 @@ return view.extend({
 			pendingNotice,
 			...(settings ? [] : [ E('div', { class: 'alert-message warning' }, [
 				E('p', {}, _('Settings unavailable. Saving is disabled.')),
-				E('p', {}, _(settingsError)),
+				E('p', {}, [ _(settingsError) ]),
 				E('button', {
 					class: 'cbi-button cbi-button-action',
 					type: 'button',
@@ -557,7 +559,13 @@ return view.extend({
 
 		let statusRequestId = 0;
 		let statusPending = false;
+		let refreshDeferred = false;
+		const onVisibilityChange = () => {
+			if (!document.hidden && refreshDeferred)
+				this.refreshOverviewStatus(pageScope);
+		};
 		const removeStatusPoll = () => {
+			document.removeEventListener?.('visibilitychange', onVisibilityChange);
 			if (this.statusPollCallback === statusPollCallback) {
 				poll.remove(statusPollCallback);
 				this.statusPollCallback = null;
@@ -568,6 +576,14 @@ return view.extend({
 				removeStatusPoll();
 				return;
 			}
+			if (force === true && document.hidden) {
+				// Never let a pre-write poll replace status after a backgrounded
+				// operation. Recheck uncached once the page is visible again.
+				statusRequestId++;
+				statusPending = false;
+				refreshDeferred = true;
+				document.addEventListener?.('visibilitychange', onVisibilityChange);
+			}
 			if (document.hidden || this.settingsSubmission || this.memoryWritebackBusy || this.credentialsPreparing)
 				return;
 			// A completion refresh can supersede an earlier poll. A timer
@@ -575,6 +591,11 @@ return view.extend({
 			if (statusPending && force !== true)
 				return;
 
+			if (refreshDeferred) {
+				document.removeEventListener?.('visibilitychange', onVisibilityChange);
+				refreshDeferred = false;
+				force = true;
+			}
 			const requestId = ++statusRequestId;
 			statusPending = true;
 			let current = null;
@@ -765,9 +786,9 @@ return view.extend({
 				});
 			if (typeof response?.error === 'string' && response.error)
 				throw new Error(response.error);
-			if (response?.accepted !== true)
+			if (response?.accepted === false)
 				throw new Error(_('The server did not accept the memory write-back job.'));
-			if (typeof response.token !== 'string' || !/^[0-9a-f]{32}$/.test(response.token))
+			if (response?.accepted !== true || typeof response.token !== 'string' || !/^[0-9a-f]{32}$/.test(response.token))
 				throw uncertainMemoryWritebackError();
 
 			const result = await operation.waitForJob(callGetMemoryWriteback, response.token, scope, {
@@ -979,8 +1000,11 @@ return view.extend({
 			});
 			if (typeof response?.error === 'string' && response.error)
 				throw new Error(_(response.error));
-			if (response?.accepted !== true)
+			if (response?.accepted === false)
 				throw new Error(_('The server did not accept the credential update job.'));
+			if (response?.accepted !== true)
+				throw uncertainCredentialUpdateError(
+					_('The username or password update outcome is unknown. Reload this page before making any other change.'));
 			if (typeof response.token !== 'string' ||
 			    !/^[0-9a-f]{32}$/.test(response.token))
 				throw uncertainCredentialUpdateError(
@@ -1048,6 +1072,10 @@ return view.extend({
 			map.checkDepends();
 			await map.parse();
 		} catch (error) {
+			// JSONMap.parse(), unlike map.save(), does not display its rejected
+			// promise. Surface validation errors even when the field is offscreen.
+			if (operation.isPageActive(scope))
+				operation.failure(_('Unable to apply settings: %s').format(errorMessage(error)));
 			return;
 		}
 		if (!operation.isPageActive(scope))
@@ -1081,8 +1109,11 @@ return view.extend({
 			}
 			if (typeof response?.error === 'string' && response.error)
 				throw new Error(_(response.error));
-			if (response?.accepted !== true)
+			if (response?.accepted === false)
 				throw new Error(_('The server did not accept the settings update job.'));
+			if (response?.accepted !== true)
+				throw uncertainSettingsUpdateError(
+					_('The settings update outcome is unknown. Reload this page before applying settings again.'));
 
 			if (typeof response.token !== 'string' ||
 			    !/^[0-9a-f]{32}$/.test(response.token))
@@ -1141,6 +1172,8 @@ return view.extend({
 	handleSave: null,
 
 	handleSaveApply(ev, mode) {
+		if (!operation.isPageActive(this.pageScope))
+			return Promise.resolve();
 		if (this.settingsSubmission)
 			return this.settingsSubmission;
 		if (this.memoryWritebackBusy || this.credentialsPreparing)
@@ -1154,8 +1187,11 @@ return view.extend({
 			return Promise.resolve();
 		}
 
+		return this.trackSettingsAction(this.submitSettings(mode === '1'), true);
+	},
+
+	trackSettingsAction(submission, refresh) {
 		const scope = this.pageScope;
-		const submission = this.submitSettings(mode === '1');
 		this.settingsSubmission = submission;
 		this.updateMemoryWritebackButton();
 		return submission.finally(() => {
@@ -1165,13 +1201,20 @@ return view.extend({
 			if (!operation.isPageActive(scope))
 				return;
 			this.updateMemoryWritebackButton();
-			this.refreshOverviewStatus(scope);
+			if (refresh)
+				this.refreshOverviewStatus(scope);
 		});
 	},
 
 	handleReset() {
-		if (!this.settingsMap || !this.committedSettings)
+		const scope = this.pageScope;
+		if (!this.settingsMap || !this.committedSettings || this.settingsSubmission ||
+		    this.memoryWritebackBusy || this.credentialsPreparing || !operation.isPageActive(scope))
 			return Promise.resolve();
-		return reloadSettingsMap(this.settingsMap, this.committedSettings);
+		const reset = reloadSettingsMap(this.settingsMap, this.committedSettings).catch(error => {
+			if (operation.isPageActive(scope))
+				operation.failure(_('Unable to reset the settings form: %s').format(errorMessage(error)));
+		});
+		return this.trackSettingsAction(reset, false);
 	},
 });

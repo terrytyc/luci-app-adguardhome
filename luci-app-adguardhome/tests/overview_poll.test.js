@@ -27,7 +27,7 @@ function loadOverview() {
 	const urlBuilds = [];
 	const polls = new Set();
 	const elements = [];
-	const document = { hidden: false, activeElement: null };
+	const document = Object.assign(new EventTarget(), { hidden: false, activeElement: null });
 	let active = true;
 	let writable = true;
 	let overviewResult = {
@@ -171,7 +171,8 @@ async function testSettingsAvailability() {
 	enable.onchange(null, 'config');
 	assert.notEqual(checked, true);
 
-	for (const invalid of [ () => ({ error: 'Missing settings' }), () => { throw new Error('Unavailable'); } ]) {
+	for (const invalid of [ () => ({ error: 'Missing settings' }), () => { throw new Error('Unavailable'); },
+		...[ null, '', false, [] ].map(memory_writeback_interval => () => ({ ...original(), memory_writeback_interval })) ]) {
 		const state = loadOverview();
 		state.handlers.get_settings = invalid;
 		await state.view.render(await state.view.load());
@@ -286,6 +287,9 @@ async function testManagementURLValidation() {
 		{ scheme: 'javascript', host: null, port: 3000 },
 		{ scheme: 'http', host: null, port: 0 },
 		{ scheme: 'http', host: null, port: 65536 },
+		{ scheme: 'http', host: null, port: true },
+		{ scheme: 'http', host: null, port: '0x50' },
+		{ scheme: 'https', host: [ 'adg.example' ], port: 443 },
 		{ scheme: 'http', host: 'another.example', port: 3000 },
 		{ scheme: 'https', host: null, port: 443 },
 		...[ 'bad/host', 'a..b', '127.1', '0177.1', '0x7f000001' ].map(host => ({ scheme: 'https', host, port: 443 })),
@@ -529,6 +533,72 @@ async function testOverlappingStatusRequests() {
 	assert.deepEqual(requests, [ true, false, true ]);
 }
 
+async function testBackgroundCompletion() {
+	const state = loadOverview();
+	await state.view.render(await state.view.load());
+	const requests = [], stale = deferred(), fresh = deferred();
+	state.handlers.get_overview = cache => {
+		requests.push(cache);
+		return cache ? stale.promise : fresh.promise;
+	};
+	const poll = state.view.statusPollCallback();
+	state.document.hidden = true;
+	state.view.submitSettings = async () => {};
+	await state.view.handleSaveApply();
+	stale.resolve({ status: { running: false }, config: { dns_port: 53 } });
+	await poll;
+	assert.deepEqual(state.updates, [], 'a pre-write status response must not render after a backgrounded Apply');
+	assert.deepEqual(requests, [ true ], 'background completion must not start a new poll');
+	state.document.hidden = false;
+	state.document.dispatchEvent(new Event('visibilitychange'));
+	await state.view.statusPollCallback();
+	assert.deepEqual(requests, [ true, false ], 'returning to the page issues one uncached refresh');
+	fresh.resolve({ status: memoryStatus, config: { dns_port: 5354 } });
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(state.view.memoryWritebackAvailable, true);
+	state.document.dispatchEvent(new Event('visibilitychange'));
+	assert.deepEqual(requests, [ true, false ], 'routine foreground events must not trigger unnecessary polls');
+}
+
+async function testSettingsResetLock() {
+	const state = loadOverview();
+	await state.view.render(await state.view.load());
+	const map = state.view.settingsMap;
+	const resetting = deferred(), applying = deferred();
+	let loads = 0, submits = 0;
+	Object.assign(map, {
+		data: { set() {} },
+		async load() { loads++; },
+		reset() { return resetting.promise; },
+	});
+	state.view.submitSettings = () => { submits++; return applying.promise; };
+	const reset = state.view.handleReset();
+	const blocked = state.view.handleSaveApply();
+	await state.view.handleReset();
+	assert.equal(submits, 0, 'do not submit the JSON model while it is being redrawn');
+	assert.equal(loads, 1, 'ignore repeated Reset during a redraw');
+	resetting.resolve();
+	await Promise.all([ reset, blocked ]);
+	const apply = state.view.handleSaveApply();
+	await state.view.handleReset();
+	assert.equal(submits, 1);
+	assert.equal(loads, 1, 'Reset must not overwrite candidate fields during Apply');
+	applying.resolve();
+	await apply;
+	const failures = [];
+	state.operation.failure = message => failures.push(message);
+	map.reset = async () => { throw new Error('redraw failed'); };
+	await state.view.handleReset();
+	assert.equal(state.view.settingsSubmission, null, 'a failed Reset must release the form');
+	assert.match(failures[0], /Unable to reset the settings form: redraw failed/);
+	assert.equal(loads, 2);
+	state.setActive(false);
+	await state.view.handleReset();
+	await state.view.handleSaveApply();
+	assert.equal(submits, 1);
+	assert.equal(loads, 2);
+}
+
 async function testSettingsResultReuse() {
 	for (const changed of [ false, true ]) {
 		const state = loadOverview();
@@ -616,11 +686,13 @@ async function testRejectedSettingsRetry() {
 			submitted.push(args);
 			return { error: 'already in progress' };
 		};
-		Object.assign(state.operation, { start() {}, failure() {} });
+		const failures = [];
+		Object.assign(state.operation, { start() {}, failure(message) { failures.push(message); } });
 		widgets.config.work_dir = '/mnt/wrong';
 		widgets.luci.redirect = 'redirect';
 		await state.view.submitSettings();
 		assert.equal(submitted.length, failure === 'validation' ? 0 : 1);
+		assert.match(failures[0], failure === 'validation' ? /invalid second field/ : /already in progress/);
 		assert.equal(widgets.config.work_dir, '/mnt/wrong', 'a rejected draft must remain editable');
 		widgets.config.work_dir = baseline.config.work_dir;
 		widgets.luci.redirect = baseline.luci.redirect;
@@ -826,6 +898,8 @@ async function main() {
 	assert.doesNotMatch(source, /require adguardhome\.bcrypt/,
 		'loading the overview must not load the bcrypt dependency before it is needed');
 	await testApplyRefresh();
+	await testBackgroundCompletion();
+	await testSettingsResetLock();
 	await testOverlappingStatusRequests();
 	await testUnavailableStatus();
 	await testManagementURLValidation();

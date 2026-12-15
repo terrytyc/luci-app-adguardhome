@@ -200,13 +200,14 @@ const sandbox = {
 		fixture.locked = false;
 		return fixture.closeSucceeds;
 	},
+	create_pipe: () => [ 10, 11 ].map(fd => ({ fileno: () => fd, close() {} })),
 	popen(command, mode) {
 		assert.equal(fixture.locked, false, 'overview must not block new jobs or hide terminal results');
 		fixture.duringProbe?.();
 		assert.equal(mode, 'r');
 		assert.ok(command.includes('exec /usr/bin/setsid /bin/sh -c'));
 		assert.ok(command.includes(`read -t ${fixture.short ? 1 : 2} status`) && command.includes('kill -KILL "-$$"'));
-		const args = command.match(/^\s*\/etc\/init\.d\/AdGuardHome overview_status (\d+) (none|redirect|dnsmasq-upstream|unknown) (\d+) (\d+) 2>\/dev\/null >&9$/m);
+		const args = command.match(/^\s*\/etc\/init\.d\/AdGuardHome overview_status (\d+) (none|redirect|dnsmasq-upstream|unknown) (\d+) (\d+) 2>\/dev\/null$/m);
 		assert.ok(args, 'the shell command may contain only validated ports and a fixed mode');
 		const [ dns, redirect, https, http ] = args.slice(1);
 		fixture.probeCalls.push(args.slice(1));
@@ -267,7 +268,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	let lockCloses = 0;
 	const worker = vm.runInNewContext(`(${extractFunction('worker_read')
 		.replace('for (let file in reserved)', 'for (let file of reserved)')})`, {
-		active_write_lock: { close: () => ++lockCloses === 1 },
+		active_write_job: { lock: { close: () => ++lockCloses === 1 } },
 		lstat: name => !missing.includes(Number(path.basename(name))),
 		push: sandbox.push,
 		open(name, mode) {
@@ -342,13 +343,25 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	timers.at(-1)();
 	assert.equal(work.length, 4, 'all concurrent log reads must share one bounded pipeline');
 	sandbox.b64dec = text => Buffer.from(text, 'base64').toString();
+	sandbox.b64enc = text => Buffer.from(text).toString('base64');
+	const emptyLogs = () => ({ sizes: { core: { bytes: 0, lines: 0 }, plugin: { bytes: 0, lines: 0 } } });
 	const plugin = Array(120).fill('plugin').join('\n');
+	const readWorker = sandbox.worker_read;
+	sandbox.worker_read = () => ({ core: ['core'], plugin: plugin.split('\n') });
+	const packed = work[3].fn({ send: () => true });
+	sandbox.worker_read = readWorker;
+	assert.equal(packed.sizes.plugin[100], 699, 'worker must report the precise 100-row byte boundary');
 	const frame = (source, chunk) => work[3].finish({ source, chunk: Buffer.from(chunk).toString('base64') });
 	frame('core', 'core');
 	frame('plugin', plugin.slice(0, 17));
 	frame('plugin', plugin.slice(17));
 	assert.equal(answers.length, 18, 'a partial response must not complete any waiter');
-	work[3].finish({ sizes: { core: 4, plugin: plugin.length } });
+	const splitRows = sandbox.split;
+	let splits = 0;
+	sandbox.split = (...args) => { splits++; return splitRows(...args); };
+	work[3].finish(packed);
+	sandbox.split = splitRows;
+	assert.equal(splits, 0, 'the rpcd parent must not rebuild full arrays for each stream');
 	assert.deepEqual(answers.slice(18).map(([ id, item ]) => [ id, item.source, item.lines ]), [
 		[ 21, 'plugin', 100 ], [ 22, 'core', 1 ], [ 23, 'plugin', 100 ], [ 24, 'plugin', 120 ],
 	]);
@@ -358,16 +371,18 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	assert.equal(sandbox.running_log_batch.limits.core, 0);
 	assert.equal(logs(26, 'core', 300), 26);
 	assert.equal(work.length, 5, 'a larger request must wait for the first reader');
-	work[4].finish({ sizes: { core: 0, plugin: 42 } });
+	const incomplete = emptyLogs();
+	incomplete.sizes.plugin = { bytes: 42, lines: 1 };
+	work[4].finish(incomplete);
 	assert.match(answers[22][1].error, /Unable to read/, 'an incomplete log must fail explicitly');
 	assert.equal(work.length, 6);
-	work[5].finish({ sizes: { core: 0, plugin: 0 } });
+	work[5].finish(emptyLogs());
 	assert.equal(answers[23][1].lines, 0);
 	assert.equal(sandbox.running_log_batch, null);
 	assert.deepEqual(Object.keys(sandbox.active_reads), []);
 	// A cold version request should coalesce and yield to an active writer,
 	// but a stuck writer must not indefinitely block the version read.
-	sandbox.active_write_lock = {};
+	sandbox.active_write_job = {};
 	assert.equal(sandbox.rpc.get_version.call(request(27)), 27);
 	assert.equal(sandbox.rpc.get_version.call(request(28)), 28);
 	for (let i = 0; i < 8; i++) timers.at(-1)();
@@ -377,7 +392,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	work[6].finish({ version: 'core', plugin_version: 'plugin' });
 	assert.equal(answers.at(-2)[1].version, 'core');
 	assert.equal(answers.at(-1)[1].version, 'core');
-	sandbox.active_write_lock = null;
+	sandbox.active_write_job = null;
 	const saved = { connect: sandbox.connect, worker_read: sandbox.worker_read, clock: sandbox.clock };
 	const lookups = [];
 	sandbox.clock = () => [ 1, 0 ];
@@ -397,7 +412,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	work.at(-1).finish({ status: {} });
 	timers.at(-1)();
 	assert.equal(work.length, 9);
-	work.at(-1).finish({ sizes: { core: 0, plugin: 0 } });
+	work.at(-1).finish(emptyLogs());
 	assert.equal(overview(32, true), 'pending');
 	lookups.shift()(0, {});
 	assert.equal(work.at(-1).fn().poll, true);
@@ -416,7 +431,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	logs(36, 'core', 100);
 	for (let i = 0; i < 5; i++) timers.at(-1)();
 	assert.ok(sandbox.running_log_batch, 'a stalled lookup cannot starve the log reader');
-	work.at(-1).finish({ sizes: { core: 0, plugin: 0 } });
+	work.at(-1).finish(emptyLogs());
 	deadline();
 	lookups.shift()(0, {});
 	assert.deepEqual(Object.keys(sandbox.active_reads), []);
@@ -445,6 +460,46 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 			assert.equal(reply.status.active_work_dir, directory);
 		}
 	}
+	// Resource pressure can make uloop return null or throw, including
+	// inside a timer callback long after the request was deferred.
+	const loop = sandbox.uloop;
+	for (const failure of [ () => null, () => { throw new Error('exhausted'); } ]) {
+		let before = answers.length;
+		sandbox.uloop = { ...loop, timer: failure };
+		assert.ok(logs(38, 'plugin', 100).error);
+		assert.ok(sandbox.rpc.get_credentials.call(request(39)).error);
+		assert.equal(answers.length, before, 'a rejected synchronous request must not send a second reply');
+		assert.deepEqual(Object.keys(sandbox.active_reads), []);
+		sandbox.uloop = { ...loop, task: failure };
+		assert.equal(logs(40, 'core', 100), 40);
+		assert.equal(logs(41, 'plugin', 300), 41);
+		timers.at(-1)();
+		assert.equal(sandbox.running_log_batch, null, 'failed fork left the reader busy');
+		assert.equal(overview(42, false), 'pending');
+		lookups.shift()(0, {});
+		assert.equal(sandbox.rpc.get_version.call(request(43)), 43);
+		timers.at(-1)();
+		assert.deepEqual(answers.slice(before).map(([ id, result ]) => [ id, !!result.error ]),
+			[ [40, true], [41, true], [42, true], [43, true] ]);
+		assert.deepEqual(Object.keys(sandbox.active_reads), []);
+		sandbox.uloop = loop;
+		assert.equal(logs(44, 'plugin', 100), 44);
+		timers.at(-1)();
+		assert.equal(logs(45, 'core', 100), 45, 'queue a larger follow-up');
+		const pending = work.at(-1);
+		sandbox.uloop = { ...loop, timer: failure };
+		pending.finish(emptyLogs());
+		assert.equal(work.at(-1), pending, 'never start a child without its deadline');
+		assert.equal(answers.at(-2)[1].lines, 0);
+		assert.ok(answers.at(-1)[1].error, 'a queued batch must fail when the deadline cannot be armed');
+		assert.equal(sandbox.running_log_batch, null);
+		assert.deepEqual(Object.keys(sandbox.active_reads), []);
+	}
+	sandbox.uloop = loop;
+	assert.equal(logs(46, 'core', 100), 46);
+	timers.at(-1)();
+	work.at(-1).finish(emptyLogs());
+	assert.equal(answers.at(-1)[1].lines, 0, 'first retry after scheduling failures must work');
 	Object.assign(sandbox, saved);
 	delete sandbox.uloop;
 }

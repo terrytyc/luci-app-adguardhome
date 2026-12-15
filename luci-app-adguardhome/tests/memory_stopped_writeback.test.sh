@@ -7,6 +7,7 @@ init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
 
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
+eval "$(function_body "$init_file" official_stopped)"
 load_body="$(function_body "$init_file" load_settings)"
 cleanup_body="$(function_body "$init_file" memory_cleanup_locked_command)"
 checkpoint_body="$(function_body "$init_file" memory_checkpoint_locked_command)"

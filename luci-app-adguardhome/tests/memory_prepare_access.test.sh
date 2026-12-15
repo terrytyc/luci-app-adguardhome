@@ -40,10 +40,13 @@ if [ -n "${UCODE:-}" ]; then
 	cp -a "$ADGUARDHOME_TEST_UCI_ROOT/lib" "$runtime/lib"
 	cp -P "$ADGUARDHOME_TEST_UCI_ROOT"/usr/lib/*.so* "$runtime/lib/"
 	cp "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode/fs.so" "$runtime/modules/"
+	cp "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode/digest.so" "$runtime/modules/"
 	cp "$UCODE" "$runtime/ucode"
 	cp "$script_dir/../root/usr/share/luci-app-adguardhome/querylog.uc" "$runtime/guard.uc"
+	cp "$script_dir/../root/usr/share/luci-app-adguardhome/ram-runtime.uc" "$runtime/ram-runtime.uc"
+	RAM_RUNTIME_HELPER="$runtime/ram-runtime.uc"
 	chmod 0755 "$runtime/lib" "$runtime/ucode"
-	chmod 0644 "$runtime/guard.uc"
+	chmod 0644 "$runtime/"*.uc
 else
 	. "$script_dir/lib/memory-plan.sh"
 fi
@@ -70,9 +73,21 @@ run_bounded() {
 		executable="$2"
 		shift 3
 		if [ "$operation" = AGHDataAccess ]; then
-			printf '%s\n' "$4" >>"$test_tmp/access"
-			[ "${TEST_FAIL_SCAN:-0}" != 1 ] || [ "$4" != "$persistent_work_dir/data" ] || return 1
-			[ "${TEST_FAIL_ACCESS:-0}" != 1 ] || [ "$4" != "$MEMORY_WORK_DIR" ] || return 1
+			[ "$executable:$1:$2" = "/usr/bin/ucode:$RAM_RUNTIME_HELPER:writable" ] || return 1
+			printf '%s\n' "$3" >>"$test_tmp/access"
+			[ "${TEST_FAIL_SCAN:-0}" != 1 ] || [ "$3" != "$persistent_work_dir/data" ] || return 1
+			[ "${TEST_FAIL_ACCESS:-0}" != 1 ] || [ "$3" != "$MEMORY_WORK_DIR" ] || return 1
+			if [ -n "${UCODE:-}" ]; then
+				shift
+				set -- --library-path "$runtime/lib" "$runtime/ucode" -L "$runtime/modules" \
+					"$runtime/ram-runtime.uc" "$@"
+				executable="$runtime/lib/ld-musl-x86_64.so.1"
+			else
+				# No SDK in --light. Simulate the uid/owner/mode/link checks.
+				executable=/usr/bin/find
+				set -- "$3" -xdev \( ! -uid "$ADGUARD_UID" -o ! -gid "$ADGUARD_GID" -o \
+					! \( -type f -perm -0600 -links 1 -o -type d -perm -0700 \) \) -exec false {} +
+			fi
 		fi
 		if [ "$operation" = AGHDataScan ]; then
 			printf '%s\n' "$4" >>"$test_tmp/scans"
@@ -309,6 +324,35 @@ assert_prepared 0 0
 [ "$(stat -c %a "$persistent_work_dir/data")" = 755 ]
 chown 853:853 "$persistent_work_dir"
 printf 'new data\n' >"$MEMORY_DATA_DIR/saved"
+if [ -n "${UCODE:-}" ]; then
+	# A foreign file is writable by the service, but cannot be adopted.
+	# A hard link can also name data outside the authenticated RAM tree.
+	for unsafe in foreign-owner foreign-group hardlink; do
+		case "$unsafe" in
+			foreign-owner) chown 0:853 "$MEMORY_DATA_DIR/saved" ;;
+			foreign-group) chown 853:0 "$MEMORY_DATA_DIR/saved" ;;
+			hardlink) ln "$MEMORY_DATA_DIR/saved" "$test_tmp/ram-link" ;;
+		esac
+		chmod 0666 "$MEMORY_DATA_DIR/saved"
+		if memory_copy_stopped_data_locked 2>/dev/null; then exit 1; fi
+		[ "$(cat "$persistent_work_dir/data/saved")" = 'saved data' ]
+		rm -f "$test_tmp/ram-link"
+		chown 853:853 "$MEMORY_DATA_DIR/saved"
+		chmod 0600 "$MEMORY_DATA_DIR/saved"
+	done
+	# Same-device mounts are invisible to st_dev. Refuse them in all three
+	# scan modes, including before the official recursive ownership change.
+	disk="$persistent_work_dir/data"
+	mkdir "$disk/nested" "$test_tmp/bind-source"
+	chown 853:853 "$disk/nested" "$test_tmp/bind-source"
+	/bin/mount --bind "$test_tmp/bind-source" "$disk/nested"
+	if uid853_data_tree_is_writable "$disk" || memory_source_size_kib >/dev/null ||
+	   official_work_tree_safe "$persistent_work_dir"; then exit 1; fi
+	/bin/umount "$disk/nested"
+	uid853_data_tree_is_writable "$disk"
+	memory_source_size_kib >/dev/null
+	official_work_tree_safe "$persistent_work_dir"
+fi
 ln "$persistent_work_dir/data/saved" "$persistent_work_dir/data/linked-backup"
 if memory_copy_stopped_data_locked; then exit 1; fi
 [ "$(cat "$persistent_work_dir/data/linked-backup")" = 'saved data' ]

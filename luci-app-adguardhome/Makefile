@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/ram-paths.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.8.0
+PKG_VERSION:=3.8.1
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -43,8 +43,7 @@ yaml_maintenance_marker="$${yaml_job_runtime}/removing"
 yaml_maintenance_created=0
 
 root_private_empty_file() {
-	root_private_file "$$1" || return 1
-	[ "$$(wc -c <"$$1" 2>/dev/null)" = 0 ]
+	root_private_file "$$1" 0
 }
 
 begin_yaml_maintenance() {
@@ -109,9 +108,11 @@ define Build/Prepare/luci-app-adguardhome
 	awk -f $(ADGUARDHOME_SOURCE_DIR)scripts/querylog-monitor.awk \
 		$(PKG_BUILD_DIR)/root/etc/init.d/AdGuardHome \
 		>$(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/querylog-monitor.sh
-	awk -v coordinator=1 -f $(ADGUARDHOME_SOURCE_DIR)scripts/querylog-monitor.awk \
+	awk -v coordinator=1 -v init_out=$(PKG_BUILD_DIR)/root/etc/init.d/AdGuardHome.lean \
+		-f $(ADGUARDHOME_SOURCE_DIR)scripts/querylog-monitor.awk \
 		$(PKG_BUILD_DIR)/root/etc/init.d/AdGuardHome \
 		>$(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/monitor.sh
+	cd $(PKG_BUILD_DIR)/root/etc/init.d && touch -r AdGuardHome AdGuardHome.lean && mv AdGuardHome.lean AdGuardHome
 	find $(PKG_BUILD_DIR)/root $(PKG_BUILD_DIR)/htdocs -type d -exec chmod 0755 {} +
 	find $(PKG_BUILD_DIR)/root $(PKG_BUILD_DIR)/htdocs -type f -exec chmod 0644 {} +
 	chmod 0755 $(PKG_BUILD_DIR)/root/etc/init.d/AdGuardHome
@@ -309,7 +310,7 @@ agh_restore_v4() {
 	local current
 	IFS= read -r current <"$$MEMORY_STATE_FILE" || return 1
 	[ "$$current" = version=4 ] || return 0
-	! official_running && ! adguard_uid_process_exists || return 1
+	official_stopped && ! adguard_uid_process_exists || return 1
 	if ! path_is_exact_mountpoint "$$parked"; then
 		if [ "$$created" = 1 ]; then rmdir "$$parked" || return 1; fi
 		memory_bindings_valid "$$persistent_work_dir" && return 0
@@ -368,7 +369,7 @@ agh_migrate_v4() (
 	else
 		[ "$$?" = 2 ] && agh_mount_matches "$$alias" "$$target" || exit 1
 	fi
-	agh_disk_exposed && ! official_running && ! adguard_uid_process_exists &&
+	agh_disk_exposed && official_stopped && ! adguard_uid_process_exists &&
 		memory_private_state_file "$$MEMORY_STATE_FILE" &&
 		sed '1s/^version=5$$/version=4/' "$$stage" | cmp -s - "$$MEMORY_STATE_FILE" &&
 		mv -f "$$stage" "$$MEMORY_STATE_FILE" || exit 1
@@ -381,7 +382,7 @@ agh_migrate_v4() (
 # prune, sync and prove the result before the installation gate can open.
 agh_retry_v4_locked() {
 	local agh_retry=1 persistent_work_dir MEMORY_BACKING_DATA_MOUNT="$$MEMORY_RUNTIME_DIR/backing-data"
-	! official_running && ! adguard_uid_process_exists &&
+	official_stopped && ! adguard_uid_process_exists &&
 		[ ! -e "$$MEMORY_STATE_FILE.retired" ] && [ ! -L "$$MEMORY_STATE_FILE.retired" ] &&
 		[ ! -e "$$MEMORY_RUNTIME_DIR/mount-mismatch" ] && [ ! -L "$$MEMORY_RUNTIME_DIR/mount-mismatch" ] || return 1
 	# run_locked isolates these definitions from all normal v5 operations.
@@ -443,10 +444,10 @@ if [ "$${PKG_UPGRADE:-}" = 1 ] && [ -f /tmp/luci-app-adguardhome-memory/state ] 
 	# shutdown. A zero exit alone is never proof of a completed checkpoint.
 	memory_deactivate_locked() {
 		local agh_header
-		agh_same_ram && ! official_running && ! adguard_uid_process_exists &&
+		agh_same_ram && official_stopped && ! adguard_uid_process_exists &&
 			memory_copy_stopped_data_locked && agh_same_ram &&
 			memory_bindings_valid "$$MEMORY_BACKING_WORK_DIR" &&
-			! official_running && ! adguard_uid_process_exists || return 1
+			official_stopped && ! adguard_uid_process_exists || return 1
 		if [ "$$agh_header" = version=4 ]; then
 			agh_migrate_v4
 		else

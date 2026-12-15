@@ -20,7 +20,7 @@ i18n_apk=$4
 case "$expected_version" in
 	''|*[!0-9A-Za-z.+_~-]*) die "unsafe expected APK version: $expected_version" ;;
 esac
-for command_name in awk basename cat grep mkdir mktemp rm; do
+for command_name in awk basename cat grep mkdir mktemp rm wc; do
 	command -v "$command_name" >/dev/null 2>&1 ||
 		die "required command is unavailable: $command_name"
 done
@@ -108,6 +108,19 @@ i18n_root=$temporary/i18n
 verify_identity "$main_apk" luci-app-adguardhome "$main_metadata" "$main_root"
 verify_identity "$i18n_apk" luci-i18n-adguardhome-zh-cn \
 	"$i18n_metadata" "$i18n_root"
+
+# Report both storage costs in CI. Size drift deserves review, but must
+# not prevent shipping a repair or accepting a different SDK compressor.
+packed=$(wc -c <"$main_apk")
+installed=$(metadata_value "$main_metadata" installed-size || true)
+case "$installed" in
+	''|*[!0-9]*) ;;
+	*)
+		printf 'APK_BYTES packed=%s installed=%s\n' "$packed" "$installed"
+		if [ "$packed" -gt 196608 ] || [ "$installed" -gt 655360 ]; then
+			echo 'WARNING: review main APK growth above 192 KiB packed or 640 KiB installed' >&2
+		fi ;;
+esac
 
 metadata_has_list_item "$main_metadata" depends 'adguardhome>=0.107.76-r1' ||
 	die 'main APK lost its versioned adguardhome dependency'

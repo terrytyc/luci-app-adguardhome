@@ -13,7 +13,7 @@ busybox=${STATIC_BUSYBOX:-$(command -v busybox || true)}
 temporary=$(mktemp -d /tmp/adguardhome-rpc-lifecycle.XXXXXX)
 trap 'rm -rf -- "$temporary"' EXIT
 root=$temporary/root
-mkdir -p "$root"/{bin,dev,proc,tmp/.uci,var/run,lib,usr/bin,usr/lib/ucode,etc/config,etc/init.d,mnt/adguardhome}
+mkdir -p "$root"/{bin,sbin,dev,proc,tmp/.uci,var/run,lib,usr/bin,usr/lib/ucode,etc/config,etc/init.d,mnt/adguardhome}
 # Copy shared libraries, not the SDK's kernel modules or other rootfs contents.
 cp -P "$runtime/lib"/*.so* "$root/lib/"
 cp -P "$runtime/usr/lib"/*.so* "$root/usr/lib/"
@@ -24,6 +24,7 @@ cp "$runtime/usr/bin/ucode" "$root/usr/bin/ucode"
 cp "$busybox" "$root/bin/busybox"
 chmod 0755 "$root/bin/busybox"
 chroot "$root" /bin/busybox --install -s /bin
+ln -s /bin/busybox "$root/usr/bin/setsid"
 mknod "$root/dev/null" c 1 3
 mknod "$root/dev/urandom" c 1 9
 printf 'root:x:0:0:root:/root:/bin/sh\n' > "$root/etc/passwd"
@@ -75,6 +76,15 @@ wait_for_release() {
 [ "$mode" != exit ] || exit 0
 if [ "$mode" = failure ]; then
 	result="failure:$expected:$candidate"
+elif [ "$mode" = mismatch ] || [ "$mode" = mismatch-full ]; then
+	result="success:$expected:0:$candidate:$expected"
+elif [ "$mode" = missing ]; then
+	rm "/var/run/luci-app-adguardhome-yaml/$token"
+	exit 0
+elif [ "$mode" = truncated ]; then
+	result="success:"
+elif [ "$mode" = normalized ]; then
+	result="success:$expected:0:$expected:$candidate"
 else
 	[ -z "$stage" ] || cp "/proc/self/fd/$descriptor" /mnt/adguardhome/AdGuardHome.yaml
 	result="success:$candidate:0:$expected:$candidate"
@@ -83,11 +93,46 @@ umask 077
 temporary="/var/run/luci-app-adguardhome-yaml/.$token.Work01"
 printf '%s:%s\n' "$result" "$kind" > "$temporary"
 mv "$temporary" "/var/run/luci-app-adguardhome-yaml/$token"
+if [ "$mode" = mismatch-full ]; then
+	# Exhaust only the tiny private tmpfs after publishing a wrong success.
+	i=0
+	while [ "$i" -lt 64 ] && touch "/var/run/fill$i" 2>/dev/null; do
+		i=$((i + 1))
+	done
+	[ "$i" -lt 64 ] && echo "$i" >/tmp/inodes-used
+fi
 if [ "$mode" = handoff ]; then
 	wait_for_release /tmp/release-worker
 fi
 SH
 chmod 0755 "$root/etc/init.d/AdGuardHome"
+# Count the actual reader processes without starting a sampling subprocess.
+# A stalled read must also terminate its descendants in the private group.
+cat > "$root/sbin/logread" <<'SH'
+#!/bin/sh
+count=0
+for file in /proc/[0-9]*/stat; do
+	read -r pid comm state rest < "$file" || continue
+	[ "$state" = Z ] || count=$((count + 1))
+done
+echo "$count" >>/tmp/readers
+if [ -e /tmp/stall ]; then
+	sleep 30 &
+	echo "$$ $!" > /tmp/stalled
+	wait
+fi
+if [ -e /tmp/large ]; then
+	exec awk 'BEGIN {
+		for (i = 1; i <= 500; i++) {
+			printf "AdGuardHome[1]: %03d %01000d 核心\n", i, 1
+			printf "AdGuardHome: %03d %01000d 插件\n", i, 1
+		}
+	}'
+fi
+echo 'AdGuardHome[1]: core'
+echo 'AdGuardHome: plugin'
+SH
+chmod 0755 "$root/sbin/logread"
 # A private PID namespace also terminates the worker if a test assertion fails.
 # The root bind makes its actual filesystem visible to RPC mount validation.
 unshare --mount --pid --fork --kill-child bash -c '
@@ -95,6 +140,7 @@ unshare --mount --pid --fork --kill-child bash -c '
 	root=$1
 	mount --make-rprivate /
 	mount --bind "$root" "$root"
+	mount -t tmpfs -o size=2m,nr_inodes=32 tmpfs "$root/var/run"
 	mount -t proc proc "$root/proc"
 	exec chroot "$root" /usr/bin/ucode /tmp/probe.uc
 ' rpc-lifecycle "$root"

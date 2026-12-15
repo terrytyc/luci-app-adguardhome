@@ -170,6 +170,19 @@ expect_rejected(
 	'duplicate name field',
 	`users:\n  - name: admin\n    name: admin\n    password: ${OLD_HASH}\n`
 );
+for (let extra in ['    "name": guest', "    'password': other", '    <<: *defaults',
+                   '      continuation', '      password: hidden', '    name:guest'])
+	expect_rejected('ambiguous account field ' + extra,
+		`users:\n  - name: admin\n${extra}\n    password: ${OLD_HASH}\n`);
+for (let alias in ['"users":', "'users':", 'users :', '"u\\x73ers":',
+                   '!tag users:', '? users', '&key users:', '*key:', '<<:', '{users: []}'])
+	expect_rejected('second account mapping ' + alias,
+		`users:\n  - name: admin\n    password: ${OLD_HASH}\n${alias} []\n`);
+for (let br in ['\r', "\u0085", "\u2028", "\u2029", "\ufeff"])
+	expect_rejected('hidden account separator',
+		`# hidden${br}users: []\nusers:\n  - name: admin\n    password: ${OLD_HASH}\n`);
+expect_rejected('compact mapping token is not a sequence key',
+	`users:\n  -name: admin\n    password: ${OLD_HASH}\n`);
 expect_rejected(
 	'duplicate users sections separated by unrelated mappings',
 	`users:\n  - name: admin\n    password: ${OLD_HASH}\ndns:\n  port: 53335\nusers: # ambiguous\n  - name: guest\n    password: ${OLD_HASH}\n`

@@ -139,6 +139,7 @@ function loadView(name, operation, ui, rpcHandlers = {}) {
 		},
 		L: { env: {}, hasViewPermission: () => true, resource: value => value },
 		URL,
+		TextEncoder,
 		_: value => { translatedMessages.push(value); return translated(value); },
 		console,
 		window: {
@@ -222,6 +223,8 @@ async function runSettingsSubmissionScenario(kind, mode) {
 			setArguments = args;
 			if (kind === 'request-transport')
 				throw new Error('XHR request failed');
+			if (kind === 'missing-acceptance')
+				return {};
 			if (kind === 'bad-token')
 				return { accepted: true, token: 'invalid' };
 			return { accepted: true, token: 'd'.repeat(32) };
@@ -230,6 +233,8 @@ async function runSettingsSubmissionScenario(kind, mode) {
 			statusCalls++;
 			if (kind === 'status-transport')
 				throw new Error('status XHR failed');
+			if (kind === 'missing-outcome')
+				return { state: 'done', revision: terminalRevision };
 			if (kind === 'indeterminate')
 				return {
 					state: 'done',
@@ -368,7 +373,7 @@ async function testYamlSubmissions() {
 		'unverified': { state: 'done', ok: false, indeterminate: true, error: 'The YAML update result could not be confirmed. Check the plugin log and reload the current YAML before editing it again.' },
 		'interrupted': { state: 'done', ok: false, indeterminate: true, error: 'The YAML update was interrupted; reload the current YAML before editing it again' },
 	};
-	for (const kind of [ 'success', 'cas-rejected', 'response-lost', 'bad-token', 'reload-failure', 'leave-request', 'leave-status', 'leave-reload', ...Object.keys(terminalFailures) ]) {
+	for (const kind of [ 'success', 'cas-rejected', 'response-lost', 'bad-token', 'reload-failure', 'missing-content', 'bad-revision', 'leave-request', 'leave-status', 'leave-reload', ...Object.keys(terminalFailures) ]) {
 		const state = loadOperation();
 		const scope = state.operation.createPageScope();
 		const oldHash = 'a'.repeat(64), newHash = 'b'.repeat(64), token = 'c'.repeat(32);
@@ -403,6 +408,10 @@ async function testYamlSubmissions() {
 				reads++;
 				if (kind === 'reload-failure')
 					throw new Error('post-save read failed');
+				if (kind === 'missing-content')
+					return { sha256: newHash, content_sha256: contentHash, path };
+				if (kind === 'bad-revision')
+					return { content: committed, sha256: 'invalid', content_sha256: contentHash, path };
 				if (kind === 'leave-reload')
 					state.dispatch('pagehide');
 				return { content: committed, sha256: newHash, content_sha256: contentHash, path };
@@ -429,7 +438,7 @@ async function testYamlSubmissions() {
 			assert.equal(view.saveButton.disabled, false);
 			assert.equal(view.yamlEditor.readOnly, false);
 			assert.equal(state.rendered.at(-1).text, 'Configuration changes applied.');
-		} else if (kind === 'reload-failure' || kind === 'leave-reload') {
+		} else if ([ 'reload-failure', 'leave-reload', 'missing-content', 'bad-revision' ].includes(kind)) {
 			assert.equal(view.yamlEditor.value, draft, 'failed post-save reload preserves the draft');
 			assert.equal(view.yamlHash, '');
 			assert.equal(reads, 1);
@@ -441,7 +450,7 @@ async function testYamlSubmissions() {
 				assert.equal(view.saveButton.disabled, true);
 				assert.equal(view.reloadButton.disabled, false);
 				assert.equal(view.editorNotice.hidden, false);
-				assert.match(view.editorNotice.textContent, /post-save read failed.*Use Reload from disk/);
+				assert.match(view.editorNotice.textContent, /(?:post-save read failed|configuration is unavailable).*Use Reload from disk/);
 				assert.match(state.rendered.at(-1).text, /was saved and applied, but the editor could not reload it/);
 				assert.equal(state.operation._timer, null, 'a post-save reload error must await manual dismissal');
 			}
@@ -479,6 +488,35 @@ async function testYamlSubmissions() {
 		}
 		state.operation._clearTimer();
 	}
+}
+
+async function testYamlPayloadLimits() {
+	const state = loadOperation();
+	let writes = 0;
+	const revision = 'a'.repeat(64);
+	const view = loadView('yaml', state.operation, { createHandlerFn: () => () => {} }, {
+		get_yaml: () => ({ content: 'dns:\n', sha256: revision, path: '/etc/AdGuardHome/AdGuardHome.yaml' }),
+		set_yaml: () => { writes++; return { error: 'end of test' }; },
+	});
+	view.render(await view.load());
+	assert.equal(view.yamlEditor.textContent, '', 'the initial file must not remain in the defaultValue text node');
+	const limit = 512 * 1024;
+	const multibyte = '配'.repeat(Math.floor(limit / 3)) + 'ab';
+	assert.equal(Buffer.byteLength(multibyte), limit);
+	for (const content of [ '', 'dns:\0', 'x'.repeat(limit + 1), multibyte + '\n', '😀'.repeat(limit / 4 + 1) ]) {
+		view.yamlEditor.value = content;
+		await view.saveYaml();
+		assert.equal(writes, 0, 'invalid or over-limit YAML must not be sent to rpcd');
+		assert.match(state.rendered.at(-1).text, /512 KiB/);
+		assert.equal(view.yamlHash, revision);
+		assert.equal(view.yamlEditor.value, content);
+		assert.equal(view.yamlEditor.readOnly, false);
+	}
+	for (const content of [ multibyte, 'x'.repeat(limit), '😀'.repeat(limit / 4) ]) {
+		view.yamlEditor.value = content;
+		await view.saveYaml();
+	}
+	assert.equal(writes, 3, 'the exact UTF-8 byte limit is inclusive');
 }
 
 async function testYamlReadback() {
@@ -557,7 +595,7 @@ async function testYamlReadback() {
 }
 
 async function testMemoryWriteback() {
-	for (const kind of [ 'success', 'reused', 'rejected', 'failed', 'bad-token', 'request-lost',
+	for (const kind of [ 'success', 'reused', 'rejected', 'failed', 'bad-token', 'request-lost', 'missing-acceptance', 'missing-outcome',
 		'status-lost', 'indeterminate', 'inactive-request', 'inactive-status' ]) {
 		const state = loadOperation();
 		const scope = state.operation.createPageScope();
@@ -572,6 +610,7 @@ async function testMemoryWriteback() {
 				if (kind === 'request-lost') throw new Error('request timed out');
 				if (kind === 'inactive-request') state.dispatch('pagehide');
 				if (kind === 'rejected') return { error: 'settings revision changed' };
+				if (kind === 'missing-acceptance') return {};
 				return { accepted: true, token: kind === 'bad-token' ? '' : token, reused: kind === 'reused' };
 			},
 			async get_memory_writeback(...args) {
@@ -579,6 +618,7 @@ async function testMemoryWriteback() {
 				assert.equal(receivedToken, token);
 				calls.push([ 'status', ...args ]);
 				if (kind === 'status-lost') throw new Error('status unavailable');
+				if (kind === 'missing-outcome') return { state: 'done' };
 				if (kind === 'inactive-status') state.dispatch('pagehide');
 				return { state: 'done', ok: ![ 'failed', 'indeterminate' ].includes(kind),
 					indeterminate: kind === 'indeterminate', error: 'write-back failed' };
@@ -615,7 +655,7 @@ async function testMemoryWriteback() {
 			assert.equal(state.rendered.length, 1, 'obsolete jobs must not show results or refresh the new view');
 		} else {
 			assert.equal(refreshes, 1, 'completion must refresh only the overview once');
-			const uncertain = [ 'bad-token', 'request-lost', 'status-lost', 'indeterminate' ].includes(kind);
+			const uncertain = [ 'bad-token', 'request-lost', 'status-lost', 'indeterminate', 'missing-acceptance', 'missing-outcome' ].includes(kind);
 			assert.equal(view.memoryWritebackButton.disabled, uncertain);
 			if (kind === 'success' || kind === 'reused') {
 				assert.equal(state.rendered.at(-1).text, 'Memory data written back.');
@@ -797,6 +837,7 @@ async function testYamlEditing() {
 		[ '# ' + 'x'.repeat(128 * 1024), 1 ],
 		[ 'x'.repeat(32769), 1 ],
 		[ '\n'.repeat(5000), 5001 ],
+		[ '\n'.repeat(128 * 1024), 128 * 1024 + 1 ],
 		[ '\n'.repeat(512 * 1024), 512 * 1024 + 1 ],
 	]) {
 		view.yamlEditor.value = content;
@@ -1006,6 +1047,14 @@ async function testYamlModes() {
 	view.flushAnimationFrames();
 	assert.deepEqual([ ...active ], [ 40 ], 'input refresh uses the same selection direction');
 
+	const original = editor.value;
+	editor.value += '\nextra: true';
+	editor.selectionEnd = editor.value.length;
+	editor.attrs.selectionchange();
+	assert.equal(view.activeYamlLine, 40, 'early selectionchange must not record a missing mirror row');
+	assert.deepEqual([ ...active ], [ 40 ]);
+	editor.value = original;
+
 	Object.assign(editor, {
 		isConnected: true, scrollLeft: 27, scrollTop: 120,
 		selectionEnd: editor.selectionStart + 2, selectionDirection: 'backward',
@@ -1108,7 +1157,7 @@ async function testYamlHighlightResume() {
 async function testYamlVirtualLineNumbers() {
 	const state = loadOperation();
 	const view = loadView('yaml', state.operation, { createHandlerFn: () => () => {} }, {
-		get_yaml: () => ({ content: '', sha256: 'a'.repeat(64) }),
+		get_yaml: () => ({ content: '#', sha256: 'a'.repeat(64) }),
 	});
 	const lineHeight = 24, visibleRows = 10;
 	Object.assign(view.browserWindow, {
@@ -1153,7 +1202,7 @@ async function testYamlVirtualLineNumbers() {
 	}
 
 	editor.isConnected = false;
-	editor.value = '';
+	editor.value = '#';
 	editor.attrs.input();
 	view.flushAnimationFrames();
 	assert.equal(assertYamlLineNumbers(view, 1).width, smallWidth);
@@ -1247,7 +1296,8 @@ async function main() {
 	const state = loadOperation();
 	const root = { isConnected: false };
 	const scope = state.operation.createPageScope();
-	scope.attach(root);
+	let cleanups = 0;
+	scope.attach(root, () => cleanups++);
 	assert.equal(scope.active(), true,
 		'a newly rendered root may be checked before LuCI inserts it');
 	root.isConnected = true;
@@ -1255,6 +1305,9 @@ async function main() {
 	root.isConnected = false;
 	assert.equal(scope.active(), false,
 		'a root removed after insertion must invalidate the page scope');
+	assert.equal(cleanups, 1, 'release listeners even if navigation leaves the plugin without pagehide');
+	root.isConnected = true;
+	assert.equal(scope.active(), false, 'a recycled DOM root must not reactivate stale requests');
 
 	const before = state.rendered.length;
 	state.operation.failure('stale XHR error');
@@ -1263,6 +1316,7 @@ async function main() {
 
 	const oldRoot = { isConnected: true };
 	const oldScope = state.operation.createPageScope();
+	assert.equal(cleanups, 1, 'a later view change must not repeat cleanup');
 	oldScope.attach(oldRoot);
 	const oldTicket = state.operation.start();
 	const afterOldStart = state.rendered.length;
@@ -1446,6 +1500,8 @@ async function main() {
 	for (const kind of [
 		'request-transport',
 		'status-transport',
+		'missing-acceptance',
+		'missing-outcome',
 		'indeterminate',
 		'reload-failure',
 		'reset-failure',
@@ -1618,6 +1674,7 @@ async function main() {
 
 	await testYamlTemplateReset();
 	await testYamlSubmissions();
+	await testYamlPayloadLimits();
 	await testYamlReadback();
 	await testMemoryWriteback();
 	await testYamlEditing();

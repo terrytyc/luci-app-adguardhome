@@ -45,7 +45,7 @@ function log_directory(work, data, live, snapshot) {
 	if (live?.proof)
 		live.content = [];
 	let section = false, seen = false, dir = null, indent = null;
-	let carry = '';
+	let carry = '', tail = '';
 	for (let left = st.size; left > 0; ) {
 		let size = left < 8192 ? left : 8192;
 		let chunk = file.read(size);
@@ -54,12 +54,23 @@ function log_directory(work, data, live, snapshot) {
 		if (live?.proof)
 			push(live.content, chunk);
 		left -= size;
+		// The core accepts other YAML line breaks, including inside lines
+		// that look like comments to this LF parser. Check before discarding
+		// comments and overlap two bytes for split UTF-8 separators and CRLF.
+		let raw = tail + chunk;
+		if (index(raw, '\u0085') >= 0 || index(raw, '\u2028') >= 0 ||
+		    index(raw, '\u2029') >= 0 || index(raw, '\uFEFF') >= 0 ||
+		    index(raw, '\x00') >= 0 || (index(raw, '\r') >= 0 && match(raw, /\r[^\n]/)))
+			return null;
+		tail = substr(raw, -2);
 		// Preserve a split key, but never accumulate an entire long
 		// comment or a user rule outside the querylog section.
 		if (carry) {
 			let first = ord(carry);
 			if (first == 35 || (!section && (first == 32 || first == 9)))
 				carry = '#';
+			else if (length(carry) > 8192)
+				return null;
 			chunk = carry + chunk;
 		}
 		if (left) {
@@ -77,6 +88,10 @@ function log_directory(work, data, live, snapshot) {
 				continue;
 			if (first != 32 && first != 9) {
 				section = false;
+				if (first == 33 || first == 63 || first == 38 || first == 123 ||
+				    (first == 45 && match(line, /^---[ \t]+[^ \t#]/)) ||
+				    (first == 34 && index(line, '\\') >= 0))
+					return null;
 				if (first != 113 && first != 34 && first != 39)
 					continue;
 				if (!match(line, /^(querylog|"querylog"|'querylog')\s*:/))
@@ -91,6 +106,8 @@ function log_directory(work, data, live, snapshot) {
 			let item = ltrim(line);
 			if (!item || ord(item) == 35)
 				continue;
+			if (match(item, /^(<<[ \t]*:|[?!*&{]|"[^"]*\\)/))
+				return null;
 			let padding = length(line) - length(item);
 			indent ??= padding;
 			if (ord(item) != 100 && ord(item) != 34 && ord(item) != 39)
@@ -376,31 +393,33 @@ function walk(source, backing, visit) {
 	if (root?.type != 'directory' || !same_entry(source, root))
 		die('Invalid RAM source\n');
 	let stack = [];
-	function enter(prefix, st, paired) {
-		let dir = opendir(source + '/' + prefix);
+	function enter(path, prefix, st, paired) {
+		let dir = opendir(path);
 		if (!dir || !same_entry('/proc/self/fd/' + dir.fileno() + '/.', st))
 			die('RAM directory missing or changed\n');
-		push(stack, { prefix, dir, st, paired });
+		push(stack, { path, prefix, dir, st, paired, base: '/proc/self/fd/' + dir.fileno() + '/' });
 	}
-	enter('', root, true);
+	enter(source, '', root, true);
 	while (length(stack)) {
 		let parent = stack[length(stack) - 1], leaf = parent.dir.read();
 		if (leaf == null) {
-			if (parent.dir.error() || !parent.dir.close() ||
-			    !same_entry(source + '/' + parent.prefix + '.', parent.st))
+			if (parent.dir.error() || !parent.dir.close() || !same_entry(parent.path, parent.st))
 				die('Incomplete RAM directory scan\n');
 			pop(stack);
 			continue;
 		}
 		if (leaf == '.' || leaf == '..')
 			continue;
-		let name = parent.prefix + leaf, path = source + '/' + name;
+		let name = parent.prefix + leaf, path = parent.base + leaf;
 		let src = lstat(path);
 		if (parent.prefix == 'filters/' && match(leaf, /^\.[0-9]+\.txt[0-9]+$/)) {
 			if (src?.type == 'file' || (!src && error() == 'No such file or directory'))
 				continue;
 		}
+		// The coordinator authenticates the data root as 853:853. A foreign
+		// writable file or another name for the same inode is not RAM data.
 		if (!src || (src.type != 'file' && src.type != 'directory') ||
+		    src.uid != root.uid || src.gid != root.gid || (src.type == 'file' && src.nlink != 1) ||
 		    src.dev.major != root.dev.major || src.dev.minor != root.dev.minor)
 			die('Invalid or missing RAM data entry\n');
 		if (src.type == 'file' && parent.prefix == 'filters/' && length(old) > 2) {
@@ -414,11 +433,11 @@ function walk(source, backing, visit) {
 		let dst = parent.paired ? lstat(backing + '/' + name) : null;
 		if (parent.paired && !dst && error() != 'No such file or directory')
 			die('Unable to inspect write-back destination\n');
-		if (dst && dst.type != 'file' && dst.type != 'directory')
+		if (dst && (dst.type != 'directory' && (dst.type != 'file' || dst.nlink != 1)))
 			die('Unsafe write-back destination\n');
 		visit(name, src, dst);
 		if (src.type == 'directory')
-			enter(name + '/', src, dst?.type == 'directory');
+			enter(path, name + '/', src, dst?.type == 'directory');
 	}
 }
 

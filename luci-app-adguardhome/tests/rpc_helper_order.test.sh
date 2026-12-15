@@ -38,24 +38,27 @@ const MAX_CONFIG_LENGTH = 512 * 1024;
 const HASH = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 const TOKEN = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
 let result = null, closed = false, finished = false;
+let active_write_job = null;
 function config_path() { return null; }
-function lstat(path) { return {}; }
-function unlink(path) { die('Offline stage cleanup must not unlink a file'); }
+let live = { type: 'file', inode: 41, dev: { major: 0, minor: 7 } };
+function lstat(path) { return live; }
+function unlink(path) { die('Cleanup tried to unlink an unowned file'); }
 function root_private_directory(metadata) { return true; }
 function root_private_file(metadata) { return true; }
 function readfile(path, limit) { return `pending:${HASH}:${HASH}:settings\n`; }
 function replace_yaml_job(token, content) { result = content; return true; }
+function write_yaml_job(token, content, create_only) { die('Unexpected fallback creation'); }
 function close_yaml_job_lock(lock) { closed = !!lock.file; return true; }
 UCODE
 	awk '
-		/^function (same_inode|yaml_job_path|parse_yaml_job_state|yaml_archive_entry|read_yaml_job|read_yaml_job_file|yaml_stage_path|remove_yaml_stage|finish_settings_process)\(/ { capture = 1 }
+		/^function (same_inode|yaml_job_path|parse_yaml_job_state|yaml_archive_entry|read_yaml_job|read_yaml_job_file|discard_yaml_job|yaml_stage_path|remove_yaml_stage|finish_write_process)\(/ { capture = 1 }
 		capture { print }
 		capture && /^}/ { capture = 0 }
 	' "$source_file" >> "$test_file"
 	cat >> "$test_file" <<'UCODE'
 uloop.init();
 let child = uloop.process('/bin/true', [], {}, function() {
-	finish_settings_process(TOKEN, HASH, HASH, {}, 'settings');
+	finish_write_process(TOKEN, HASH, HASH, {}, 'settings');
 	finished = true;
 	uloop.end();
 });
@@ -64,6 +67,15 @@ let timeout = uloop.timer(2000, function() { die('Native child callback did not 
 uloop.run();
 if (!finished || !closed || result != `indeterminate:${HASH}:${HASH}:settings\n`)
 	die('Native job callback failed to publish its result and release the lock');
+let observed = {};
+read_yaml_job(TOKEN, observed);
+live = { type: 'file', inode: 42, dev: live.dev };
+if (discard_yaml_job(TOKEN, observed))
+	die('A new inode with identical bytes was discarded');
+observed.metadata = live;
+observed.content = 'replaced in place';
+if (discard_yaml_job(TOKEN, observed))
+	die('A newer record on the same inode was discarded');
 if (!remove_yaml_stage(TOKEN, null) || remove_yaml_stage('../invalid', null))
 	die('Offline stage cleanup must allow settings recovery while validating the token');
 for (let item in [ [ 'failure', 'restored' ], [ 'indeterminate', 'recovery' ],

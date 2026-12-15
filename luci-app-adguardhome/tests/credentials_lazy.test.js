@@ -271,6 +271,12 @@ async function main() {
 			uncertain: false,
 		},
 		{
+			name: 'missing acceptance',
+			reply: () => ({}),
+			expected: /outcome is unknown.*Reload this page/,
+			uncertain: true,
+		},
+		{
 			name: 'status unavailable',
 			reply: () => ({ accepted: true, token: 'b'.repeat(32) }),
 			statusReply: () => { throw new Error('status transport failed'); },

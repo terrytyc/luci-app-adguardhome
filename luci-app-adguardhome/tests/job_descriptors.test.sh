@@ -11,13 +11,14 @@ init_file="$script_dir/../root/etc/init.d/AdGuardHome"
 test_tmp="$(mktemp -d /tmp/luci-agh-descriptors.XXXXXX)"
 trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 YAML_JOB_RUNTIME_DIR="$test_tmp"
+NORMALIZER_RUNTIME_DIR="$test_tmp"
 INTEGRATION_LOCK="$test_tmp/integration.lock"
 touch "$test_tmp/update.lock"
 chmod 0600 "$test_tmp/update.lock"
 printf 'staged YAML\n' >"$test_tmp/stage"
 awk -v helper_dir="$script_dir/../scripts" \
 	-f "$script_dir/../scripts/expand-helpers.awk" "$init_file" >"$test_tmp/init.expanded"
-for name in entry_metadata root_private_directory root_private_file run_bounded \
+for name in entry_metadata root_private_directory root_private_file monitor_timer_open run_bounded \
 	yaml_job_lock_file_is_private yaml_job_lock_fd_valid \
 	prepare_job_descriptors open_integration_lock_descriptor run_locked run_locked_body \
 	installation_complete settings_update; do

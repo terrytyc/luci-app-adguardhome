@@ -49,7 +49,7 @@ config_get_bool() { [ "$*" = 'service_enabled config enabled 0' ]; service_enabl
 official_running() { [ "$TEST_RUNNING" = 1 ]; }
 monitors_running() { [ "${TEST_MONITORS:-1}" = 1 ]; }
 ubus() {
-	[ "$*" = '-S call service list {"name":"AdGuardHome"}' ]
+	[ "$*" = '-t 2 -S call service list {"name":"AdGuardHome"}' ]
 	if [ -n "$TEST_COORDINATOR" ]; then printf '{"AdGuardHome":%s}\n' "$TEST_COORDINATOR"; else echo '{}'; fi
 }
 jsonfilter() { [ "$*" = '-e @.AdGuardHome' ]; sed -n 's/^{"AdGuardHome":\(.*\)}$/\1/p'; }
@@ -159,6 +159,14 @@ assert_events() {
 		TEST_RUNNING=0 TEST_COORDINATOR=""
 		[ "$APK_TEST_FAILURE" = stale ] || rm -f "$MEMORY_STATE_FILE"
 	}
+	(
+		reset_events
+		: >"$MEMORY_STATE_FILE.retired"
+		if apk_commit pre-commit core 99; then exit 1; fi
+		assert_events prestop
+		[ -f "$MEMORY_STATE_FILE.retired" ]
+		rm "$MEMORY_STATE_FILE.retired"
+	)
 	for failure in prestop stale; do
 		reset_events
 		: >"$MEMORY_STATE_FILE"
@@ -380,6 +388,18 @@ rm -f "$snapshot"
 # a procd object; a queued event after a manual stop cannot resurrect it.
 # Native rule matching is covered by scripts/tests/interface-trigger.integration.sh.
 TEST_ENABLED=1 TEST_RUNNING=0 TEST_COORDINATOR='{}'
+(
+	ubus() { return 1; }
+	if network_ready || apk_reconcile_locked 0; then exit 1; fi
+	TEST_RUNNING=1 TEST_MONITORS=0
+	if apk_reconcile_locked 0; then exit 1; fi
+)
+(
+	official_running() { return 2; }
+	reset_events
+	if apk_reconcile_locked 0 || apk_commit pre-commit remove 777; then exit 1; fi
+	assert_events official:disable
+)
 reset_events
 network_ready
 assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable\norchestrate')"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import * as uloop from 'uloop';
-import { readfile, writefile, lsdir } from 'fs';
+import { readfile, writefile, lsdir, unlink } from 'fs';
 import { cursor } from 'uci';
 
 let methods = loadfile('/tmp/rpc.uc', { raw_mode: true })()['luci.adguardhome'];
@@ -43,6 +43,62 @@ function wait(submit, method, handoff) {
 uloop.init();
 let settings = call('get_settings');
 let descriptors = length(lsdir('/proc/self/fd'));
+function read_batch(stall, large) {
+	let replies = 0;
+	let watchdog = uloop.timer(4500, function() { die('Deferred log read did not complete'); });
+	function submit(lines) {
+		let handle = methods.get_log.call({
+			args: { source: 'both', lines },
+			defer: () => true,
+			reply: function(data) {
+				if (large) {
+					for (let source in ['core', 'plugin']) {
+						let part = data[source];
+						let tag = source == 'core' ? 'AdGuardHome[1]:' : 'AdGuardHome:';
+						let suffix = source == 'core' ? '核心' : '插件';
+						let last = sprintf('%s %03d %01000d %s', tag, 501 - lines, 1, suffix);
+						if (part?.lines != lines || index(part.log, `${tag} 500 `) != 0 ||
+						    substr(part.log, length(part.log) - length(last)) != last ||
+						    length(part.log) != (length(last) + 1) * lines - 1)
+							return;
+					}
+					replies++;
+				}
+				else if (stall ? !!data.error :
+				    data?.plugin?.log == 'AdGuardHome: plugin' && data?.core?.log == 'AdGuardHome[1]: core')
+					replies++;
+				if (replies == 16) uloop.end();
+			},
+		});
+		check(handle === true, 'Deferred reader was not accepted');
+	}
+	for (let i = 0; i < 16; i++)
+		submit(large ? [100, 300, 500][i % 3] : 100);
+	uloop.run();
+	watchdog.cancel();
+	check(replies == 16, 'Incorrect or missing batched log result');
+	// Dispatch the process exit and its uloop pipe cleanup before measuring.
+	let drain = uloop.timer(50, () => uloop.end());
+	uloop.run();
+	check(length(lsdir('/proc/self/fd')) == descriptors, 'Read batch leaked descriptors');
+}
+writefile('/tmp/large', '1');
+read_batch(false, true);
+unlink('/tmp/large');
+writefile('/tmp/stall', '1');
+read_batch(true);
+unlink('/tmp/stall');
+for (let pid in split(trim(readfile('/tmp/stalled')), ' ')) {
+	let status = readfile(`/proc/${pid}/stat`);
+	check(!status || split(status, ' ')[2] == 'Z', 'Timed out reader left a live child');
+}
+read_batch(false);
+let counts = split(trim(readfile('/tmp/readers')), '\n');
+check(length(counts) == 3, 'Coalesced log requests spawned redundant readers');
+// One rpcd stand-in, one uloop worker, one session leader, one watchdog, one reader.
+for (let count in counts)
+	check(int(count) <= 5, `Unexpected live process count during the read: ${count}`);
+printf('RPC_LOG_BATCH_OK requests=48 readers=3 processes=%s timeout=recovered\n', join(',', counts));
 let previous = null;
 for (let mode in ['success', 'failure', 'success', 'exit', 'success', 'handoff']) {
 	writefile('/tmp/worker-mode', mode);
@@ -106,10 +162,37 @@ check(wait(edit, 'get_yaml_update').ok, 'Direct YAML update failed');
 check(length(filter(lsdir('/mnt/adguardhome'), (name) => index(name, '.luci-') >= 0)) == 0,
 	'YAML callback left its staging file');
 check(length(lsdir('/proc/self/fd')) == descriptors, 'YAML callback leaked a descriptor');
+// A child may exit between publishing a result and rpcd dispatching its
+// callback. Only a terminal record for this exact operation is conclusive.
+yaml = call('get_yaml');
+for (let mode in ['mismatch', 'mismatch-full', 'missing', 'truncated', 'normalized', 'success']) {
+	writefile('/tmp/worker-mode', mode);
+	let submit = call('set_yaml', { content: `${yaml.content}# retry\n`, sha256: yaml.sha256 });
+	check(submit.accepted, `${mode}: a previous invalid record blocked the next write`);
+	sleep(50);
+	let handoff = call('get_yaml_update', { token: submit.token });
+	check(handoff.state == 'running' || handoff.state == 'pending',
+		`${mode}: unvalidated record exposed in handoff`);
+	let result = wait(submit, 'get_yaml_update');
+	let valid = mode == 'normalized' || mode == 'success';
+	check(result.ok == valid && !!result.indeterminate == !valid,
+		`${mode}: incorrect YAML terminal result`);
+	if (mode == 'mismatch-full') {
+		let used = int(readfile('/tmp/inodes-used'));
+		check(used > 0 && used < 64, 'Private tmpfs never reached its inode limit');
+		for (let i = 0; i < used; i++)
+			unlink(`/var/run/fill${i}`);
+		check(call('get_yaml_update', { token: submit.token }).indeterminate,
+			'Stale success became visible after releasing space');
+	}
+	check(length(filter(lsdir('/mnt/adguardhome'), (name) => index(name, '.luci-') >= 0)) == 0,
+		`${mode}: YAML callback left its staging file`);
+	check(length(lsdir('/proc/self/fd')) == descriptors, `${mode}: callback leaked a descriptor`);
+}
 let uci = cursor();
 uci.set('adguardhome', 'config', 'config_file', '/tmp/untrusted');
 uci.commit('adguardhome');
 uci.unload('adguardhome');
 check(!!call('set_yaml', { content: yaml.content, sha256: yaml.sha256, verified_path: yaml.path }).error,
 	'The public YAML method bypassed configured-path validation');
-printf('RPC_LIFECYCLE_OK tasks=9 force=validated handoff=running records=bounded descriptors=stable\n');
+printf('RPC_LIFECYCLE_OK tasks=15 force=validated handoff=running records=bounded recovery=verified descriptors=stable\n');

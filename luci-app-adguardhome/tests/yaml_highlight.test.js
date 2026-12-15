@@ -10,6 +10,12 @@ const source = fs.readFileSync(path.join(__dirname,
 const context = vm.createContext({ rpc: { declare() {} } });
 vm.runInContext(source.slice(0, source.indexOf('return view.extend')), context);
 
+for (const text of [ '', 'a', '\n', '\n\n\n', '\n\nx\n\n\nend', 'dns:\n\n  port: 53\n\n', '配😀\n\n\nx\n' ]) {
+	for (let cursor = 0; cursor <= text.length; cursor++)
+		assert.equal(context.yamlActiveLine(text, cursor), text.slice(0, cursor).split('\n').length - 1,
+			'line counting must stop at the caret even inside a run of blank lines');
+}
+
 for (const [value, expected] of [
 	['', ''],
 	[' \t ', ' \t '],

@@ -113,33 +113,27 @@ trap 'rm -rf "$test_tmp"' EXIT
 	eval "$(function_body "$init_file" memory_source_size_kib)"
 	persistent_work_dir="$test_tmp/size"
 	mkdir -p "$persistent_work_dir/data"
-	root_held_tree_is_plain() { return 0; }
-	tree_is_mount_free() { return 0; }
+	RAM_RUNTIME_HELPER=ram-runtime.uc
 	run_bounded() {
-		if [ "$3" = /bin/sh ]; then
-			shift 3
-			busybox ash "$@"
-			return
-		fi
-		printf '%s\n' "$DU_OUTPUT"
-		return "$DU_STATUS"
+		[ "$3:$4:$5:$6" = "/usr/bin/ucode:$RAM_RUNTIME_HELPER:size:$persistent_work_dir/data" ] || return 1
+		printf '%s\n' "$SIZE_OUTPUT"
+		return "$SIZE_STATUS"
 	}
-	DU_STATUS=0
-	DU_OUTPUT="$(printf '4096\t/proc/self/fd/8/.')"
+	SIZE_STATUS=0
+	SIZE_OUTPUT=4096
 	[ "$(memory_source_size_kib)" = 4096 ]
-	DU_STATUS=7
+	SIZE_STATUS=7
 	if memory_source_size_kib >/dev/null; then
-		printf 'RAM capacity accepted a partial summary from a failed du\n' >&2
+		printf 'RAM capacity accepted a partial summary from a failed scan\n' >&2
 		exit 1
 	fi
-	DU_STATUS=0
-	for DU_OUTPUT in '' 'invalid size'; do
+	SIZE_STATUS=0
+	for SIZE_OUTPUT in '' 'invalid size'; do
 		if memory_source_size_kib >/dev/null; then exit 1; fi
 	done
-	DU_OUTPUT="$(printf '0\t/proc/self/fd/8/.')"
+	SIZE_OUTPUT=0
 	[ "$(memory_source_size_kib)" = 0 ]
-	# Force a 64 MiB apparent size without allocating 64 MiB.
-	dd if=/dev/null of="$persistent_work_dir/data/sparse.db" bs=1M seek=64 2>/dev/null
+	SIZE_OUTPUT=65536
 	[ "$(memory_source_size_kib)" = 65536 ]
 	eval "$(function_body "$init_file" memory_capacity_available |
 		sed "s@/proc/mounts@$test_tmp/mounts@g;s@/proc/meminfo@$test_tmp/meminfo@g")"

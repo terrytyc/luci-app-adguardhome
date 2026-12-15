@@ -131,6 +131,8 @@ if [ "$fault" = retry ]; then
 	if memory_state_load full; then exit 1; fi
 	official_running() { return 0; }
 	if run_locked agh_retry_v4_locked; then exit 1; fi
+	official_running() { return 2; }
+	if run_locked agh_retry_v4_locked; then exit 1; fi
 	official_running() { return 1; }
 	sed 's/^persistent_data_inode=.*/persistent_data_inode=0/' /tmp/original >"$MEMORY_STATE_FILE"
 	if run_locked agh_retry_v4_locked; then exit 1; fi

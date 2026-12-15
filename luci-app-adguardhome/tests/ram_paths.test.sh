@@ -9,6 +9,18 @@ ram_paths_compatible "$base/root/usr/share/luci-app-adguardhome/default.yaml" "$
 root=$(mktemp -d)
 trap 'rm -rf "$root"' EXIT HUP INT TERM
 file=$root/AdGuardHome.yaml
+for separator in '\r' '\302\205' '\342\200\250' '\342\200\251'; do
+	printf '# comment%bstatistics:%b  dir_path: %s/data\n' "$separator" "$separator" "$work" >"$file"
+	if ram_paths_compatible "$file" "$work"; then exit 1; fi
+done
+for prefix in '---' '--- !!map'; do
+	printf '%s {statistics: {dir_path: %s/data}}\n' "$prefix" "$work" >"$file"
+	if ram_paths_compatible "$file" "$work"; then exit 1; fi
+done
+printf '\377\376s\000t\000a\000t\000' >"$file"
+if ram_paths_compatible "$file" "$work"; then exit 1; fi
+printf '%s\n' '--- # document' 'statistics:' '  dir_path: ""' >"$file"
+ram_paths_compatible "$file" "$work"
 for section in querylog statistics; do
 	for path in '""' "''" /mnt/logs /etc/AdGuardHome/data2; do
 		printf '%s:\r\n  dir_path: %s # optional\r\n' "$section" "$path" >"$file"
@@ -16,7 +28,8 @@ for section in querylog statistics; do
 	done
 	for path in "$work/data" "$work/data/" "$work/data/nested" "$work/./data" \
 		"'/etc/AdGuardHome/data/logs'" '"/etc/AdGuardHome/data"' \
-		/tmp/luci-app-adguardhome-memory/work/data './data' '../other' '*anchor'; do
+		/tmp/luci-app-adguardhome-memory/work/data /var/luci-app-adguardhome-memory/work/data \
+		'./data' '../other' '*anchor'; do
 		printf '%s:\n  dir_path: %s\n' "$section" "$path" >"$file"
 		if ram_paths_compatible "$file" "$work"; then exit 1; fi
 	done

@@ -2,7 +2,7 @@
 
 'use strict';
 
-import { chmod, chown, lstat, lsdir, mkdir, open, popen, readfile, rename, stat, unlink } from 'fs';
+import { chmod, chown, lstat, lsdir, mkdir, open, pipe as create_pipe, popen, readfile, rename, stat, unlink } from 'fs';
 import { sha256 } from 'digest';
 import { connect } from 'ubus';
 import { cursor } from 'uci';
@@ -29,7 +29,7 @@ const YAML_MAINTENANCE_MARKER = `${YAML_JOB_DIRECTORY}/removing`;
 const YAML_JOB_STATE_LIMIT = 256;
 // rpcd holds one writer lock until the child-exit callback.
 // A forked read worker must close its copy before starting any subprocess.
-let active_write_lock = null;
+let active_write_job = null;
 const CONFIG_NAME = 'adguardhome';
 const CONFIG_SECTION = 'config';
 const LUCI_SECTION = 'luci';
@@ -621,17 +621,32 @@ function requested_log_source(value) {
 // group and expire the entire shell command before that deadline. Only
 // literal commands and validated overview arguments reach this helper.
 function bounded_reader(command, short) {
-	return popen(`exec /usr/bin/setsid /bin/sh -c '
-		exec 9>&1
-		{
-			${command} >&9
-			echo $?
-		} | {
-			if read -t ${short ? 1 : 2} status; then exit "$status"; fi
-			kill -KILL "-$$"
-			exit 1
-		}
-	'`, 'r');
+	// A shell pipeline forks a subshell on each side. Give one watchdog
+	// its own anonymous pipe instead and let the session leader run the
+	// command directly. /proc handles descriptor numbers above ash's 0-9.
+	let signal = create_pipe();
+	if (!signal)
+		return null;
+	let reader = null;
+	try {
+		reader = popen(`exec /usr/bin/setsid /bin/sh -c '
+			{
+				if read -t ${short ? 1 : 2} status </proc/self/fd/${signal[0].fileno()}; then exit 0; fi
+				kill -KILL "-$$"
+				exit 1
+			} &
+			guard=$!
+			${command}
+			rc=$?
+			echo done >/proc/self/fd/${signal[1].fileno()} || exit 1
+			wait "$guard" || exit 1
+			exit "$rc"
+		'`, 'r');
+	}
+	catch (error) { /* Close both ends even when spawning failed. */ }
+	signal[0].close();
+	signal[1].close();
+	return reader;
 }
 
 // logread filters the original syslog message before adding the timestamp
@@ -661,7 +676,9 @@ function read_logs(limits) {
 	let pipe = null;
 	let status = -1;
 	try {
-		pipe = bounded_reader('/sbin/logread -e "^AdGuardHome[:[]"');
+		pipe = bounded_reader(!limits.core ? '/sbin/logread -e "^AdGuardHome:"' :
+			!limits.plugin ? '/sbin/logread -e "^AdGuardHome[[]"' :
+			'/sbin/logread -e "^AdGuardHome[:[]"');
 		if (!pipe)
 			return { error: 'Unable to open the system log reader' };
 		let partial = '', skip = false;
@@ -712,9 +729,20 @@ function log_result(streams, source, lines) {
 			plugin = { retry: true };
 		return { core, plugin };
 	}
-	if (type(streams[source]) != 'array')
+	let stream = streams[source];
+	if (type(stream) == 'object' && type(stream.log) == 'string') {
+		// All full-size callers share one immutable string. A smaller
+		// request needs one slice, with no full split/rejoin in rpcd.
+		if (stream.lines <= lines)
+			return { log: stream.log, lines: stream.lines, source };
+		let end = stream[lines];
+		if (type(end) != 'int' || substr(stream.log, end, 1) != '\n')
+			return { source, error: 'The system log reader returned invalid output' };
+		return { log: substr(stream.log, 0, end), lines, source };
+	}
+	if (type(stream) != 'array')
 		return { source, error: 'The system log reader returned invalid output' };
-	let rows = slice(streams[source], 0, lines);
+	let rows = slice(stream, 0, lines);
 	return { log: join('\n', rows), lines: length(rows), source };
 }
 
@@ -874,12 +902,17 @@ function parse_yaml_job_state(content) {
 	return null;
 }
 
-function read_yaml_job_file(path) {
+function read_yaml_job_file(path, snapshot) {
 	let metadata = lstat(path);
 	if (!root_private_file(metadata))
 		return null;
 
-	return parse_yaml_job_state(readfile(path, YAML_JOB_STATE_LIMIT + 1));
+	let content = readfile(path, YAML_JOB_STATE_LIMIT + 1);
+	if (snapshot) {
+		snapshot.metadata = metadata;
+		snapshot.content = content;
+	}
+	return parse_yaml_job_state(content);
 }
 
 function yaml_archive_entry(name) {
@@ -891,12 +924,12 @@ function yaml_archive_entry(name) {
 	} : null;
 }
 
-function read_yaml_job(token) {
+function read_yaml_job(token, snapshot) {
 	let path = yaml_job_path(token);
 	if (!path || !root_private_directory(lstat(YAML_JOB_DIRECTORY)))
 		return null;
 
-	let record = read_yaml_job_file(path);
+	let record = read_yaml_job_file(path, snapshot);
 	if (record)
 		return record;
 
@@ -943,7 +976,7 @@ function write_yaml_job(token, content, create_only) {
 		}
 		file = null;
 		if (!root_private_file(lstat(temporary)) ||
-		    !parse_yaml_job_state(readfile(temporary, YAML_JOB_STATE_LIMIT + 1)) ||
+		    readfile(temporary, YAML_JOB_STATE_LIMIT + 1) !== content ||
 		    (create_only && lstat(path)) || !rename(temporary, path)) {
 			unlink(temporary);
 			return false;
@@ -960,7 +993,7 @@ function write_yaml_job(token, content, create_only) {
 	}
 
 	let valid = root_private_file(lstat(path)) &&
-		!!parse_yaml_job_state(readfile(path, YAML_JOB_STATE_LIMIT + 1));
+		readfile(path, YAML_JOB_STATE_LIMIT + 1) === content;
 	if (create_only && !valid && root_private_file(lstat(path)))
 		unlink(path);
 
@@ -975,12 +1008,16 @@ function replace_yaml_job(token, content) {
 	return write_yaml_job(token, content, false);
 }
 
-function discard_yaml_job(token) {
+function discard_yaml_job(token, snapshot) {
 	let path = yaml_job_path(token);
 	if (!path || !root_private_directory(lstat(YAML_JOB_DIRECTORY)))
 		return false;
 
 	let metadata = lstat(path);
+	if (snapshot && (!root_private_file(metadata) || !same_inode(snapshot.metadata, metadata) ||
+	    readfile(path, YAML_JOB_STATE_LIMIT + 1) !== snapshot.content ||
+	    !same_inode(metadata, lstat(path))))
+		return false;
 	return !metadata || (root_private_file(metadata) && !!unlink(path));
 }
 
@@ -1182,39 +1219,39 @@ function prepare_yaml_job(token, expected_hash, candidate_hash, kind) {
 	};
 }
 
-function finish_yaml_process(token, expected_hash, candidate_hash, stage, original, held_lock) {
-	let record = read_yaml_job(token);
-	if (record && (record.state == 'pending' || record.state == 'running'))
-		replace_yaml_job(token,
-			`indeterminate:${expected_hash}:${candidate_hash}:yaml\n`);
-
-	remove_yaml_stage(token, original, stage);
-	close_yaml_job_lock({ file: held_lock });
-	active_write_lock = null;
-}
-
-function finish_settings_process(token, expected_hash, candidate_hash,
-								 held_lock, kind) {
+function finish_write_process(token, expected_hash, candidate_hash, held_lock, kind, stage, original) {
 	let lock = { file: held_lock };
 	if (!lock.file)
 		return;
 
-	let record = read_yaml_job(token);
-	let exact = record && record.kind == kind && record.expected_hash == expected_hash &&
-		record.candidate_hash == candidate_hash;
-	let authenticated_terminal = exact && (
-		record.state == 'failure' || record.state == 'indeterminate' ||
-		(record.state == 'success' && record.sha256 == candidate_hash)
-	);
-
-	// The init coordinator is the sole success publisher.  A normal wait status,
-	// or even a matching UCI revision, cannot prove that service, DNS and RAM
-	// convergence finished.  If the child disappeared before replacing its
-	// authenticated pending/running record, make the outcome indeterminate.
-	if (!authenticated_terminal)
-		replace_yaml_job(token,
-			`indeterminate:${expected_hash}:${candidate_hash}:${kind}\n`);
+	// Only init may publish success. Its final YAML revision may differ
+	// from the submitted bytes after normalization. Both original hashes
+	// and the operation kind must still identify this exact transaction.
+	try {
+		let snapshot = {};
+		let record = read_yaml_job(token, snapshot);
+		let exact = record && !record.archived && record.kind == kind &&
+			record.expected_hash == expected_hash && record.candidate_hash == candidate_hash;
+		let terminal = exact && (record.state == 'failure' || record.state == 'indeterminate' ||
+			(record.state == 'success' && (kind == 'yaml' || record.sha256 == candidate_hash)));
+		if (!terminal && !record?.archived) {
+			let content = `indeterminate:${expected_hash}:${candidate_hash}:${kind}\n`;
+			// ENOSPC can prevent the atomic replacement. A rejected success
+			// must never survive the lock handoff. Only remove that exact
+			// inode and byte sequence, then retry using its freed space.
+			// If creation still fails, polling sees an unavailable job.
+			if (!replace_yaml_job(token, content) && record?.state == 'success' &&
+			    discard_yaml_job(token, snapshot))
+				write_yaml_job(token, content, true);
+		}
+	}
+	catch (error) { /* Polling can recover an interrupted record under the lock. */ }
+	if (stage) {
+		try { remove_yaml_stage(token, original, stage); }
+		catch (error) { /* Always release the writer lock. */ }
+	}
 	close_yaml_job_lock(lock);
+	active_write_job = null;
 }
 
 function start_settings_process(job, expected_hash, candidate_hash, args) {
@@ -1222,13 +1259,12 @@ function start_settings_process(job, expected_hash, candidate_hash, args) {
 	try {
 		let child = uloop.process(YAML_UPDATE_COMMAND, args,
 			{ PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, function() {
-				finish_settings_process(token, expected_hash, candidate_hash, job.lock, job.kind);
-				active_write_lock = null;
+				finish_write_process(token, expected_hash, candidate_hash, job.lock, job.kind);
 			});
 		// Keep the parent descriptor until the callback, including the short
 		// child-exit handoff. Settings, YAML and write-back share this lock.
 		if (child) {
-			active_write_lock = job.lock;
+			active_write_job = job;
 			return { accepted: true, token, reused: false };
 		}
 	}
@@ -1330,6 +1366,9 @@ function update_yaml(content, expected_revision, verified_yaml) {
 		return { error: 'The YAML file or its location changed. Reload from disk before saving.' };
 	let path = yaml.path;
 	let expected_hash = yaml.raw_hash;
+	// A save may already hold a full-size candidate. Release the old
+	// snapshot before staging and forking the coordinator.
+	delete yaml.content;
 	let token = random_token();
 	let candidate_hash = sha256(content);
 	if (!path || !expected_hash || !token || !candidate_hash)
@@ -1440,8 +1479,8 @@ function update_yaml(content, expected_revision, verified_yaml) {
 		let child = uloop.process(YAML_UPDATE_COMMAND, [
 			'yaml_update_job', expected_hash, candidate_hash, stage,
 			`${descriptor}`, `${job.lock_descriptor}`, token,
-		], { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, function(status) {
-			finish_yaml_process(token, expected_hash, candidate_hash, stage, metadata, job.lock);
+		], { PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, function() {
+			finish_write_process(token, expected_hash, candidate_hash, job.lock, 'yaml', stage, metadata);
 		});
 		if (!child) {
 			file.close();
@@ -1454,7 +1493,7 @@ function update_yaml(content, expected_revision, verified_yaml) {
 		launched = true;
 		// Keep polling and the next writer behind staging cleanup even if
 		// the child exits just before uloop dispatches its callback.
-		active_write_lock = job.lock;
+		active_write_job = job;
 		file.close();
 		file = null;
 		// A failed parent-side close cannot revoke the descriptor already inherited
@@ -1482,6 +1521,12 @@ function update_job_status(token, settings) {
 	let kind = writeback ? 'writeback' : settings ? 'settings' : 'yaml';
 	let title = writeback ? 'Write-back' : settings ? 'Settings' : 'YAML';
 	let label = writeback ? 'write-back' : settings ? 'settings' : 'YAML';
+	// While this rpcd owns the child, a poll needs no filesystem access.
+	// Even a missing or malformed result stays hidden until the callback
+	// has validated it and cleaned up the stage under the writer lock.
+	if (active_write_job && active_write_job.token === token)
+		return active_write_job.kind == kind ? { state: 'running' } :
+			{ error: `${title} update job is unavailable` };
 	let record = read_yaml_job(token);
 	if (!record || record.kind != kind)
 		return { error: `${title} update job is unavailable` };
@@ -1561,7 +1606,7 @@ function update_job_status(token, settings) {
 }
 
 function yaml_scalar(value) {
-	value = trim(replace(value, /[ \t]+#.*$/, ''));
+	value = trim(replace(value, /[ \t]#.*$/, ''));
 	if (length(value) >= 2) {
 		let first = substr(value, 0, 1);
 		let last = substr(value, length(value) - 1, 1);
@@ -1573,7 +1618,7 @@ function yaml_scalar(value) {
 }
 
 function yaml_simple_scalar(value) {
-	value = trim(index(value, '#') >= 0 ? replace(value, /[ \t]+#.*$/, '') : value);
+	value = trim(index(value, '#') >= 0 ? replace(value, /[ \t]#.*$/, '') : value);
 	if (!length(value))
 		return null;
 
@@ -1617,17 +1662,36 @@ function credential_record(content) {
 	// Locate the single top-level users mapping with literal searches.
 	// A large rule list must not allocate one string or run a regex per
 	// unrelated line in rpcd's synchronous credential update path.
-	let start = index('\n' + content, '\nusers:');
-	if (start < 0)
+	let start = 0;
+	if (substr(content, 0, 6) != 'users:') {
+		start = index(content, '\nusers:') + 1;
+		if (!start)
+			return null;
+	}
+	// Alternate line breaks, escaped keys and complex top-level mappings
+	// can conceal another account list. Keep ordinary LF files on literal
+	// searches instead of running a full musl regex over every filter.
+	if ((index(content, '\r') >= 0 && match(content, /\r([^\n]|$)/)) ||
+	    index(content, "\u0085") >= 0 || index(content, "\u2028") >= 0 ||
+	    index(content, "\u2029") >= 0 || index(content, "\ufeff") >= 0 ||
+	    match(substr(content, 0, 2), /^([?!*&{]|<<)/) || index(content, '\n?') >= 0 ||
+	    index(content, '\n!') >= 0 || index(content, '\n*') >= 0 || index(content, '\n&') >= 0 ||
+	    index(content, '\n{') >= 0 || index(content, '\n<<') >= 0)
 		return null;
-	let tail = substr(content, start);
+	if ((substr(content, 0, 1) == '"' || index(content, '\n"') >= 0 ||
+	     index(content, "'users'") >= 0 || index(content, 'users ') >= 0 ||
+	     index(content, 'users\t') >= 0) &&
+	    match(content, /(^|\n)("([^"\r\n]*)\\|(("users"|'users')[ \t]*|users[ \t]+):)/))
+		return null;
+	let tail = start ? substr(content, start) : content;
 	if (index(tail, '\nusers:') >= 0)
 		return null;
 	let next = match(tail, /\n[^ \t#\r\n][^:\r\n]*:/);
 	let end = next ? index(tail, next[0]) : length(tail);
 	let section = substr(tail, 0, end);
+	tail = null;
 	let header = match(section, /^[^\n]*/);
-	if (!header || trim(replace(header[0], /[ \t]+#.*$/, '')) != 'users:')
+	if (!header || trim(replace(header[0], /[ \t]#.*$/, '')) != 'users:')
 		return null;
 	// Only number non-comment lines. Reuse exactly this pattern on update
 	// so untouched lines and line endings remain byte-for-byte identical.
@@ -1643,9 +1707,10 @@ function credential_record(content) {
 	let current_name_line = -1;
 	let current_name_prefix = '';
 	let target = null, count = 0;
-	let sequence_pattern = /^( +)-[ \t]*(.*)$/;
-	let inline_pattern = /^([^:]+):[ \t]*(.*)$/;
-	let field_pattern = /^( +)([^:]+):[ \t]*(.*)$/;
+	// Only edit flat mappings with plain keys. Silently skipping a quoted
+	// duplicate, YAML merge or folded continuation can target another user.
+	let sequence_pattern = /^( +)-([ \t].*|)$/;
+	let field_pattern = /^( *)([A-Za-z_][A-Za-z0-9_.-]*[ \t]*):[ \t]+(.*)$/;
 
 	// Validate every entry but retain only the single account or the unique
 	// admin. No second array of account objects is needed for long lists.
@@ -1674,50 +1739,25 @@ function credential_record(content) {
 			let indent = length(sequence[1]);
 			if (!list_indent)
 				list_indent = indent;
-			if (indent == list_indent) {
-				if (have_entry && !complete_entry())
-					return null;
-
-				have_entry = true;
-				current_name = null;
-				current_name_count = 0;
-				current_name_line = -1;
-				current_name_prefix = '';
-				current_password_count = 0;
-				current_password_line = -1;
-				current_password_prefix = '';
-
-				if (length(trim(sequence[2]))) {
-					let inline_field = match(sequence[2], inline_pattern);
-					if (!inline_field)
-						return null;
-					let key = trim(inline_field[1]);
-					if (key == 'name') {
-						current_name_count++;
-						current_name = supported_username_scalar(inline_field[2]);
-						if (current_name == null)
-							return null;
-						current_name_line = i;
-						current_name_prefix = `${sequence[1]}- name: `;
-					}
-					else if (key == 'password') {
-						if (!supported_password_scalar(inline_field[2]))
-							return null;
-						current_password_count++;
-						current_password_line = i;
-						current_password_prefix = `${sequence[1]}- password: `;
-					}
-				}
+			if (indent != list_indent || (have_entry && !complete_entry()))
+				return null;
+			have_entry = true;
+			current_name = null;
+			current_name_count = 0;
+			current_password_count = 0;
+			current_name_line = -1;
+			current_password_line = -1;
+			line = trim(sequence[2]);
+			if (!length(line))
 				return true;
-			}
 		}
 
-		if (!have_entry || !list_indent)
+		if (!have_entry)
 			return null;
 		let field = match(line, field_pattern);
-		if (!field || length(field[1]) != list_indent + 2)
-			return true;
-
+		if (!field || (!sequence && length(field[1]) != list_indent + 2))
+			return null;
+		let prefix = sequence ? `${sequence[1]}- ` : field[1];
 		let key = trim(field[2]);
 		if (key == 'name') {
 			current_name_count++;
@@ -1725,14 +1765,14 @@ function credential_record(content) {
 			if (current_name == null)
 				return null;
 			current_name_line = i;
-			current_name_prefix = `${field[1]}name: `;
+			current_name_prefix = prefix + 'name: ';
 		}
 		else if (key == 'password') {
 			if (!supported_password_scalar(field[3]))
 				return null;
 			current_password_count++;
 			current_password_line = i;
-			current_password_prefix = `${field[1]}password: `;
+			current_password_prefix = prefix + 'password: ';
 		}
 		return true;
 	}
@@ -1854,7 +1894,7 @@ function yaml_config_values(content) {
 		let current = { count: 1, depth: 0, values: {}, counts: {} };
 		sections[name] = current;
 		let header = match(block, /^[^\r\n]*/);
-		if (!header || trim(replace(header[0], /[ \t]+#.*$/, '')) != name + ':')
+		if (!header || trim(replace(header[0], /[ \t]#.*$/, '')) != name + ':')
 			return '';
 
 		// Preserve the first child's depth even for an unsupported top-level
@@ -2317,7 +2357,7 @@ function core_version() {
 function worker_read(read, snapshot) {
 	// This runs only in uloop.task's fork. Never unlock the shared open
 	// file description: the writer and rpcd must retain their own copies.
-	if (active_write_lock && !active_write_lock.close())
+	if (active_write_job && !active_write_job.lock.close())
 		return null;
 	let reserved = [];
 	for (let fd = 0; fd < 3; fd++) {
@@ -2346,9 +2386,22 @@ function log_task(limits, finish, no_input) {
 			return result;
 		let sizes = {};
 		for (let source in [ 'core', 'plugin' ]) {
-			let text = join('\n', result[source]);
+			let rows = result[source];
+			let text = join('\n', rows);
+			let size = { bytes: length(text), lines: length(rows) };
+			// The only smaller projections are 100 and 300 complete rows.
+			// Record byte boundaries before releasing the worker's array.
+			if (size.lines > 100) {
+				let bytes = 0;
+				for (let i = 0; i < (size.lines > 300 ? 300 : 100); i++) {
+					bytes += length(rows[i]) + 1;
+					if (i == 99 || i == 299)
+						size[i + 1] = bytes - 1;
+				}
+			}
 			delete result[source];
-			sizes[source] = length(text);
+			rows = null;
+			sizes[source] = size;
 			for (let i = 0; i < length(text); i += 2850)
 				if (!pipe.send({ source, chunk: b64enc(substr(text, i, 2850)) }))
 					return { error: 'Unable to read the system log' };
@@ -2363,11 +2416,14 @@ function log_task(limits, finish, no_input) {
 			return finish(frame);
 		let streams = {};
 		for (let source in [ 'core', 'plugin' ]) {
-			let text = join('', chunks[source]);
+			let text = length(chunks[source]) == 1 ? chunks[source][0] : join('', chunks[source]);
 			delete chunks[source];
-			if (length(text) != frame.sizes[source])
+			let size = frame.sizes[source];
+			if (length(text) !== size?.bytes || type(size.lines) != 'int' ||
+			    size.lines < 0 || size.lines > limits[source] || !!size.lines != !!size.bytes)
 				return finish({ error: 'Unable to read the system log' });
-			streams[source] = length(text) ? split(text, '\n') : [];
+			size.log = text;
+			streams[source] = size;
 		}
 		finish(streams);
 	}, no_input);
@@ -2397,9 +2453,15 @@ function deferred_read(request, read, key, project, limits) {
 	if (count >= MAX_READ_WAITERS)
 		return { error: 'AdGuard Home status is temporarily unavailable' };
 	let replied = false, timer = null, child = null, pending = null, connection = null;
+	function disconnect() {
+		if (connection) {
+			try { connection.disconnect(); }
+			catch (error) { }
+			connection = null;
+		}
+	}
 	function reply(result) {
-		if (connection)
-			connection.disconnect();
+		disconnect();
 		let output = result || { error: 'AdGuard Home status is temporarily unavailable' };
 		request.reply(project ? project(output) : output);
 	}
@@ -2407,15 +2469,40 @@ function deferred_read(request, read, key, project, limits) {
 	// OpenWrt 25.12 uloop closes the output pipe in task_clear() only
 	// when an input callback was registered. Workers never request input.
 	function no_input() { return null; }
+	function arm(delay, callback) {
+		try { timer = uloop.timer(delay, callback); }
+		catch (error) { timer = null; }
+		return !!timer;
+	}
+	function launch(worker, callback) {
+		try {
+			child = limits ? log_task(limits, callback, no_input) :
+				uloop.task(worker, callback, no_input);
+		}
+		catch (error) { child = null; }
+		return !!child;
+	}
+	function cancel_timer() {
+		if (timer) {
+			try { timer.cancel(); }
+			catch (error) { }
+			timer = null;
+		}
+	}
+	function rejected() {
+		replied = true;
+		cancel_timer();
+		disconnect();
+		return { error: 'Unable to schedule AdGuard Home status' };
+	}
 	function finish(result) {
 		if (replied)
 			return;
 		replied = true;
-		if (timer)
-			timer.cancel();
-		if (limits)
+		cancel_timer();
+		if (limits && running_log_batch === batch)
 			running_log_batch = null;
-		else
+		if (active_reads[key] === batch)
 			delete active_reads[key];
 		if (key == 'overview') {
 			overview_cache = result?._poll;
@@ -2435,7 +2522,8 @@ function deferred_read(request, read, key, project, limits) {
 			try { send(result); }
 			catch (error) { }
 		}
-		if (limits && active_reads.logs)
+		delete batch.replies;
+		if (limits && active_reads.logs && !running_log_batch)
 			active_reads.logs.start();
 	}
 	if (!waiting && key == 'overview') {
@@ -2453,7 +2541,7 @@ function deferred_read(request, read, key, project, limits) {
 			// A valid path can be 4040 bytes. Keep the status frame below
 			// PIPE_BUF even with JSON escaping and a long HTTPS hostname.
 			let directory = '';
-			child = uloop.task(function(pipe) {
+			if (!launch(function(pipe) {
 				let result = worker_read(read, snapshot);
 				let path = result?.status?.persistent_work_dir;
 				if (type(path) == 'string' && length(path) > 768) {
@@ -2483,12 +2571,16 @@ function deferred_read(request, read, key, project, limits) {
 				// procd once, under the original deadline, without overlapping
 				// workers or returning a cached result to the fresh caller.
 				if (snapshot.poll && !batch.poll) {
-					if (connection.defer('service', 'list', { name: SERVICE_NAME }, start_overview))
-						return;
+					try {
+						if (connection.defer('service', 'list', { name: SERVICE_NAME }, start_overview))
+							return;
+					}
+					catch (error) { }
 					result = null;
 				}
 				finish(result);
-			}, no_input);
+			}))
+				finish(null);
 		}
 		pending = connection?.defer('service', 'list', { name: SERVICE_NAME }, start_overview);
 	}
@@ -2501,14 +2593,9 @@ function deferred_read(request, read, key, project, limits) {
 			connection = connect();
 			pending = connection?.defer('session', 'access', {}, function() {});
 		}
-		if (pending && !waiting && !limits && key != 'version')
-			child = uloop.task(() => worker_read(read), finish, no_input);
 	}
-	if (!pending) {
-		if (connection)
-			connection.disconnect();
-		return { error: 'Unable to schedule AdGuard Home status' };
-	}
+	if (!pending)
+		return rejected();
 	if (waiting) {
 		// A page load or explicit refresh joining a pending procd lookup
 		// needs a live probe even if the first caller was a periodic poll.
@@ -2522,50 +2609,49 @@ function deferred_read(request, read, key, project, limits) {
 		push(waiting.replies, reply);
 		return pending;
 	}
-	active_reads[key] = batch;
 	function expire() {
-		if (child && !child.finished())
-			child.kill();
+		if (replied)
+			return;
+		try {
+			if (child && !child.finished())
+				child.kill();
+		}
+		catch (error) { /* A worker may already have exited. */ }
 		finish(null);
 	}
-	if (limits) {
-		// Merge bursts before forking. Larger or different requests that
-		// arrive too late share one follow-up, never a parallel logread.
-		let retries = 4;
+	// Reserve a deadline before every fork. Initial failures are returned
+	// synchronously. Failures after deferral must release every waiter.
+	if (limits || key == 'version') {
+		// Avoid overlapping a cold Go process with the overview or log
+		// reader. Cap the delay at 100 ms for logs and 200 ms for version.
+		let retries = limits ? 4 : 8;
 		batch.start = function() {
-			// Avoid starting two process groups for simultaneous page loads.
-			// A stalled procd lookup may delay logs by at most 100 ms.
-			if ((active_reads.overview || active_reads.version?.running) && retries-- > 0) {
-				timer = uloop.timer(25, batch.start);
+			if (replied)
+				return;
+			let busy = active_reads.overview || (limits ? active_reads.version?.running :
+				active_write_job || active_reads.credentials || running_log_batch || active_reads.logs);
+			if (busy && retries-- > 0) {
+				if (!arm(25, batch.start))
+					finish(null);
 				return;
 			}
-			delete active_reads.logs;
 			delete batch.start;
-			running_log_batch = batch;
-			child = log_task(limits, finish, no_input);
-			timer = uloop.timer(3000, expire);
-		};
-		if (!running_log_batch)
-			timer = uloop.timer(5, batch.start);
-	}
-	else if (key == 'version') {
-		// A cold CLI probe starts the Go runtime. Let concurrent overview
-		// and write-back work drain first, but never wait on a stuck job.
-		let retries = 8;
-		function probe_version() {
-			if ((active_write_lock || active_reads.overview || active_reads.credentials ||
-			     running_log_batch || active_reads.logs) && retries-- > 0) {
-				timer = uloop.timer(25, probe_version);
-				return;
+			if (limits) {
+				delete active_reads.logs;
+				running_log_batch = batch;
 			}
-			batch.running = true;
-			child = uloop.task(() => worker_read(read), finish, no_input);
-			timer = uloop.timer(3000, expire);
-		}
-		timer = uloop.timer(5, probe_version);
+			else
+				batch.running = true;
+			if (!arm(3000, expire) || !launch(() => worker_read(read), finish))
+				finish(null);
+		};
+		// A larger log request queues behind the current reader.
+		if (!(limits && running_log_batch) && !arm(5, batch.start))
+			return rejected();
 	}
-	else
-		timer = uloop.timer(3000, expire);
+	else if (!arm(3000, expire) || (key != 'overview' && !launch(() => worker_read(read), finish)))
+		return rejected();
+	active_reads[key] = batch;
 	return pending;
 }
 

@@ -252,7 +252,7 @@ assert.match(updateSource,
 	/`\$\{candidate\.memory_writeback_interval\}`,\s*expected_revision,\s*token,\s*candidate\.revision,\s*`\$\{job\.lock_descriptor\}`,\s*force_restart \? '1' : '0',\s*\]\)/,
 	'the coordinator must retain the lock descriptor position and append the force restart flag');
 assert.match(startSource,
-	/function\(\) \{\s*finish_settings_process\(\s*token, expected_hash, candidate_hash, job\.lock/,
+	/function\(\) \{\s*finish_write_process\(\s*token, expected_hash, candidate_hash, job\.lock/,
 	'the process callback must not forward or interpret a raw wait status');
 assert.doesNotMatch(updateSource, /system\(|popen\(|\/bin\/sh|uci\.(?:set|commit)/,
 	'the RPC transaction must not use a shell or commit UCI itself');
@@ -277,12 +277,12 @@ assert.doesNotMatch(source, /\bget_password_info\s*:/,
 assert.doesNotMatch(source, /\bset_password\s*:/,
 	'the unused legacy password update RPC must be removed');
 
-const finishSettingsSource = extractFunction('finish_settings_process');
+const finishSettingsSource = extractFunction('finish_write_process');
 assert.doesNotMatch(finishSettingsSource,
 	/settings_snapshot|service_running|exitcode|\.code|\.signal|settings_process_succeeded/,
 	'the callback may only trust the init-written authenticated terminal record');
 assert.match(finishSettingsSource,
-	/^function finish_settings_process\(token, expected_hash, candidate_hash,\s*held_lock, kind\)/,
+	/^function finish_write_process\(token, expected_hash, candidate_hash,\s*held_lock, kind, stage, original\)/,
 	'the callback signature must not accept a process wait status');
 
 const expectedHash = '1'.repeat(64);
@@ -439,7 +439,7 @@ const finishSandbox = {
 	},
 };
 vm.createContext(finishSandbox);
-vm.runInContext(`${finishSettingsSource}\nthis.finish = finish_settings_process;`,
+vm.runInContext(`${finishSettingsSource}\nthis.finish = finish_write_process;`,
 	finishSandbox, { filename: rpcPath });
 
 record = {
@@ -501,6 +501,7 @@ const jobFixture = {
 	recoveries: 0,
 };
 const jobSandbox = {
+	active_write_job: null,
 	length: value => value.length,
 	read_yaml_job() {
 		jobFixture.reads++;
@@ -542,6 +543,11 @@ extractFunction('update_job_status') + '\nthis.query = update_job_status;',
 jobSandbox, { filename: rpcPath });
 
 let currentKind = 'yaml';
+jobSandbox.active_write_job = { token, kind: 'settings' };
+assert.equal(jobSandbox.query(token, true).state, 'running');
+assert.match(jobSandbox.query(token, false).error, /unavailable/);
+assert.equal(jobFixture.reads, 0, 'active jobs need no disk reads even on a wrong-kind poll');
+jobSandbox.active_write_job = null;
 function resetJob(state) {
 	Object.assign(jobFixture, {
 		record: state ? {
@@ -674,6 +680,7 @@ function jobMetadata(name) {
 	};
 }
 const writeSandbox = {
+	active_write_job: null,
 	int: Number,
 	sort: (array, compare) => array.sort(compare),
 	shift: array => array.shift(),
@@ -702,6 +709,8 @@ const writeSandbox = {
 	},
 	readfile(name) {
 		writeFixture.reads++;
+		if (writeFixture.failure === 'wrong-record')
+			return `failure:${candidateHash}:${expectedHash}:yaml\n`;
 		return writeFixture.renamed && writeFixture.failure === 'post-validation'
 			? 'broken' : writeFixture.entries.get(name);
 	},
@@ -812,7 +821,7 @@ for (const operation of [ 'create', 'replace' ]) {
 	const write = () => operation === 'create'
 		? writeSandbox.api.write_new_yaml_job(token, expectedHash, candidateHash, 'yaml')
 		: writeSandbox.api.replace_yaml_job(token, terminal);
-	for (const failure of [ 'partial-write', 'flush', 'close', 'rename', 'throw' ]) {
+	for (const failure of [ 'partial-write', 'flush', 'close', 'rename', 'throw', 'wrong-record' ]) {
 		resetWrites();
 		writeFixture.failure = failure;
 		if (operation === 'replace')

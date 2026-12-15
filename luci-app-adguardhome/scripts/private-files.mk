@@ -15,21 +15,20 @@ root_private_directory() {
 }
 
 root_private_file() {
-	local metadata mode links owner group
+	local metadata mode links owner group size
 	[ -f "$$1" ] && [ ! -L "$$1" ] || return 1
 	metadata="$$(entry_metadata "$$1")" || return 1
-	read -r mode links owner group _rest <<-EOF
+	read -r mode links owner group size _rest <<-EOF
 	$$metadata
 	EOF
 	[ "$$mode" = -rw------- ] && [ "$$links" = 1 ] &&
-		[ "$$owner" = 0 ] && [ "$$group" = 0 ]
+		[ "$$owner" = 0 ] && [ "$$group" = 0 ] || return 1
+	[ "$$#" -gt 1 ] || return 0
+	case "$$size" in ""|*[!0-9]*) return 1 ;; esac
+	[ "$$size" -le "$$2" ] && { [ "$$2" = 0 ] || [ "$$size" -gt 0 ]; }
 }
 
 bounded_private_file() {
-	local size
-	root_private_file "$$1" || return 1
-	size="$$(wc -c <"$$1" 2>/dev/null)" || return 1
-	case "$$size" in ""|*[!0-9]*) return 1 ;; esac
-	[ "$$size" -gt 0 ] && [ "$$size" -le 524288 ]
+	root_private_file "$$1" 524288
 }
 endef

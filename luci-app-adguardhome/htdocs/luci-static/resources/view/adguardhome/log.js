@@ -15,7 +15,7 @@ const callGetLog = rpc.declare({
 	object: 'luci.adguardhome',
 	method: 'get_log',
 	params: [ 'source', 'lines' ],
-	expect: { '': { log: '', lines: 0, source: 'core' } },
+	expect: { '': {} },
 	reject: true,
 });
 
@@ -27,14 +27,9 @@ function normalizeLineCount(value) {
 function normalizeLog(result) {
 	if (typeof result?.error === 'string' && result.error)
 		throw new Error(result.error);
-
-	return {
-		log: typeof result?.log === 'string' ? result.log : '',
-		lines: Number.isInteger(Number(result?.lines)) && Number(result.lines) >= 0
-			? Number(result.lines)
-			: 0,
-		source: result?.source === 'plugin' ? 'plugin' : 'core',
-	};
+	if (typeof result?.log !== 'string' || !Number.isInteger(result.lines) || result.lines < 0)
+		throw new Error(_('The log source response was invalid.'));
+	return { log: result.log, lines: result.lines, source: result.source };
 }
 
 function errorMessage(error) {
@@ -78,14 +73,16 @@ async function fetchLogs(lines, scope) {
 }
 
 function logOutput(result) {
-	return E('textarea', {
+	const output = E('textarea', {
 		class: 'cbi-input-textarea adguardhome-log-output',
 		'aria-label': result.source === 'plugin' ? _('Plugin Runtime Log') : _('AdGuard Home Core Log'),
 		readonly: 'readonly',
 		rows: result.log ? 20 : 1,
 		spellcheck: 'false',
 		wrap: 'off',
-	}, [ result.log || _('No log output.') ]);
+	});
+	output.value = result.log || _('No log output.');
+	return output;
 }
 
 function logSummary(lines, result) {
@@ -110,6 +107,7 @@ return view.extend({
 		if (!operation.isPageActive(pageScope))
 			return operation.abandonInactiveLoad(operation.pageInactiveError());
 
+		this.refreshing = false;
 		this.logOutputs = {
 			core: logOutput(result.core),
 			plugin: logOutput(result.plugin),
@@ -175,10 +173,12 @@ return view.extend({
 
 	async handleRefresh() {
 		const scope = this.pageScope;
-		if (!operation.isPageActive(scope))
+		if (this.refreshing || !operation.isPageActive(scope))
 			return;
 
 		const lines = normalizeLineCount(this.lineSelect.value);
+		this.refreshing = true;
+		this.lineSelect.disabled = true;
 		this.refreshButton.disabled = true;
 
 		try {
@@ -209,8 +209,11 @@ return view.extend({
 				return;
 			ui.addNotification(null, E('p', {}, [ errorMessage(error) ]), 'error');
 		} finally {
-			if (operation.isPageActive(scope))
+			if (operation.isPageActive(scope)) {
+				this.refreshing = false;
+				this.lineSelect.disabled = false;
 				this.refreshButton.disabled = false;
+			}
 		}
 	},
 

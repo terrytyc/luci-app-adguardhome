@@ -17,6 +17,18 @@ validate_work_dir_mount_dependency() { :; }
 fake_official() { [ "$1" = start ] && echo start >>"$base/calls"; }
 OFFICIAL_SERVICE=fake_official
 MEMORY_ACTIVE=0
+run_bounded() {
+	[ "$3:$4:$5" = "/usr/bin/ucode:$RAM_RUNTIME_HELPER:official" ] || return 1
+	shift 4
+	if [ -n "${UCODE:-}" ]; then
+		"$UCODE_LOADER" --library-path "$UCODE_LIBRARY_PATH" "$UCODE" \
+			-L "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode" \
+			"$script_dir/../root/usr/share/luci-app-adguardhome/ram-runtime.uc" "$@"
+	else
+		# No SDK in --light. Exercise the stage logic with a host walker.
+		/usr/bin/find "$2" ! \( -type f -links 1 -o -type d \) -exec false {} +
+	fi
+}
 
 # Only a serialized start may consume a private, single-link stage. Reject
 # lookalikes without handing their parent directory to the recursive chown.

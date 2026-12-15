@@ -63,7 +63,7 @@ require_success luci-i18n-adguardhome-zh-cn
 	fail 'Locale-only transaction stopped or checkpointed RAM'
 require_success luci-app-adguardhome
 check_running plugin
-logread | grep -Fq 'Verified stopped RAM checkpoint from package upgrade' ||
+logread | grep -F 'Verified stopped RAM checkpoint from package upgrade' >/dev/null ||
 	fail 'Unchanged stopped checkpoint was copied twice'
 [ /proc/self/fd/173 -ef "$work/data" ] && [ "$(cat "$disk")" = initial ] ||
 	fail 'Plugin-only reinstall lost the RAM handoff'
@@ -112,7 +112,7 @@ uci commit adguardhome
 "$coordinator" start || fail 'Local startup'
 require_success adguardhome
 "$coordinator" install_check && [ ! -e "$ram" ] &&
-	"$coordinator" memory_status | grep -qx 'active=0' &&
+	check_storage_mode 0 &&
 	[ "$(cat "$disk")" = batch ] && [ "$(sha256sum "$yaml")" = "$saved_yaml" ] &&
 	nslookup localhost. 127.0.0.1:5053 >/dev/null &&
 	nslookup localhost. 127.0.0.1:53335 >/dev/null || fail 'Local core replacement'

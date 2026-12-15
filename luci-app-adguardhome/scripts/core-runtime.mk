@@ -79,19 +79,16 @@ core_runtime_fingerprint() (
 )
 
 core_runtime_identity() {
-	local pid started
+	local pid QUERYLOG_PROCESS
 	pid="$$(official_pid)" || return 1
-	case "$$pid" in ""|*[!0-9]*) return 1 ;; esac
-	started="$$(awk '{ sub(/^.*\) /, ""); print $$20 }' "/proc/$${pid}/stat" 2>/dev/null)" || return 1
-	case "$$started" in ""|*[!0-9]*) return 1 ;; esac
-	printf '%s:%s\n' "$$pid" "$$started"
+	querylog_process_identity "$$pid" || return 1
+	printf '%s\n' "$$QUERYLOG_PROCESS"
 }
 
 core_runtime_matches() {
-	local record="$${NORMALIZER_RUNTIME_DIR}/applied-runtime" expected identity fingerprint
-	root_private_directory "$$NORMALIZER_RUNTIME_DIR" && root_private_file "$$record" || return 1
-	[ "$$(wc -c <"$$record")" -le 128 ] || return 1
-	expected="$$(cat "$$record")" || return 1
+	local record="$${NORMALIZER_RUNTIME_DIR}/applied-runtime" expected identity fingerprint _extra
+	root_private_directory "$$NORMALIZER_RUNTIME_DIR" && root_private_file "$$record" 128 || return 1
+	{ IFS= read -r expected && ! IFS= read -r -n 1 _extra; } <"$$record" || return 1
 	identity="$$(core_runtime_identity)" && fingerprint="$$(core_runtime_fingerprint)" || return 1
 	[ "$$expected" = "$$identity $$fingerprint" ] &&
 		[ "$$(core_runtime_identity)" = "$$identity" ]

@@ -520,12 +520,22 @@ busybox ash "$base/live" "$work" "$$"
 [[ ! -e $base/external/$old && -s $base/external/$current ]]
 echo 'ok - live recovery compares the final directory inside the process root and rechecks the YAML'
 for malformed in \
+	$'# note\rquerylog:\n  dir_path: ""\nquerylog:\n  dir_path: ' \
+	$'querylog:\n  "dir\\u005fpath": ""\n  dir_path: ' \
+	$'querylog:\n  <<: {dir_path: ""}\n  dir_path: ' \
 	$'querylog:\n  nested:\n    dir_path: ' \
 	$'querylog:\n  dir_path: ""\n  dir_path: ' \
 	$'querylog:\n  enabled: true\nquerylog:\n  dir_path: ' \
 	$'querylog:\n  "dir_path": ""\n  dir_path: '; do
 	printf '%s%s\n' "$malformed" "$base/external" >"$work/AdGuardHome.yaml"
 	write "$base/external/$old" 512
+	if busybox ash "$base/live" "$work" "$$"; then exit 1; else [[ $? = 3 ]]; fi
+	[[ -s $base/external/$old ]]
+done
+# A non-LF separator may cross a chunk boundary inside a long comment.
+for separator in $'\xc2\x85' $'\xe2\x80\xa8' $'\xe2\x80\xa9'; do
+	printf '#%8190s%squerylog:\n  dir_path: ""\nquerylog:\n  dir_path: "%s"\n' \
+		' ' "$separator" "$base/external" >"$work/AdGuardHome.yaml"
 	if busybox ash "$base/live" "$work" "$$"; then exit 1; else [[ $? = 3 ]]; fi
 	[[ -s $base/external/$old ]]
 done

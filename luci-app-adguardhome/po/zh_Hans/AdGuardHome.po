@@ -21,6 +21,9 @@ msgstr "请先应用或撤销暂存的 AdGuard Home UCI 更改，再保存设置
 msgid "Settings unavailable. Saving is disabled."
 msgstr "无法读取设置，已禁用保存。"
 
+msgid "Unable to reset the settings form: %s"
+msgstr "无法重置设置表单：%s"
+
 msgid "Current settings are unavailable or invalid"
 msgstr "当前设置不可用或无效"
 
@@ -338,6 +341,9 @@ msgstr "未知错误"
 
 msgid "YAML Configuration"
 msgstr "YAML 配置"
+
+msgid "YAML must be nonempty, contain no NUL characters and fit within 512 KiB in UTF-8."
+msgstr "YAML 不能为空或包含 NUL 字符，按 UTF-8 编码后不能超过 512 KiB。"
 
 msgid "Edit the active AdGuard Home configuration file directly."
 msgstr "直接编辑当前生效的 AdGuard Home 配置文件。"

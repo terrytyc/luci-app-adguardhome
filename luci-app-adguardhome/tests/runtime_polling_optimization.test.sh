@@ -41,60 +41,44 @@ if runtime_settings_match 53335 none /etc/AdGuardHome; then
 	exit 1
 fi
 
-# The exact filter is additionally exercised against the target jsonfilter in
-# the SDK/rootfs check (supply JSONFILTER_BINARY and optionally its musl loader).
-pid_body="$(function_body "$init_file" official_pid)"
-printf '%s\n' "$pid_body" |
-	grep -Fq "@.adguardhome.instances[@.running=true].pid"
-pid_text_calls="${test_tmp}/pid-text-calls"
-: >"$pid_text_calls"
-(
-	eval "$pid_body"
-	awk() { printf 'awk\n' >>"$pid_text_calls"; return 1; }
-	ubus() { printf '%b' "$PID_OUTPUT"; }
-	jsonfilter() {
-		[ "$1" = -s ] && [ "$3 $4" = '-e @.adguardhome.instances[@.running=true].pid' ] || return 1
-		printf '%s\n' "$2"
-	}
-	for PID_OUTPUT in '20\n' '20'; do
-		[ "$(official_pid)" = 20 ]
-	done
-	for PID_OUTPUT in '20\n30\n' '0' '00020' '  20 other-fields\n' '' '\n20\n' 'invalid\n20\n' '-1\n20\n' '20x\n' '20\r\n'; do
-		if official_pid; then exit 1; fi
-	done
-	ubus() { echo 20; return 1; }
-	if official_pid; then exit 1; fi
-)
-[ ! -s "$pid_text_calls" ]
-if [ -n "${JSONFILTER_BINARY:-}" ]; then
-	jsonfilter() {
-		if [ -n "${JSONFILTER_LOADER:-}" ]; then
-			"$JSONFILTER_LOADER" --library-path "$JSONFILTER_LIBRARY_PATH" \
-				"$JSONFILTER_BINARY" "$@"
-		else
-			"$JSONFILTER_BINARY" "$@"
-		fi
-	}
+# Exercise the real target parser. Replace only the service list call.
+if [ -n "${UCODE:-}" ]; then
 	(
-		eval "$pid_body"
-		eval "$(function_body "$init_file" official_running)"
-		ubus() {
-			printf '%s\n' '{"adguardhome":{"instances":{"stopped":{"running":false,"pid":10},"core":{"running":true,"pid":20},"other":{"running":true,"pid":30}}}}'
+		eval "$(function_body "$init_file" official_running | sed \
+			-e 's|/usr/bin/ucode -e|runtime_ucode -e|' \
+			-e '/let listing = connect/c\		let listing = json(getenv("TEST_PROCD"));')"
+		eval "$(function_body "$init_file" official_pid)"
+		eval "$(function_body "$init_file" official_stopped)"
+		runtime_ucode() {
+			"$UCODE_LOADER" --library-path "$UCODE_LIBRARY_PATH" "$UCODE" \
+				-L "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode" "$@"
 		}
+		export TEST_PROCD='{"adguardhome":{"instances":{"a":{"running":true,"pid":20},"b":{"running":false}}}}'
+		official_running
+		[ "$(official_pid)" = 20 ]
+		if official_stopped; then exit 1; fi
+		TEST_PROCD='{"adguardhome":{"instances":{"a":{"running":true,"pid":20},"b":{"running":true,"pid":30}}}}'
 		official_running
 		if official_pid; then exit 1; fi
-		ubus() { echo '{"adguardhome":{"instances":{"core":{"running":true,"pid":20}}}}'; }
-		[ "$(official_pid)" = 20 ]
-		ubus() {
-			printf '%s\n' '{"adguardhome":{"instances":{"core":{"running":false,"pid":20}}}}'
-		}
-		[ -z "$(official_pid)" ]
-		if official_running; then exit 1; fi
-		ubus() { printf '%s\n' '{"adguardhome":{"instances":{}}}'; }
-		[ -z "$(official_pid)" ]
+		for TEST_PROCD in '{}' '{"adguardhome":{}}' '{"adguardhome":{"instances":{"a":{"running":false}}}}'; do
+			official_stopped
+			if official_pid; then exit 1; fi
+		done
+		for TEST_PROCD in null bad '{"wrong":{}}' '{"adguardhome":{"instances":null}}' \
+			'{"adguardhome":{"instances":{"a":{}}}}' '{"adguardhome":{"instances":{"a":{"running":"true"}}}}'; do
+			if official_running; then exit 1; else [ "$?" = 2 ]; fi
+			if official_stopped || official_pid; then exit 1; fi
+		done
+		for pid in 0 -1 null '"20"'; do
+			TEST_PROCD='{"adguardhome":{"instances":{"a":{"running":true,"pid":'"$pid"'}}}}'
+			official_running
+			if official_pid; then exit 1; fi
+		done
 	)
 fi
 
+pid_text_calls="$test_tmp/pid-text-calls"
+: >"$pid_text_calls"
 # Keep one real procfs smoke check, then substitute only the /proc status root
 # to exercise disappearing/malformed parents and the original 64-level bound.
 descendant_body="$(function_body "$init_file" pid_is_supervised_descendant)"
