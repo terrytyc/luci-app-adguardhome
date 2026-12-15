@@ -6254,6 +6254,7 @@ querylog_process_identity() {
 	set -- "$1" $line
 	case "${21:-}" in ""|*[!0-9]*) return 1 ;; esac
 	QUERYLOG_PROCESS="$1:${21}"
+	QUERYLOG_PROCESS_STATE="$2"
 }
 
 # A valid writer alone does not prove that the independent monitor is
@@ -7725,8 +7726,39 @@ monitor_interval_locked() {
 	fi
 }
 
+# A writer change is a wake-up hint only. Leave all service, socket and
+# ownership checks to the normal locked reconciliation. No forks per tick.
+monitor_writer_hint() {
+	local record="$NORMALIZER_RUNTIME_DIR/querylog-runtime" expected rest
+	local QUERYLOG_PROCESS QUERYLOG_PROCESS_STATE
+	MONITOR_HINT=""
+	[ -f "$record" ] && [ ! -L "$record" ] &&
+		IFS='|' read -r expected rest 2>/dev/null <"$record" || return 0
+	case "$expected" in ''|*[!0-9:]*|:*|*:|*:*:*) return 0 ;; *:*) ;; *) return 0 ;; esac
+	querylog_process_identity "${expected%%:*}" 2>/dev/null &&
+		[ "$QUERYLOG_PROCESS" = "$expected" ] || return 0
+	case "$QUERYLOG_PROCESS_STATE" in
+		T|t) MONITOR_HINT="paused:$expected" ;;
+		Z|X|x) ;;
+		*) MONITOR_HINT="$expected" ;;
+	esac
+}
+
+monitor_dns_wait() {
+	local before="$MONITOR_HINT" left="$MONITOR_INTERVAL"
+	# Never turn a failed FIFO timer into a stream of sleep processes.
+	while [ "$MONITOR_TIMER_READY" = 1 ] && [ "$left" -gt 2 ]; do
+		monitor_wait 2
+		left=$((left - 2))
+		monitor_writer_hint
+		[ "$before" = "$MONITOR_HINT" ] || return 0
+	done
+	monitor_wait "$left"
+}
+
 monitor() {
 	local MONITOR_TIMER_READY=0 MONITOR_SLEEP_PID=""
+	local MONITOR_HINT=""
 	local interval last_interval="" interval_seconds=0
 	local last_verified="" verified
 	local now=0 next_writeback=0 writeback_rc=0
@@ -7738,6 +7770,7 @@ monitor() {
 	trap monitor_terminate TERM INT
 	monitor_timer_open || true
 	while :; do
+		[ "$MONITOR_TIMER_READY" != 1 ] || monitor_writer_hint
 		interval="$(run_locked monitor_interval_locked)" || interval=busy
 		if [ "$interval" = busy ]; then
 			: # A pending UCI edit does not cancel a previously scheduled write.
@@ -7784,7 +7817,7 @@ monitor() {
 				fi
 			fi
 		fi
-		monitor_wait "$MONITOR_INTERVAL"
+		monitor_dns_wait
 	done
 }
 

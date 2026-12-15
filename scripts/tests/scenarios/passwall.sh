@@ -148,8 +148,6 @@ dns_supervisor() {
 check_core_loss() {
 	local prefix="${1:-}" listener="${2:-127.0.0.1}"
 	/etc/init.d/adguardhome stop
-	sleep 1
-	"$coordinator" reconcile || fail 'Dead core reconciliation'
 	check_route "${prefix}crashed" "$isp" "$listener"
 	"$coordinator" restart || fail 'Restore after lost core'
 	check_route "${prefix}recovered" "$direct" "$listener"
@@ -263,11 +261,8 @@ check_core_loss separate- "$standalone"
 frozen=$(pidof AdGuardHome)
 [ -n "$frozen" ] && [ "/proc/$frozen/exe" -ef /usr/bin/AdGuardHome ] || fail 'Expected one real core'
 kill -STOP "$frozen"
-sleep 1
-"$coordinator" reconcile || fail 'Frozen core reconciliation'
 check_route frozen "$isp" "$standalone"
 kill -CONT "$frozen"
-"$coordinator" reconcile || fail 'Thawed core reconciliation'
 check_route thawed "$direct" "$standalone"
 [ "$(pidof AdGuardHome)" = "$frozen" ] || fail 'Replaced the paused core'
 

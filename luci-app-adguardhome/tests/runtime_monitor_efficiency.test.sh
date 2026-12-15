@@ -17,7 +17,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 . "$script_dir/lib/function-body.sh"
 grep -qx MONITOR_INTERVAL=30 "$init_file"
 for name in reconcile_core_locked monitor_interval_locked memory_read_committed_active monitor wait_for_core_ready \
-	normalize_memory_writeback_interval; do
+	querylog_process_identity monitor_writer_hint monitor_dns_wait normalize_memory_writeback_interval; do
 	eval "$(function_body "$init_file" "$name")"
 done
 
@@ -294,6 +294,33 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 # Drive real monitor control flow with deterministic clock/interval fixtures.
 # These test rounds never enter production code as a loop counter or scheduler.
 events="${test_tmp}/monitor"
+(
+	MONITOR_INTERVAL=30 MONITOR_TIMER_READY=1 NORMALIZER_RUNTIME_DIR=$test_tmp
+	file="$test_tmp/querylog-runtime"
+	mkfifo "$file"
+	monitor_writer_hint
+	[ -z "$MONITOR_HINT" ]
+	rm "$file"
+	querylog_process_identity "$$"
+	writer=$QUERYLOG_PROCESS
+	printf '%s|ok\n' "$writer" >"$file"
+	monitor_writer_hint
+	[ "$MONITOR_HINT" = "$writer" ]
+	calls=0
+	monitor_wait() {
+		[ "$1" = 2 ]
+		calls=$((calls + 1))
+		if [ "$calls" = 3 ]; then printf '%s:0|stale\n' "$$" >"$file"; fi
+	}
+	monitor_dns_wait
+	[ "$calls" = 3 ] && [ -z "$MONITOR_HINT" ] || exit 1
+	monitor_dns_wait
+	[ "$calls" = 18 ]
+	monitor_wait() { record "timer:$1"; MONITOR_TIMER_READY=0; }
+	monitor_dns_wait
+	[ "$(cat "$events")" = "$(printf 'timer:2\ntimer:28')" ]
+	rm "$file" "$events"
+)
 (
 	ROUND=0
 	MONITOR_INTERVAL=30
