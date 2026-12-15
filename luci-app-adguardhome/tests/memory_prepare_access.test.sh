@@ -40,6 +40,8 @@ if [ -n "${UCODE:-}" ]; then
 	cp -a "$ADGUARDHOME_TEST_UCI_ROOT/lib" "$runtime/lib"
 	cp -P "$ADGUARDHOME_TEST_UCI_ROOT"/usr/lib/*.so* "$runtime/lib/"
 	cp "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode/fs.so" "$runtime/modules/"
+	mkdir -m 0755 "$runtime/modules/luci"
+	cp "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode/luci/core.so" "$runtime/modules/luci/"
 	cp "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode/digest.so" "$runtime/modules/"
 	cp "$UCODE" "$runtime/ucode"
 	cp "$script_dir/../root/usr/share/luci-app-adguardhome/querylog.uc" "$runtime/guard.uc"

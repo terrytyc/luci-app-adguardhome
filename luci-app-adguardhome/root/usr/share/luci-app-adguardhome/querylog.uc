@@ -2,7 +2,8 @@
 // Run as the core account, including in emergencies when /tmp cannot
 // accommodate a snapshot, watchdog marker or a second copy of the log.
 'use strict';
-import { access, error, lstat, mkstemp, open, opendir, readfile, stat, popen, unlink } from 'fs';
+import { access, error, lstat, open, opendir, readfile, stat, popen, unlink } from 'fs';
+import { statvfs } from 'luci.core';
 
 const FILES = [ 'querylog.json.1', 'querylog.json' ];
 
@@ -137,21 +138,21 @@ function same_live_config(live) {
 	return file.read(1) === '' && !file.error() && same_entry(live.config, live.yaml);
 }
 
-function space(path) {
-	// directory() has already validated every component, including quotes.
-	let f = popen("exec /bin/df -Pk '" + path + "' 2>/dev/null", 'r');
-	if (!f)
-		return null;
-	let row = split(trim(f.read(4096) || ''), '\n');
-	if (f.close() != 0 || length(row) != 2)
-		return null;
-	let fields = match(row[1], /^\S+\s+(\d+)\s+\d+\s+(\d+)\s+\d+%/);
-	if (!fields || !int(fields[1]))
-		return null;
+// Read available blocks and inodes together as the unprivileged writer.
+// LuCI already ships statvfs. Avoid a df process and temporary file probes.
+function capacity(path) {
+	let st = statvfs(path);
+	if (!st || !st.blocks || !st.frsize || st.bavail > st.blocks || (st.flag & 1))
+		die('Cannot verify writable filesystem capacity\n');
 	// Keep headroom for bursts between checks. Small partitions still
 	// reserve at least 1 MiB, large volumes at most 128 MiB.
-	let reserve = int(fields[1]) * 8 / 100;
-	return int(fields[2]) - (reserve < 1024 ? 1024 : reserve > 131072 ? 131072 : reserve);
+	let reserve = st.blocks * st.frsize / 1024 * 8 / 100;
+	return {
+		free: st.bavail * st.frsize / 1024 - min(131072, max(1024, reserve)),
+		// Unlimited tmpfs and some flash filesystems report zero total
+		// inodes. An unknown budget must never authorize log deletion.
+		inodes: st.files && st.favail <= st.files ? st.favail : null,
+	};
 }
 
 function memory_headroom() {
@@ -179,24 +180,6 @@ function memory_volume(dir) {
 function on_tmp_volume(path) {
 	let a = lstat(path)?.dev, b = lstat('/tmp')?.dev;
 	return a && b && a.major == b.major && a.minor == b.minor;
-}
-
-// Target BusyBox lacks df -i and stat. fs.mkstemp immediately unlinks its
-// empty file, so closing the descriptor returns the inode without a marker.
-// A permission, quota or read-only error never authorizes log deletion.
-function inode_pressure(target) {
-	let f = mkstemp((target || '/tmp') + '/.agh-inode.XXXXXX');
-	if (f) {
-		f.close();
-		return false;
-	}
-	let reason = error();
-	if (reason == 'No space left on device')
-		return true;
-	if (target)
-		die('Cannot check target inode allocation: ' + reason + '\n');
-	warn('Cannot check /tmp inode allocation: ' + reason + '\n');
-	return false;
 }
 
 function log_stat(dir, name) {
@@ -354,9 +337,7 @@ function sparse_candidate(list, name, amount, src, dst) {
 }
 
 function verify_sparse_candidates(list, source, backing, key, block, bytes, skip) {
-	let free = space(backing);
-	if (free == null)
-		die('Unable to check RAM write-back filesystem\n');
+	let free = capacity(backing).free;
 	// If real pressure already exists the regular guard must still be able
 	// to reclaim its logs. Otherwise avoid a futile full read of every pair.
 	if (free >= 0 && free < (bytes - list.savings + 1023) / 1024) {
@@ -444,7 +425,7 @@ function walk(source, backing, visit) {
 // Only the managed log pair is accounted for separately. A slash cannot be
 // a relative filename. Report a conflict only after a complete, safe walk.
 function plan(source, backing, key, block, phase) {
-	let bytes = 0, conflict = false, sparse = false, creating = false;
+	let bytes = 0, conflict = false, sparse = false, creating = 0;
 	let prefix = key == '.' ? '' : key + '/';
 	let online = phase == 'online' || phase == 'verify-online';
 	let cache = online && ARGV[5] ? scheduled_cache(ARGV[5], source, backing) : null;
@@ -463,7 +444,7 @@ function plan(source, backing, key, block, phase) {
 		if (log)
 			return;
 		if (!dst)
-			creating = true;
+			creating++;
 		let amount = file_growth(src, dst, block);
 		if (amount && src.type == 'file' && dst && src.size == dst.size) {
 			if (phase == 'verify' && sparse_equal(source + '/' + name, backing + '/' + name, src, dst))
@@ -486,8 +467,11 @@ function plan(source, backing, key, block, phase) {
 	});
 	if (!conflict && candidates)
 		bytes = verify_sparse_candidates(candidates, source, backing, key, block, bytes, skip);
-	let full = creating && !conflict && inode_pressure(backing);
-	print(conflict ? 'conflict' : (full ? 'inodes ' : '') +
+	// Defer the joint capacity check until save: the free count and the
+	// set of log files may change while validating the source.
+	if (creating && !conflict && !access(backing, 'w'))
+		die('Cannot write to RAM backing directory\n');
+	print(conflict ? 'conflict' : (creating ? 'inodes=' + creating + ' ' : '') +
 		(sparse ? 'sparse ' : '') + ((bytes + 1023) / 1024) + ' ' + key);
 	if (cache)
 		for (let row in cache.largest) {
@@ -500,10 +484,10 @@ function plan(source, backing, key, block, phase) {
 	print('\n');
 }
 
-function require_space(volume, required) {
-	let free = space(volume);
-	if (free == null)
-		die('Unable to check RAM write-back filesystem\n');
+function require_space(available, required, entries) {
+	if (available.inodes != null && entries > available.inodes)
+		die('Insufficient free inodes for RAM write-back\n');
+	let free = available.free;
 	if (free < required) {
 		warn('Insufficient space for RAM write-back: need ' + required +
 			' KiB growth, ' + free + ' KiB available after reserve\n');
@@ -524,7 +508,7 @@ function report_cleanup(file) {
 	warn(message);
 }
 
-function protect(dir, memory, from, fallback, required, block, live, check_inodes, need_inode, initial_disk) {
+function protect(dir, memory, from, fallback, required, block, live, check_inodes, new_entries, initial_capacity) {
 	let volume = dir;
 	if (!directory(dir)) {
 		// A missing destination has no files of its own to unlink. Estimate
@@ -540,13 +524,26 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 	let skip = 0, equal = [];
 	let original = lstat(volume);
 	for (let i = 0; i < length(FILES); i++) {
-		let disk = initial_disk ?? space(volume);
-		initial_disk = null;
+		let available = initial_capacity ?? capacity(volume), disk = available.free;
+		initial_capacity = null;
 		let ram = memory ? memory_headroom() : null;
-		if (disk == null)
-			die('Unable to check query log filesystem\n');
-		if (disk >= required && (ram == null || ram >= 0) &&
-		    !(check_inodes && on_tmp_volume(volume) && inode_pressure())) {
+		let missing = 0;
+		if (from && disk >= 0 && available.inodes != null && available.inodes < new_entries + length(FILES) - i) {
+			let creating = new_entries, eligible = 0;
+			for (let j = i; j < length(FILES); j++) {
+				if (log_stat(dir, FILES[j]))
+					eligible++;
+				else if (log_stat(from, FILES[j])) {
+					creating++;
+					eligible++;
+				}
+			}
+			missing = max(0, creating - available.inodes);
+			if (missing > eligible)
+				die('Insufficient inodes even after skipping query logs\n');
+		}
+		if (!missing && disk >= required && (ram == null || ram >= 0) &&
+		    !(check_inodes && available.inodes === 0 && on_tmp_volume(volume))) {
 			let extra = growth(from, dir, i, block, equal);
 			// Check equal sparse logs only if their worst-case allocation
 			// would otherwise force deletion. Omit each verified pair for
@@ -560,15 +557,8 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 				}
 				extra = growth(from, dir, i, block, equal);
 			}
-			if (disk >= required + extra) {
-				let creating = need_inode;
-				if (from)
-					for (let j = i; j < length(FILES); j++)
-						if (log_stat(from, FILES[j]) && !log_stat(dir, FILES[j]))
-							creating = true;
-				if (!creating || !inode_pressure(fallback))
-					break;
-			}
+			if (disk >= required + extra)
+				break;
 		}
 		// When the disk itself still has headroom, don't sacrifice backups
 		// for a transfer that even deleting both logs cannot accommodate.
@@ -605,11 +595,8 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 			report_cleanup(file);
 		}
 	}
-	if (from && skip == length(FILES)) {
-		require_space(volume, required);
-		if (need_inode && inode_pressure(fallback))
-			die('Insufficient free inodes for RAM write-back\n');
-	}
+	if (from && skip == length(FILES))
+		require_space(capacity(volume), required, new_entries);
 	// 1 = rotated, 2 = both, 3 = verified current only.
 	if (equal[0] && !skip)
 		skip = 1;
@@ -621,16 +608,16 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 function check_live_headroom(data, logs) {
 	// Do not start an optional rsync while the live RAM filesystem or
 	// system memory is exhausted. A stopped core still needs its final copy.
-	let free = space(data), ram = memory_headroom();
-	if (free == null || ram == null)
+	let free = capacity(data).free, ram = memory_headroom();
+	if (ram == null)
 		die('Unable to check live RAM headroom\n');
 	if (free >= 0 && ram >= 0)
 		return;
 	if (logs)
 		protect(logs, true, null, null, 0, 0);
-	free = space(data);
+	free = capacity(data).free;
 	ram = memory_headroom();
-	if (free == null || free < 0 || ram == null || ram < 0)
+	if (free < 0 || ram == null || ram < 0)
 		die('Insufficient memory for live RAM write-back after query log cleanup\n');
 }
 
@@ -738,11 +725,12 @@ function main(mode, work, backing, arg) {
 		plan(arg, backing, key, block, ARGV[4]);
 		return;
 	}
-	let required = 0, need_inode = false, initial_disk = null;
+	let required = 0, new_entries = 0, initial_capacity = null;
 	if (mode == 'save') {
-		if (index(arg || '', 'inodes ') == 0) {
-			need_inode = true;
-			arg = substr(arg, 7);
+		let pending = match(arg || '', /^inodes=(\d+) /);
+		if (pending) {
+			new_entries = int(pending[1]);
+			arg = substr(arg, length(pending[0]));
 		}
 		let fields = match(arg || '', /^(sparse )?(\d+) (.+)$/);
 		if (!fields || fields[3] != key)
@@ -751,24 +739,15 @@ function main(mode, work, backing, arg) {
 			check_live_headroom(data, internal ? path : null);
 		required = int(fields[2]);
 		if (fields[1]) {
-			let free = space(backing);
-			if (free == null)
-				die('Unable to check RAM write-back filesystem\n');
+			initial_capacity = capacity(backing);
 			let logs = internal ? growth(path, backing + substr(path, length(data)), 0, block) : 0;
-			if (need_inode || free < required + logs) {
+			if (initial_capacity.free < required + logs) {
 				print('verify-sparse\n');
 				return;
 			}
-			if (!internal)
-				return;
-			// A new log still needs an inode, even when every sparse
-			// file fits. Reuse this df result until the first removal.
-			initial_disk = free;
 		}
 		if (!internal) {
-			require_space(backing, required);
-			if (need_inode && inode_pressure(backing))
-				die('Insufficient free inodes for RAM write-back\n');
+			require_space(initial_capacity ?? capacity(backing), required, new_entries);
 			return;
 		}
 	}
@@ -778,7 +757,7 @@ function main(mode, work, backing, arg) {
 	if (mode == 'disk' || mode == 'live' || !internal)
 		return;
 	let target = backing + substr(path, length(data));
-	let skip = protect(target, false, saving ? path : null, backing, required, block, null, false, need_inode, initial_disk);
+	let skip = protect(target, false, saving ? path : null, backing, required, block, null, false, new_entries, initial_capacity);
 	// With a growing current log, the normal rsync -c sender hashes the
 	// entire source before the size difference already forces a transfer.
 	// Use a forced, verified delta for that file only. No prefix is trusted.
