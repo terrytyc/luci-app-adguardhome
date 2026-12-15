@@ -778,7 +778,15 @@ memory_state_load() {
 			/usr/bin/ucode "$RAM_RUNTIME_HELPER" layout "$backing" "$device" "$inode" \
 				"$persistent_data_device" "$persistent_data_inode" \
 				"$memory_data_device" "$memory_data_inode" || return 2
-		[ "${1:-full}" = light ] || uid853_tree_is_plain "$MEMORY_WORK_DIR" || return 2
+		case "${1:-full}" in
+			light) ;;
+			stop)
+				# A plain file can still block write-back or the next launch.
+				# Reuse the bounded, unprivileged startup check in place of
+				# the plain-tree walk, while the writer can still serve DNS.
+				memory_stop_writable || return 2 ;;
+			*) uid853_tree_is_plain "$MEMORY_WORK_DIR" || return 2 ;;
+		esac
 	else
 		# The v4 migration adapter has its own mount-pair contract.
 		validate_managed_work_dir_namespace "$backing" || return 2
@@ -1323,6 +1331,12 @@ memory_stop_error() {
 	return 1
 }
 
+memory_stop_writable() {
+	uid853_data_tree_is_writable "$MEMORY_WORK_DIR" && return 0
+	MEMORY_STOP_REJECTED=1
+	memory_stop_error "check RAM data ownership (853:853), access and links before stopping"
+}
+
 restore_workdir_access() {
 	local rc=0
 	# Revoke traversal even if restoring the original group fails.
@@ -1779,14 +1793,15 @@ memory_verify_running_mount() (
 	# Only a positively identified live mismatch survives this attempt.
 	case "$visibility" in
 		0)
-			if [ "${2:-}" = stop ]; then
+			if [ "${2:-}" = stop ] || [ "${2:-}" = disable ]; then
+				# A monitor-driven disable has only checked the layout.
+				[ "${2:-}" != disable ] || memory_stop_writable || exit 1
 				memory_record_core_peak 2>/dev/null || true
-			fi
-			# A core-side edit can replace the YAML without moving the writer.
-			# Refresh the stopped-copy proof only for that same verified writer.
-			if [ "${2:-}" = stop ] && [ -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ]; then
-				querylog_bind_runtime "" stop "$supervisor" ||
-					log_error "Unable to refresh log binding before stop; retaining previous checks"
+				# Refresh the stopped-copy proof only for this verified writer.
+				if [ -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ]; then
+					querylog_bind_runtime "" stop "$supervisor" ||
+						log_error "Unable to refresh log binding before stop; retaining previous checks"
+				fi
 			fi
 			exit 0 ;;
 		2) ;;
@@ -5620,7 +5635,7 @@ yaml_update_locked() {
 	local was_running=0 backup="" backup_directory="" runtime_fingerprint=""
 	local validation_rc=0 run_after_save=0
 	YAML_UPDATE_RECOVERY=""
-	load_settings || return 1
+	load_settings stop || return 1
 	validate_work_dir_mount_dependency "${config_file%/*}" || return 2
 	validate_yaml_stage "$expected_hash" "$candidate_hash" "$stage" \
 		"$inherited_fd" || return 2
@@ -6060,7 +6075,7 @@ restore_tls_fingerprint() {
 tls_refresh_locked() {
 	local old_fingerprint new_fingerprint was_running=0 runtime_fingerprint=""
 	local active=0 retry="" retry_file option published
-	load_settings || return 1
+	load_settings stop || return 1
 	validate_work_dir_mount_dependency "${config_file%/*}" || return 1
 	[ -f "$config_file" ] && [ ! -L "$config_file" ] || return 0
 	load_active_tls_access || return 1
@@ -6908,11 +6923,11 @@ memory_status() (
 )
 
 prepare_wrapper_locked() {
-	local settings_rc=0
+	local settings_rc=0 MEMORY_STOP_REJECTED=0
 	[ "${WRAPPER_BOOT:-0}" = 1 ] && RELOAD_SERVICES=0
-	load_settings || settings_rc=$?
+	load_settings stop || settings_rc=$?
 	# A staged edit must leave the current service and both monitors alone.
-	[ "$settings_rc" != 2 ] || return 1
+	[ "$settings_rc" != 2 ] && [ "$MEMORY_STOP_REJECTED" = 0 ] || return 1
 	if [ "$settings_rc" != 0 ]; then
 		fail_safe_locked >/dev/null 2>&1 || true
 		return 1
@@ -6959,7 +6974,7 @@ settings_update_locked() {
 	local expected_revision="$7" force_restart="${8:-0}" current_revision
 	local old_enabled old_work_dir old_verbose old_redirect old_memory old_interval fast_apply=0
 	local settings_unchanged=0 OFFICIAL_SOCKET_SNAPSHOT_READY=0
-	local apply_action=orchestrate_core_locked
+	local apply_action=orchestrate_core_locked MEMORY_STOP_REJECTED=0
 	case "$force_restart" in
 		0) ;;
 		1) apply_action=restart_wrapper_locked ;;
@@ -7066,7 +7081,8 @@ settings_update_locked() {
 	if memory_run_with_official_path_guard settings_commit_persistent \
 		"$old_enabled" "$old_work_dir" "$old_verbose" \
 		"$old_redirect" "$old_memory" "$old_interval" &&
-	   refresh_managed_config_snapshot && orchestrate_core_locked; then
+	   refresh_managed_config_snapshot &&
+	   { [ "$MEMORY_STOP_REJECTED" = 1 ] || orchestrate_core_locked; }; then
 		log_error "Restored the previous AdGuard Home settings after apply failed"
 		return 1
 	else
@@ -7118,7 +7134,19 @@ settings_update_job_locked() {
 			if load_settings light &&
 			   current_revision="$(settings_current_revision)" &&
 			   [ "$current_revision" = "$candidate_revision" ]; then
-				if [ "$SETTINGS_CORE_RESTARTED" = 1 ] && official_running; then restarted=1; fi
+				# service set only accepts the instance definitions. A monitor
+				# which exited immediately leaves DNS recovery or log protection
+				# unavailable. Never report success or restart a healthy resolver
+				# to roll back settings that are already committed.
+				if [ "$requested_enabled" = 1 ]; then
+					if ! official_running || ! monitors_running; then
+						log_error "Cannot confirm the core and both monitors after applying settings"
+						write_yaml_job_state "$token" \
+							"indeterminate:${expected_revision}:${candidate_revision}" || true
+						return 1
+					fi
+					restarted="$SETTINGS_CORE_RESTARTED"
+				fi
 				if write_yaml_job_state "$token" \
 				   "success:${candidate_revision}:${restarted}:${expected_revision}:${candidate_revision}"; then
 					return 0
@@ -7142,8 +7170,17 @@ settings_update() {
 }
 
 orchestrate_core_locked() {
-	local runtime_fingerprint=""
-	if ! load_settings; then
+	local runtime_fingerprint="" validation=full
+	# Force Apply has already checked and stopped the writer under this lock.
+	# The stopped checkpoint still validates its source and destination.
+	if [ "${2:-}" = stopped ]; then
+		validation=light
+	elif [ -f "${MEMORY_STATE_FILE:-}" ]; then
+		validation=stop
+	fi
+	MEMORY_STOP_REJECTED=0
+	if ! load_settings "$validation"; then
+		[ "$MEMORY_STOP_REJECTED" = 0 ] || return 1
 		fail_safe_locked >/dev/null 2>&1 || true
 		return 1
 	fi
@@ -7231,6 +7268,7 @@ orchestrate_core_locked() {
 
 reconcile_core_locked() {
 	local settings_rc=0 snapshot_rc=0 match_rc OFFICIAL_SOCKET_SNAPSHOT_READY=0
+	local MEMORY_STOP_REJECTED=0
 	# Periodic monitoring must not traverse every data file.  Any branch that
 	# copies, starts, switches or removes RAM state reaches a full guarded entry.
 	load_settings light || settings_rc=$?
@@ -7256,14 +7294,21 @@ reconcile_core_locked() {
 		# A UCI apply normally restarts the wrapper.  Also converge here so an
 		# out-of-band commit cannot leave a live RAM generation attached to an
 		# obsolete backing directory indefinitely.
-		orchestrate_core_locked
-		return
+		orchestrate_core_locked && return 0
+		[ "$MEMORY_STOP_REJECTED" = 1 ] || return 1
+	elif [ "$service_enabled" != 1 ] && [ "$MEMORY_ACTIVE" = 1 ]; then
+		memory_verify_running_mount "" disable || MEMORY_STOP_REJECTED=1
+	fi
+	if [ "$MEMORY_STOP_REJECTED" = 1 ]; then
+		# Preserve a good route on rejection, but still withdraw DNS for
+		# a missing or suspended core. An inconclusive check changes nothing.
+		pending_dns_running || { [ "$?" != 1 ] || clear_recorded_integration_locked; }
+		return 1
 	fi
 	if [ "$service_enabled" != 1 ]; then
 		clear_recorded_integration_locked || return 1
 		# procd retains a registration between respawns. Retire it even
 		# when there is no PID at this instant, before removing monitors.
-		[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 		"$OFFICIAL_SERVICE" stop >/dev/null 2>&1 || return 1
 		wait_for_core_stopped || return 1
 		if [ "$MEMORY_ACTIVE" = 1 ]; then
@@ -7618,12 +7663,18 @@ coordinator_present() {
 }
 
 monitors_running() {
-	local states
-	states="$(ubus -t 3 -S call service list '{"name":"AdGuardHome"}' 2>/dev/null |
-		jsonfilter -e '@.AdGuardHome.instances.monitor.running' \
-			-e '@.AdGuardHome.instances.querylog_monitor.running' 2>/dev/null)" || return 1
-	[ "$states" = "true
-true" ]
+	# procd may still report a paused or exiting instance as running.
+	/usr/bin/ucode -e '
+		import { connect } from "ubus";
+		import { readfile } from "fs";
+		let state = connect(null, 2)?.call("service", "list", { name: "AdGuardHome" });
+		for (let name in [ "monitor", "querylog_monitor" ]) {
+			let proc = state?.AdGuardHome?.instances?.[name];
+			if (proc?.running !== true || type(proc.pid) != "int" || proc.pid < 2 ||
+			    !match(readfile("/proc/" + proc.pid + "/stat", 128) || "", /^[0-9]+ \(.*\) [RSD] /))
+				exit(1);
+		}
+	' 2>/dev/null
 }
 
 network_ready() {
@@ -8046,12 +8097,14 @@ stop_wrapper_locked() {
 	fi
 	[ "$shutdown_mode" = 1 ] && RELOAD_SERVICES=0
 	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_prepare_stop || return 1
-	load_settings || settings_rc=$?
+	MEMORY_STOP_REJECTED=0
+	load_settings stop || settings_rc=$?
+	[ "$MEMORY_STOP_REJECTED" = 0 ] || return 1
 	if [ "$settings_rc" = 0 ] && [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
 		memory_paths_verified || return 1
 	fi
 	if [ "$settings_rc" = 2 ]; then
-		memory_read_committed_active full || {
+		memory_read_committed_active stop || {
 			log_error "Pending settings prevent authentication of the active RAM data"
 			return 1
 		}
@@ -8116,7 +8169,7 @@ restart_wrapper_locked() {
 			remaining=$((remaining - 1))
 		done
 	fi
-	orchestrate_core_locked "${1:-}"
+	orchestrate_core_locked "${1:-}" stopped
 }
 
 stop_service() {

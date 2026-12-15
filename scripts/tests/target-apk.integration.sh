@@ -136,6 +136,17 @@ view=$(jsonfilter -i /usr/share/luci/menu.d/luci-app-adguardhome.json \
 	-e '@["admin/services/adguardhome/yaml"].action.path')
 [ "$view" = "adguardhome/yaml_${version//./_}" ] &&
 	[ -s "/www/luci-static/resources/view/$view.js" ] || fail 'Missing versioned YAML view'
+# Check the compiled language package with the same loader used on the
+# device, including the strings in cached pre-upgrade settings views.
+ucode -e '
+	let l = require("luci.core");
+	if (!l.load_catalog("zh-cn", "/usr/lib/lua/luci/i18n") || !l.change_catalog("zh-cn") ||
+	    l.translate("Working directory") != "工作目录" ||
+	    l.translate("Run from memory") != "从内存运行" ||
+	    l.translate("Persistent directory") != "持久目录" ||
+	    l.translate("Storage mode") != "运行模式")
+		exit(1);
+' || fail 'Missing Chinese translations in the installed LuCI catalog'
 resource=/www/luci-static/resources
 module="operation_${version//./_}"
 [ -s "$resource/adguardhome/$module.js" ] && [ ! -e "$resource/adguardhome/operation.js" ] ||

@@ -2145,6 +2145,25 @@ function querylog_monitor_fresh() {
 		int(tick) <= int(uptime) && int(uptime) - int(tick) <= 35;
 }
 
+// This runs in the bounded worker, including on a warm poll. DNS can be
+// responding while either of the two independent supervisors is missing.
+function monitors_available() {
+	let conn = null, instances = null;
+	try {
+		conn = connect(null, 1);
+		instances = conn?.call('service', 'list', { name: 'AdGuardHome' })?.AdGuardHome?.instances;
+	}
+	catch (error) {}
+	try { conn?.disconnect(); } catch (error) {}
+	for (let name in [ 'monitor', 'querylog_monitor' ]) {
+		let proc = instances?.[name];
+		if (proc?.running !== true || type(proc.pid) != 'int' || proc.pid < 2 ||
+		    !match(readfile('/proc/' + proc.pid + '/stat', 128) || '', /^[0-9]+ \(.*\) [RSD] /))
+			return false;
+	}
+	return true;
+}
+
 // Only a visible page's periodic poll can reuse a healthy probe. Recheck
 // procd, UCI, YAML, RAM identity, monitor records and task generation on
 // every poll. Keep the fingerprint private and bounded in the rpcd parent.
@@ -2201,8 +2220,12 @@ function overview_info(snapshot) {
 		let generation = ensure_yaml_job_directory() ? overview_generation(true) : null;
 		let configuration = configuration_state();
 		result.status = service_status(configuration, snapshot);
-		if (result.status.running === true && !querylog_monitor_fresh())
-			result.status.querylog_paused = true;
+		if (result.status.running === true) {
+			if (!monitors_available())
+				result.status.monitor_unavailable = true;
+			if (!querylog_monitor_fresh())
+				result.status.querylog_paused = true;
+		}
 		result.status.pending_uci = has_pending_edits(CONFIG_NAME) ||
 			has_pending_edits('firewall') ||
 			(configuration.redirect == 'dnsmasq-upstream' && has_pending_edits('dhcp'));

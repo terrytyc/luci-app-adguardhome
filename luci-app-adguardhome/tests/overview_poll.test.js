@@ -67,6 +67,7 @@ function loadOverview() {
 	class JSONMap {
 		constructor(data) {
 			this.config = 'json';
+			this.root = { inert: false };
 			this.initialData = data;
 			this.sections = [];
 		}
@@ -187,6 +188,44 @@ async function testSettingsAvailability() {
 		await state.view.statusPollCallback();
 		assert.equal(state.elements.find(el => el.child?.startsWith?.('Pending UCI changes')).hidden, false);
 	}
+}
+
+async function testMonitorWarning() {
+	const state = loadOverview();
+	const status = { ...memoryStatus, monitor_unavailable: true, querylog_paused: true, pending_uci: true };
+	state.setOverview({ status });
+	await state.view.render(await state.view.load());
+	const monitor = state.elements.find(el => el.child?.startsWith?.('Service monitoring is impaired.'));
+	const pending = state.elements.find(el => el.child?.startsWith?.('Pending UCI changes'));
+	const service = state.elements.find(el => el.tag === 'span' && el.child?.tag === 'span');
+	assert.equal(monitor.hidden, false);
+	assert.equal(pending.hidden, false);
+	assert.match(service.child.child, /^Running, query log protection paused/);
+
+	const poll = state.view.statusPollCallback;
+	state.setOverview({ status: { ...status, querylog_paused: false } });
+	await poll();
+	assert.equal(service.child.child, 'Running', 'a monitor failure must not imply that the core stopped');
+	assert.equal(monitor.hidden, false);
+	state.setOverview({ status: { ...status, monitor_unavailable: false } });
+	await poll();
+	assert.equal(monitor.hidden, true);
+	assert.equal(pending.hidden, false);
+	assert.match(service.child.child, /^Running, query log protection paused/);
+
+	const old = deferred();
+	state.handlers.get_overview = cached => cached ? old.promise : { status };
+	const beforeRecovery = poll();
+	await poll(true);
+	assert.equal(monitor.hidden, false);
+	old.resolve({ status: memoryStatus });
+	await beforeRecovery;
+	assert.equal(monitor.hidden, false, 'an older healthy poll must not dismiss a fresh warning');
+	state.handlers.get_overview = () => ({ status: memoryStatus });
+	await poll();
+	assert.equal(monitor.hidden, true, 'a healthy reply omits the monitor flag');
+	assert.equal(pending.hidden, true);
+	assert.equal(service.child.child, 'Running');
 }
 
 async function testCredentialPolling() {
@@ -413,6 +452,7 @@ async function testApplyRefresh() {
 		};
 
 		const applying = state.view.handleSaveApply();
+		assert.equal(state.view.settingsMap.root.inert, true, 'keyboard focus must not escape into fields during Apply');
 		assert.equal(state.view.handleSaveApply(), submission.promise,
 			'clicking Apply twice must reuse the same submission');
 		await callback();
@@ -447,6 +487,7 @@ async function testApplyRefresh() {
 			await refreshCompletion.catch(() => {});
 		assert.equal(submits, 1, 'post-apply refresh must never start a second settings transaction');
 		assert.equal(state.view.settingsSubmission, null);
+		assert.equal(state.view.settingsMap.root.inert, false, 'release the form on success, rejection and navigation');
 		assert.equal(refreshes, kind === 'inactive' || kind === 'hidden' ? 0 : 1,
 			'each visible, active completion must refresh status exactly once');
 		if (refreshes) {
@@ -573,18 +614,22 @@ async function testSettingsResetLock() {
 	});
 	state.view.submitSettings = () => { submits++; return applying.promise; };
 	const reset = state.view.handleReset();
+	assert.equal(map.root.inert, true, 'Reset also replaces the fields');
 	const blocked = state.view.handleSaveApply();
 	await state.view.handleReset();
 	assert.equal(submits, 0, 'do not submit the JSON model while it is being redrawn');
 	assert.equal(loads, 1, 'ignore repeated Reset during a redraw');
 	resetting.resolve();
 	await Promise.all([ reset, blocked ]);
-	const apply = state.view.handleSaveApply();
+	assert.equal(map.root.inert, false);
+	const apply = state.view.handleSaveApply(null, '1');
+	assert.equal(map.root.inert, true, 'Force Apply must lock the form through the redraw');
 	await state.view.handleReset();
 	assert.equal(submits, 1);
 	assert.equal(loads, 1, 'Reset must not overwrite candidate fields during Apply');
 	applying.resolve();
 	await apply;
+	assert.equal(map.root.inert, false);
 	const failures = [];
 	state.operation.failure = message => failures.push(message);
 	map.reset = async () => { throw new Error('redraw failed'); };
@@ -898,6 +943,7 @@ async function main() {
 	assert.doesNotMatch(source, /require adguardhome\.bcrypt/,
 		'loading the overview must not load the bcrypt dependency before it is needed');
 	await testApplyRefresh();
+	await testMonitorWarning();
 	await testBackgroundCompletion();
 	await testSettingsResetLock();
 	await testOverlappingStatusRequests();

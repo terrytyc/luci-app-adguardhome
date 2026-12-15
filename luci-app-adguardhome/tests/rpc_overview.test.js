@@ -14,7 +14,7 @@ const extractFunction = require('./lib/source').extractFunction.bind(null, sourc
 
 const functions = [
 	'committed_config', 'has_pending_edits', 'version_key',
-	'version_reply', 'private_version_file', 'load_version_record', 'store_version_record', 'querylog_monitor_fresh',
+	'version_reply', 'private_version_file', 'load_version_record', 'store_version_record', 'querylog_monitor_fresh', 'monitors_available',
 	'configured_boolean', 'configuration_state', 'service_snapshot', 'service_lookup', 'service_status',
 	'same_inode', 'read_yaml', 'credentials_info', 'credential_content', 'update_credentials', 'reset_yaml',
 	'requested_log_lines', 'requested_log_source', 'log_result', 'bounded_reader', 'overview_key', 'overview_cached',
@@ -27,6 +27,11 @@ const functions = [
 	.replace(/for \(let (\w+) in /g, 'for (let $1 of ');
 
 const fixture = {};
+function monitors() {
+	return { AdGuardHome: { instances: {
+		monitor: { running: true, pid: 67 }, querylog_monitor: { running: true, pid: 68 },
+	} } };
+}
 function reset() {
 	Object.assign(fixture, {
 		workDir: '/etc/AdGuardHome', configFile: '/etc/AdGuardHome/AdGuardHome.yaml',
@@ -72,7 +77,8 @@ const sandbox = {
 	YAML_JOB_STATE_LIMIT: 256,
 	TEMPLATE_DIRECTORY: '/usr/share/luci-app-adguardhome',
 	core_version: () => 'AdGuard Home, version v0.107.76',
-	readfile: pathname => pathname === '/usr/share/luci-app-adguardhome/version' ? '3.0.0-r6\n'
+	readfile: pathname => /^\/proc\/6[78]\/stat$/.test(pathname) ? '67 (sh) S 1 2 3'
+		: pathname === '/usr/share/luci-app-adguardhome/version' ? '3.0.0-r6\n'
 		: pathname === '/proc/uptime' ? '150.5' : pathname.endsWith('/querylog-tick') ? '140' : null,
 	type: value => value == null ? 'null' : Array.isArray(value) ? 'array' : Number.isInteger(value) ? 'int' : typeof value,
 	push: (values, value) => values.push(value),
@@ -109,6 +115,7 @@ const sandbox = {
 			call(object, method, args) {
 				assert.equal(object, 'service');
 				assert.equal(method, 'list');
+				if (args.name === 'AdGuardHome') return monitors();
 				assert.equal(args.name, 'adguardhome');
 				fixture.serviceCalls++;
 				if (fixture.serviceFailure)
@@ -579,12 +586,13 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	const paused = '/var/run/luci-app-adguardhome/querylog-paused';
 	const saved = { lstat: sandbox.lstat, open: sandbox.open, connect: sandbox.connect, readfile: sandbox.readfile };
 	let stamp = 101, available = true, frontend = 54, tickAge = 0;
+	const services = monitors();
 	const markers = {};
 	Object.assign(sandbox, {
 		readfile: file => file === '/proc/uptime' ? String(stamp) + '.33 111.00' :
 			file.endsWith('/querylog-tick') ? String(stamp - tickAge) : saved.readfile(file),
 		values: Object.values, clock: () => [ stamp, 0 ], sprintf: (_fmt, data) => JSON.stringify(data),
-		connect: () => ({ call: () => ({ dnsmasq: { instances: { instance: { running: true, pid: frontend } } } }),
+		connect: () => ({ call: (obj, method, args) => args.name === 'AdGuardHome' ? services : ({ dnsmasq: { instances: { instance: { running: true, pid: frontend } } } }),
 			disconnect() {} }),
 		lstat: file => file === lock ? metadata() : markers[file] || saved.lstat(file),
 		open: (file, flags) => file === lock
@@ -605,6 +613,23 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	sandbox.config_info = () => { throw new Error('an unchanged file should not need parsing'); };
 	overview(0);
 	sandbox.config_info = parse;
+	// A cached DNS success must not conceal loss of either monitor.
+	for (const key of [ 'monitor', 'querylog_monitor' ]) {
+		const record = services.AdGuardHome.instances[key];
+		for (const test of [ undefined, { running: false }, { running: true, pid: 555 } ]) {
+			services.AdGuardHome.instances[key] = test;
+			assert.equal(overview(0).monitor_unavailable, true);
+		}
+		services.AdGuardHome.instances[key] = record;
+		assert.equal(overview(0).monitor_unavailable, undefined);
+	}
+	const read = sandbox.readfile;
+	for (const state of [ 'T', 't', 'Z', 'X' ]) {
+		sandbox.readfile = file => file === '/proc/67/stat' ? '67 (sh) ' + state + ' 1' : read(file);
+		assert.equal(overview(0).monitor_unavailable, true);
+	}
+	sandbox.readfile = read;
+	assert.equal(overview(0).monitor_unavailable, undefined);
 	assert.equal(sandbox.overview_cache.config.dns_port, 53335);
 	stamp += 15;
 	overview(1);

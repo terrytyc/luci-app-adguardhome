@@ -161,6 +161,7 @@ async function getOverview(scope, poll = false) {
 			status: {
 				running: typeof result?.status?.running === 'boolean' ? result.status.running : null,
 				pendingUci: result?.status?.pending_uci === true,
+				monitorUnavailable: result?.status?.monitor_unavailable === true,
 				querylogPaused: result?.status?.querylog_paused === true,
 				memoryRequested: result?.status?.memory_requested === true,
 				memoryActive: verified && memory,
@@ -285,6 +286,7 @@ function overviewDisplayValues({ status, config }) {
 	return {
 		running: status.running,
 		pendingUci: status.pendingUci === true,
+		monitorUnavailable: status.monitorUnavailable === true,
 		querylogPaused: status.querylogPaused === true,
 		storage: status.running == null || (status.running && !status.activeDir) ? 'unknown' : status.memoryActive ? 'memory'
 			: status.memoryRequested ? (status.running ? 'fallback' : 'pending') : 'persistent',
@@ -515,6 +517,9 @@ return view.extend({
 		const pendingNotice = E('p', { class: 'alert-message warning' },
 			_('Pending UCI changes detected. This page uses committed settings. DNS status may be unavailable until pending changes are applied or reverted.'));
 		pendingNotice.hidden = !displayed.pendingUci;
+		const monitorNotice = E('p', { class: 'alert-message warning', role: 'status' },
+			_('Service monitoring is impaired. Automatic DNS fallback or query log protection may be unavailable. Check the system log.'));
+		monitorNotice.hidden = !displayed.monitorUnavailable;
 
 		const statusSection = map.section(form.TypedSection, '_status', _('Overview'));
 		statusSection.anonymous = true;
@@ -534,6 +539,7 @@ return view.extend({
 			].map(([label, value]) => E('div', {}, [
 				E('dt', {}, label), E('dd', {}, value),
 			]))),
+			monitorNotice,
 			pendingNotice,
 			...(settings ? [] : [ E('div', { class: 'alert-message warning' }, [
 				E('p', {}, _('Settings unavailable. Saving is disabled.')),
@@ -621,6 +627,7 @@ return view.extend({
 
 			const next = overviewDisplayValues(current);
 			pendingNotice.hidden = !next.pendingUci;
+			monitorNotice.hidden = !next.monitorUnavailable;
 			if (next.running !== displayed.running || next.querylogPaused !== displayed.querylogPaused)
 				dom.content(statusContainer, renderServiceStatus(next.running, next.querylogPaused));
 			if (next.storage !== displayed.storage)
@@ -1193,12 +1200,19 @@ return view.extend({
 
 	trackSettingsAction(submission, refresh) {
 		const scope = this.pageScope;
+		// The LuCI modal does not trap keyboard focus. Keep fields out of
+		// the tab order until the map has finished replacing its controls.
+		const root = this.settingsMap?.root;
+		if (root)
+			root.inert = true;
 		this.settingsSubmission = submission;
 		this.updateMemoryWritebackButton();
 		return submission.finally(() => {
 			if (this.settingsSubmission !== submission)
 				return;
 			this.settingsSubmission = null;
+			if (root)
+				root.inert = false;
 			if (!operation.isPageActive(scope))
 				return;
 			this.updateMemoryWritebackButton();

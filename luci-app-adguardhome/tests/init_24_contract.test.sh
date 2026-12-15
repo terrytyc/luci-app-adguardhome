@@ -96,6 +96,7 @@ settings_values_body="$(function_body "$init_file" settings_values_revision)"
 			"$memory_writeback_interval"
 	}
 	official_running() { return 0; }
+	monitors_running() { return 0; }
 
 	settings_update_job_locked 1 "$work_dir" 0 dnsmasq-upstream 1 60 \
 		"$expected_hash" "$token" "$candidate_hash" || exit 1

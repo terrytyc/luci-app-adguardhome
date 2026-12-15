@@ -159,6 +159,7 @@ sync_monitor_instance() { [ "${OFFICIAL_SOCKET_SNAPSHOT_READY:-0}" = 0 ] || exit
 orchestrate_core_locked() { [ "$OFFICIAL_SOCKET_SNAPSHOT_READY" = 0 ] || exit 1; load_settings; record restart; }
 restart_wrapper_locked() { [ "$OFFICIAL_SOCKET_SNAPSHOT_READY" = 0 ] || exit 1; load_settings; record full-restart; }
 official_running() { return 0; }
+monitors_running() { return 0; }
 yaml_job_runtime_is_private() { return 0; }
 yaml_job_pending_matches() { [ "$1:$2:$3" = "$token:$revision:$candidate" ]; }
 write_yaml_job_state() { printf '%s\n' "$2" >>"$states"; }
@@ -271,6 +272,24 @@ done
 	assert_count 2 load:light
 	assert_count 0 commit
 )
+
+# A matching revision does not imply healthy background instances.
+for final_fault in monitor core; do (
+	reset_settings_fixture
+	change=final-$final_fault
+	revision="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 1 60)"
+	candidate="$revision"
+	if [ "$final_fault" = monitor ]; then
+		monitors_running() { return 1; }
+	else
+		official_running() { return 1; }
+	fi
+	if settings_update_job_locked 1 /persistent 0 dnsmasq-upstream 1 60 \
+		"$revision" "$token" "$candidate" 1; then exit 1; fi
+	[ "$(tail -n 1 "$states")" = "indeterminate:${revision}:${candidate}" ]
+	[ "$(cat "$events")" = full-restart ]
+	assert_count 0 commit
+); done
 
 # A stale revision or pending edit still fails before runtime repair. A pending
 # edit appearing after the raw field reads also cannot authorize the no-op.

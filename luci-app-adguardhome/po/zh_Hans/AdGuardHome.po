@@ -135,6 +135,9 @@ msgstr "运行中"
 msgid "Running, query log protection paused. Reapply settings to recover."
 msgstr "运行中，查询日志空间保护已暂停。请重新应用设置以恢复保护。"
 
+msgid "Service monitoring is impaired. Automatic DNS fallback or query log protection may be unavailable. Check the system log."
+msgstr "服务监控异常，DNS 自动回退或查询日志保护可能不可用。请检查系统日志。"
+
 msgid "Not running"
 msgstr "未运行"
 

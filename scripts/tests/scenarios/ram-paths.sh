@@ -49,6 +49,48 @@ echo fresh >"$live/ram-only"
 echo retained >"$disk/disk-only"
 chown 853:853 "$live/ram-only" "$disk/disk-only"
 
+# A file can be readable by uid 853 but fail the stopped-copy and startup
+# checks. Reject the transition while the original writer still serves DNS.
+echo retained >"$live/manual"
+chmod 0644 "$live/manual"
+for action in reload stop shutdown; do
+	if "$coordinator" "$action" >/tmp/ram-paths.log 2>&1; then
+		fail "$action accepted foreign RAM data"
+	fi
+	grep -Fq 'check RAM data ownership' /tmp/ram-paths.log ||
+		fail "Missing RAM preflight on $action"
+	[ "$(writer)" = "$original" ] && [ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] &&
+		[ -O "$live/manual" ] && [ "$(cat "$live/manual")" = retained ] &&
+		[ ! -e "$disk/manual" ] && [ "$(sha256sum "$disk/stats.db")" = "$checkpoint" ] ||
+		fail "$action changed the writer, ownership or disk data"
+	check_dns "$action with foreign RAM data"
+done
+# Group ownership is significant even if uid 853 has read and write access.
+chown 853:0 "$live/manual"
+snapshot=$(ubus -S call luci.adguardhome get_settings)
+for change in force local; do
+	case "$change" in
+		force) request=$(printf '%s\n' "$snapshot" | sed 's/}$/,"force_restart":true}/') ;;
+		local) request=$(printf '%s\n' "$snapshot" | sed 's/"run_from_memory":true/"run_from_memory":false/') ;;
+	esac
+	[ "$request" != "$snapshot" ] || fail "Missing $change settings fixture"
+	token=$(ubus call luci.adguardhome set_settings "$request" | jsonfilter -e '@.token')
+	[ "${#token}" = 32 ] || fail "Missing $change job"
+	for attempt in 1 2 3 4 5; do
+		result=$(ubus call luci.adguardhome get_settings_update "{\"token\":\"$token\"}")
+		[ "$(jsonfilter -s "$result" -e '@.state')" != done ] || break
+		sleep 1
+	done
+	[ "$(jsonfilter -s "$result" -e '@.state')" = done ] &&
+		[ "$(jsonfilter -s "$result" -e '@.ok')" = false ] &&
+		[ "$(ubus -S call luci.adguardhome get_settings)" = "$snapshot" ] &&
+		[ "$(ls -ln "$live/manual" | awk '{print $3 ":" $4}')" = 853:0 ] &&
+		[ "$(writer)" = "$original" ] && [ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] ||
+		fail "$change did not preserve the original RAM configuration and writer"
+	check_dns "$change with wrong RAM group"
+done
+chown 853:853 "$live/manual"
+
 # Simulate an external edit while the RAM writer is still serving DNS.
 # Neither a direct path nor a YAML merge may authorize copying or pruning.
 for field in "dir_path: $disk" "<<: {dir_path: $disk}"; do
