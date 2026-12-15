@@ -9,6 +9,9 @@ echo list.example.org >/etc/passwall/rules/direct_host
 echo other.example.org >/etc/passwall/rules/proxy_host
 echo other.example.org >/usr/share/passwall/rules/gfwlist
 echo china.example.org >/usr/share/passwall/rules/chnlist
+render_core() {
+  lua "/usr/lib/lua/luci/$name/util_xray.lua" gen_config '{"flag":"global","node":"split","dns_listen_port":"1153","dns_cache":"0","direct_dns_udp_server":"127.0.0.1","direct_dns_query_strategy":"UseIP","remote_dns_query_strategy":"UseIP","remote_dns_udp_server":"127.0.0.2","remote_dns_udp_port":"15453","loglevel":"warning",'"$extras"'}' >"$dir/$1.json"
+}
 for name in passwall passwall2; do
   dir=/tmp/$name
   mkdir -p "$dir/d" "/tmp/etc/${name}_tmp" "/tmp/etc/$name"
@@ -58,6 +61,10 @@ UCI
   if [ "$profile" = remote ]; then
      uci set "$name.split.default_node=socksnode"
      uci commit "$name"
+  elif [ "$profile" = fake ]; then
+     uci set "$name.split.fakedns=1"
+     uci set "$name.split.Proxy_fakedns=1"
+     uci commit "$name"
   fi
   : > "$dir/front.conf"
   helper=/usr/share/$name/helper_dnsmasq.lua
@@ -72,7 +79,19 @@ UCI
   fi
   if [ "$profile" = fixed ]; then
       extras=$extras',"remote_dns_client_ip":"198.51.100.203"'
+  elif [ "$profile" = fake ]; then
+      extras=$extras',"redir_port":"12345","tcp_proxy_way":"redirect"'
   fi
-  lua "/usr/lib/lua/luci/$name/util_xray.lua" gen_config '{"flag":"global","node":"split","dns_listen_port":"1153","dns_cache":"0","direct_dns_udp_server":"127.0.0.1","direct_dns_query_strategy":"UseIP","remote_dns_query_strategy":"UseIP","remote_dns_udp_server":"127.0.0.2","remote_dns_udp_port":"15453","loglevel":"warning",'$extras'}' >"$dir/core.json"
-  grep -hvE "^(conf-dir|nftset|ipset)=" "$dir/front.conf" "$dir"/d/* >"$dir/run.conf"
+  render_core core
+  if [ "$profile" = sets ]; then
+      grep -hv '^conf-dir=' "$dir/front.conf" "$dir"/d/* >"$dir/run.conf"
+      if [ "$name" = passwall2 ]; then
+          uci set passwall2.split.write_ipset_direct=1
+          uci commit passwall2
+          extras='"direct_dns_udp_port":"15331","remote_dns_detour":"direct","direct_nftset":"4#inet#passwall2#psw2_split_white,6#inet#passwall2#psw2_split_white6"'
+          render_core white
+      fi
+  else
+      grep -hvE "^(conf-dir|nftset|ipset)=" "$dir/front.conf" "$dir"/d/* >"$dir/run.conf"
+  fi
 done
