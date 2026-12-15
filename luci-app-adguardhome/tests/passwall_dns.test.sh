@@ -7,7 +7,7 @@ worker="$here/../root/usr/share/luci-app-adguardhome/passwall.sh"
 box="$(mktemp -d /tmp/agh-passwall-XXXXXX)"
 trap 'rm -rf "$box"' EXIT HUP INT TERM
 export box
-mkdir -p "$box/etc/init.d" "$box/var/lock"
+mkdir -p "$box/etc/init.d" "$box/var/lock" "$box/etc/config" "$box/tmp/.uci"
 : >"$box/var/lock/AdGuardHome-integration.lock"
 
 # Run the complete worker, with no host UCI, service or lock interactions.
@@ -27,6 +27,20 @@ sleep() {
 	if [ -f "$box/busy" ] && [ "$1" -gt 0 ]; then mv "$box/busy" "$box/retried"; fi
 	if [ "$1" = 5 ]; then rm -f "$box/removing"; fi
 }
+# An edit can land after uci has selected its output, before it exits.
+late_edit() {
+	[ ! -f "$box/edited" ] || return 0
+	case "$scenario" in
+		late_disable|late_manual|late_commit) package="$app" ;;
+		late_dhcp) package=dhcp ;;
+		late_pending) echo staged >"$box/tmp/.uci/$app"; return 0 ;;
+		late_dhcp_pending) echo staged >"$box/tmp/.uci/dhcp"; return 0 ;;
+		*) return 0 ;;
+	esac
+	printf x >"$box/replacement"
+	mv "$box/replacement" "$box/etc/config/$package"
+	: >"$box/edited"
+}
 uci() {
 	[ "$1" != -q ] || shift
 	case "$1:${2:-}" in
@@ -36,22 +50,26 @@ uci() {
 				pending:dhcp|pending_pw:passwall|pending_pw:passwall2) echo "$2.pending=1" ;;
 			esac ;;
 		get:*.enabled)
+			if [ "$scenario" = late_disable ] && [ -f "$box/edited" ]; then echo 0; return; fi
 			if [ "$scenario" = disabled ] || { [ "$scenario" = disable ] && [ -s "$box/events" ]; }; then echo 0; else echo 1; fi ;;
 		get:passwall.*.direct_dns_mode|get:passwall2.*.direct_dns_protocol)
+			if [ "$scenario" = late_manual ] && [ -f "$box/edited" ]; then echo udp; return; fi
+			if [ "$app" = passwall2 ]; then late_edit; fi
 			[ "$scenario" = manual ] || return 1
 			echo udp ;;
-		get:*.dns_shunt) if [ "$scenario" = smartdns ]; then echo smartdns; else echo dnsmasq; fi ;;
+		get:*.dns_shunt) late_edit; if [ "$scenario" = smartdns ]; then echo smartdns; else echo dnsmasq; fi ;;
 		get:*.luci_adguardhome_owner)
 			if [ "$scenario" = stop_during_check ]; then rm -f "$box/tmp/etc/$app/var"; fi
 			if [ "$scenario" = superseded ] && [ -s "$box/events" ]; then echo other; return; fi
 			if [ "$scenario" = replaced ]; then echo other; elif [ -n "$target_port" ]; then echo token; fi ;;
-		get:/etc/config/adguardhome.luci.managed_dnsmasq_owner) [ -n "$target_port" ] && echo token ;;
-		get:/etc/config/adguardhome.luci.managed_dnsmasq_upstream) [ -n "$target_port" ] && echo "$target_port" ;;
+		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_owner) [ -n "$target_port" ] && echo token ;;
+		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_upstream) [ -n "$target_port" ] && echo "$target_port" ;;
 		*) return 1 ;;
 	esac
 }
 MOCK
 sed -e "s|/tmp/etc/|$box/tmp/etc/|g" -e "s|/etc/init.d/|$box/etc/init.d/|g" \
+	-e "s|/etc/config/|$box/etc/config/|g" -e "s|/tmp/\\.uci/|$box/tmp/.uci/|g" \
 	-e "s|/var/run/luci-app-adguardhome-yaml/|$box/|g" \
 	-e "s|/var/run/luci-app-adguardhome/|$box/|g" \
 	-e "s|/var/lock/|$box/var/lock/|g" -e 's|/usr/bin/flock|flock|g' "$worker" >>"$box/worker"
@@ -72,7 +90,9 @@ if [ "$scenario" = concurrent ] || [ "$scenario" = concurrent_failure ]; then
 		sleep 0.02
 	done
 fi
-if [ /proc/self/fd/7 -ef "$box/var/lock/AdGuardHome-passwall.lock" ] ||
+if [ /proc/self/fd/5 -ef "$box/etc/config/${0##*/}" ] ||
+   [ /proc/self/fd/6 -ef "$box/etc/config/dhcp" ] ||
+   [ /proc/self/fd/7 -ef "$box/var/lock/AdGuardHome-passwall.lock" ] ||
    [ /proc/self/fd/8 -ef "$box/var/lock/AdGuardHome-integration.lock" ]; then
 	echo inherited >>"$box/events"
 fi
@@ -104,6 +124,9 @@ cache() {
 
 check() {
 	export app scenario="$1" target_port="$3"
+	rm -f "$box/edited" "$box/tmp/.uci/$app" "$box/tmp/.uci/dhcp"
+	printf y >"$box/etc/config/$app"
+	printf y >"$box/etc/config/dhcp"
 	: >"$box/delays"
 	: >"$box/contenders"
 	if [ "$scenario" = immediate_stop ]; then target_port=""; fi
@@ -126,13 +149,13 @@ check() {
 	fi
 	case "$scenario" in
 		failed|noop|mixed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15')" ] ;;
-		locked|pending|pending_pw|edit) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15\n30\n60\n120\n240')" ] ;;
-		transient|late_cache|stale_cache|missing|disable|stopped|superseded)
+		locked|pending|pending_pw|edit|late_pending|late_dhcp_pending) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15\n30\n60\n120\n240')" ] ;;
+		transient|late_cache|stale_cache|missing|disable|stopped|superseded|late_disable|late_manual|late_commit|late_dhcp)
 			[ "$(cat "$box/delays")" = "$(printf '1\n5')" ] ;;
 		failed_fresh) grep -q 'restart returned 1' "$box/log"; [ "$(cat "$box/delays")" = 1 ] ;;
 	esac
 	case "$scenario" in
-		pending|pending_pw|missing|stopped|locked|edit|failed|noop|mixed) grep -q 'automatic refresh failed' "$box/log" ;;
+		pending|pending_pw|missing|stopped|locked|edit|failed|noop|mixed|late_pending|late_dhcp_pending) grep -q 'automatic refresh failed' "$box/log" ;;
 		*) if grep -q 'automatic refresh failed' "$box/log"; then exit 1; fi ;;
 	esac
 }
@@ -154,6 +177,12 @@ for app in passwall passwall2; do
 	check manual '' 53335 "$isp"
 	check pending '' 53335 "$isp"
 	check pending_pw 53335 '' "$agh"
+	for edit in late_disable late_manual late_pending late_dhcp_pending; do
+		check "$edit" 53335 '' "$agh"
+		check "$edit" '' 53335 "$isp"
+	done
+	check late_commit 53335 '' "$agh" restart
+	check late_dhcp '' 53335 "$isp" restart
 	check acl 53335 '' "$agh"
 	check replaced '' 53335 "$isp"
 	check replaced 53335 '' "$agh"

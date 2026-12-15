@@ -36,7 +36,7 @@ stale_direct() {
 # 0 = stale, 1 = no action, 2 = temporarily unsafe, 3 = unverified result.
 # Never start a disabled, stopped, ACL-only or manually pinned service.
 needs_refresh() {
-	local mode owner changes package transaction
+	local mode transaction result=0
 	target="$new"
 	[ -x "$service" ] || return 1
 	# PassWall removes its cache while restarting. Probe its lock without
@@ -55,11 +55,37 @@ needs_refresh() {
 	   [ "$mode" = restore ]; then
 		case "$transaction" in ''|*[!0-9]*) ;; *) [ ! -d "/proc/$transaction" ] || return 2 ;; esac
 	fi
+	# A UCI commit replaces the file. Pin both inodes across the reads so
+	# a late commit (including an equal-size edit) invalidates the decision.
+	# These are read-only descriptors, not locks. Close them before restart.
+	[ -f "/etc/config/$pw" ] && [ -f /etc/config/dhcp ] || return 1
+	{
+		config_allows_refresh || result=$?
+		[ "/etc/config/$pw" -ef /proc/self/fd/5 ] &&
+			[ /etc/config/dhcp -ef /proc/self/fd/6 ] &&
+			[ ! -s "/tmp/.uci/$pw" ] && [ ! -s /tmp/.uci/dhcp ] || return 2
+	} 5<"/etc/config/$pw" 6</etc/config/dhcp || return 2
+	return "$result"
+}
+
+config_allows_refresh() {
+	local mode owner changes package
 	# The helper can commit both packages while regenerating the resolver.
 	# Leave edits in other, unrelated UCI packages alone.
 	for package in "$pw" dhcp; do
 		changes="$(uci -q changes "$package")" && [ -z "$changes" ] || return 2
 	done
+	owner="$(uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner')" || owner=""
+	if [ -n "$owner" ]; then
+		# Absolute tuples see committed state even if LuCI is editing AGH.
+		[ -n "$new" ] && [ "$owner" = "$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_owner)" ] &&
+			[ "$new" = "$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_upstream)" ] || return 1
+	else
+		# A port change followed immediately by stop can leave the first
+		# port in the cache. Only withdraw an endpoint owned by this event.
+		target=""
+		stale_direct || return 1
+	fi
 	[ "$(uci -q get "$pw.@global[0].enabled")" = 1 ] || return 1
 	mode="$(uci -q get "$pw.@global[0].$option")" || mode=auto
 	[ "${mode:-auto}" = auto ] || return 1
@@ -67,17 +93,7 @@ needs_refresh() {
 		mode="$(uci -q get "$pw.@global[0].dns_shunt")" || mode=dnsmasq
 		[ "$mode" = dnsmasq ] || return 1
 	fi
-	owner="$(uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner')" || owner=""
-	if [ -n "$owner" ]; then
-		# Absolute tuples see committed state even if LuCI is editing AGH.
-		[ -n "$new" ] && [ "$owner" = "$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_owner)" ] &&
-			[ "$new" = "$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_upstream)" ]
-	else
-		# A port change followed immediately by stop can leave the first
-		# port in the cache. Only withdraw an endpoint owned by this event.
-		target=""
-		stale_direct
-	fi
+	return 0
 }
 
 sync_direct() {
@@ -109,8 +125,8 @@ sync_direct() {
 		# A manual stop may have completed during the UCI reads.
 		read_direct && stale_direct || return 0
 		attempts=$((attempts + 1))
-		logger -t AdGuardHome "Refreshing $pw after the automatic direct DNS upstream changed"
 		"$service" restart 7>&- || rc=$?
+		logger -t AdGuardHome "Requested $pw restart after the automatic direct DNS upstream changed"
 		# Success can mean busy, and a failure can leave a fresh cache.
 		# Revalidate all gates after backoff, even if the cache vanished.
 		if read_direct && ! stale_direct; then
