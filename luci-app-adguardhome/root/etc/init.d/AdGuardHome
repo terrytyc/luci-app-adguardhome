@@ -2119,19 +2119,22 @@ memory_collect_old_rules() {
 			set -o pipefail
 			export LC_ALL=C
 			cd "$1" || exit 1
-			# An ambiguous config always retains the files. If an earlier
-			# plan omitted any of them, retain the RAM generation as well.
-			[ -f "$2" ] && [ ! -L "$2" ] && [ -r "$2" ] &&
-				ids="$(dd if="$2" bs=4096 count=129 2>/dev/null | awk "$3")" &&
-				[ -n "$ids" ] || { [ -z "$5" ]; exit; }
+			config="$2" parser="$3" ids=""
 			candidates() {
 				list=""
 				for path in [1-9]*.txt.old; do
 					id="${path%.txt.old}"
 					case "$id" in ""|*[!0-9]*) continue ;; esac
-					case "$ids" in *" $id "*) continue ;; esac
 					[ ! -e "$id.txt" ] && [ ! -L "$id.txt" ] || continue
 					[ ! -L "$path" ] && [ -f "$path" ] || continue
+					# Parse once, only when a numeric backup lacks its current file.
+					# An ambiguous config leaves an empty plan, never a partial list.
+					if [ -z "$ids" ]; then
+						[ -f "$config" ] && [ ! -L "$config" ] && [ -r "$config" ] &&
+							ids="$(dd if="$config" bs=4096 count=129 2>/dev/null | awk "$parser")" &&
+							[ -n "$ids" ] || return 0
+					fi
+					case "$ids" in *" $id "*) continue ;; esac
 					if [ "$1" = remove ]; then
 						printf "%s\0" "$path" || exit 1
 					else
@@ -2142,12 +2145,12 @@ memory_collect_old_rules() {
 						list="${list:+$list }$id"
 					fi
 				done
-				[ "$1" = remove ] || printf "%s" "$list"
 			}
-			if [ "$4" = plan ]; then candidates plan; exit; fi
-			if [ -n "$5" ]; then
-				[ "$(candidates plan)" = "$5" ] || exit 1
-			fi
+			candidates plan
+			if [ "$4" = plan ]; then printf "%s" "$list"; exit; fi
+			# Recheck exclusions even if every candidate disappeared.
+			[ -z "$5" ] || [ "$list" = "$5" ] || exit 1
+			[ -n "$list" ] || exit 0
 			candidates remove | xargs -0 -r -n 128 rm -f
 		' sh "$filters" "$config" '
 			function fail() { invalid=1; exit 1 }

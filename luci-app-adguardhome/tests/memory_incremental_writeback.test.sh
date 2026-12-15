@@ -362,6 +362,33 @@ eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_save_s
 memory_durability_barrier() { :; }
 memory_quarantine_stopped_conflicts_locked() { return 1; }
 printf 'filters:\n  - id: 200\n    url: https://example.org/rules\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
+# No YAML parser or prune pipeline is needed for paired backups. A previous
+# plan that now disagrees must still prevent retiring the RAM generation.
+(
+	export OLD_RULE_TOOLS="$temporary/old-rule-tools"
+	run_bounded() {
+		[ "$8" = AGHOldRules ] && [ "${10}" = /bin/sh ] || return 1
+		shift 12
+		body="$1"
+		shift
+		# Shell functions also catch applets built directly into ash.
+		busybox ash -c '
+			dd() { echo dd >>"$OLD_RULE_TOOLS"; return 1; }
+			awk() { echo awk >>"$OLD_RULE_TOOLS"; return 1; }
+			xargs() { echo xargs >>"$OLD_RULE_TOOLS"; return 1; }
+		'"$body" "$@"
+	}
+	printf 'paired\n' >"$source/filters/123.txt.old"
+	ids="$(memory_collect_old_rules "$source" "$MEMORY_BACKING_WORK_DIR" plan)"
+	[ -z "$ids" ]
+	memory_collect_old_rules "$source" "$MEMORY_BACKING_WORK_DIR" prune
+	if memory_collect_old_rules "$source" "$MEMORY_BACKING_WORK_DIR" prune 123; then exit 1; fi
+	[ -f "$source/filters/123.txt.old" ] && [ ! -s "$OLD_RULE_TOOLS" ] || {
+		echo 'paired backups triggered a YAML scan or unsafe pruning' >&2
+		exit 1
+	}
+	rm "$source/filters/123.txt.old"
+)
 for name in 100.txt.old 200.txt.old 300.txt.old custom.txt.old; do
 	printf 'old\n' >"$source/filters/$name"
 done
