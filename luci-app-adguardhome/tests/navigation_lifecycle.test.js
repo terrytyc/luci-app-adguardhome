@@ -1055,6 +1055,17 @@ async function testYamlConfirmations() {
 		assert.equal(retired, 6, 'only our own buttons should be retired, exactly once');
 		assert.equal(view.yamlEditor.value, '# changed without input');
 		assert.deepEqual(calls, [ 'read', 'read' ], action + ': invalid prompts cannot issue RPCs');
+		if (action === 'handleSaveClick') {
+			view.yamlEditor.value = view.loadedYaml;
+			view.yamlEditor.attrs.input();
+			assert.equal(view.beforeUnloadListenerCount(), 0);
+			await view.handleSaveClick();
+			view.yamlEditor.value = '# silently changed after a clean save prompt';
+			await confirm();
+			assert.equal(view.beforeUnloadListenerCount(), 1);
+			assert.equal(view.draftStatus.hidden, false);
+			assert.deepEqual(calls, [ 'read', 'read' ]);
+		}
 		await view[action]();
 		const current = confirm;
 		await current();

@@ -460,6 +460,8 @@ return view.extend({
 			const visible = accept.isConnected !== false &&
 				(!accept.closest?.('#modal_overlay') || accept.closest('.modal-overlay-active'));
 			buttons.remove?.();
+			if (!unchanged && operation.isPageActive(scope))
+				this.scheduleYamlEditorRefresh();
 			if (!visible)
 				return false;
 			ui.hideModal();
