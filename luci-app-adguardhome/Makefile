@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/ram-paths.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.8.11
+PKG_VERSION:=3.8.12
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -99,8 +99,9 @@ define Build/Prepare/luci-app-adguardhome
 	cd $(PKG_BUILD_DIR)/htdocs/luci-static/resources/view/adguardhome && \
 		$(foreach view,overview log yaml,mv $(view).js $(view)_$(subst .,_,$(PKG_VERSION)).js || exit 1;)
 	cd $(PKG_BUILD_DIR)/htdocs/luci-static/resources && \
-		mv adguardhome/operation.js adguardhome/operation_$(subst .,_,$(PKG_VERSION)).js && \
-		sed -i 's/require adguardhome\.operation as/require adguardhome.operation_$(subst .,_,$(PKG_VERSION)) as/' view/adguardhome/*.js
+		$(foreach module,operation bcrypt,mv adguardhome/$(module).js adguardhome/$(module)_$(subst .,_,$(PKG_VERSION)).js || exit 1;)
+	sed -i -E 's/adguardhome\.(operation|bcrypt)\b/adguardhome.\1_$(subst .,_,$(PKG_VERSION))/g' \
+		$(PKG_BUILD_DIR)/htdocs/luci-static/resources/view/adguardhome/*.js
 	sed -i -E 's@"adguardhome/(overview|log|yaml)"@"adguardhome/\1_$(subst .,_,$(PKG_VERSION))"@' \
 		$(PKG_BUILD_DIR)/root/usr/share/luci/menu.d/luci-app-adguardhome.json
 	mkdir -p $(PKG_BUILD_DIR)/root/etc/AdGuardHome

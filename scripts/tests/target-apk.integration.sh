@@ -140,6 +140,10 @@ resource=/www/luci-static/resources
 module="operation_${version//./_}"
 [ -s "$resource/adguardhome/$module.js" ] && [ ! -e "$resource/adguardhome/operation.js" ] ||
 	fail 'Missing or stale status module'
+helper="bcrypt_${version//./_}"
+[ -s "$resource/adguardhome/$helper.js" ] && [ ! -e "$resource/adguardhome/bcrypt.js" ] &&
+	grep -Fq "adguardhome.$helper" "$resource/view/adguardhome/overview_${version//./_}.js" ||
+	fail 'Missing or stale on-demand account settings module'
 for page in overview log yaml; do
 	grep -Fq "require adguardhome.$module as operation" "$resource/view/adguardhome/${page}_${version//./_}.js" ||
 		fail "Wrong status module for $page"

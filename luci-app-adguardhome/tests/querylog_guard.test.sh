@@ -16,7 +16,12 @@ mkdir -p "$MEMORY_BACKING_WORK_DIR/data" "$MEMORY_DATA_DIR"
 init_source "$init" >"$fixture/init"
 awk -f "$script_dir/../scripts/querylog-monitor.awk" "$fixture/init" >"$fixture/monitor"
 busybox ash -n "$fixture/monitor"
-[ "$(wc -c <"$fixture/monitor")" -lt 32768 ]
+printf 'QUERYLOG_MONITOR_BYTES %s\n' "$(wc -c <"$fixture/monitor")"
+# Keep the resident entry point independent of the full lifecycle code.
+if grep -Eq '^(start_service|stop_service|run_locked_body)\(\)' "$fixture/monitor"; then
+	printf 'unexpected lifecycle code in the query log monitor\n' >&2
+	exit 1
+fi
 for name in querylog_guard querylog_check_running querylog_monitor querylog_writer_current official_core_pids; do
 	[ "$(function_body "$fixture/monitor" "$name")" = "$(function_body "$init" "$name")" ]
 done

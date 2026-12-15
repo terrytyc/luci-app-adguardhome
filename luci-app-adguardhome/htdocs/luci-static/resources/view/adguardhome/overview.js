@@ -686,7 +686,7 @@ return view.extend({
 			form.ListValue,
 			'redirect',
 			_('DNS redirect mode'),
-			_('Choose how LAN DNS reaches AdGuard Home. The listening port is read from YAML.'),
+			_('The listening port is read from YAML. For PassWall or PassWall2, use AdGuard Home as dnsmasq upstream. Redirecting port 53 may bypass either DNS routing or AdGuard Home, depending on rule order.'),
 		);
 		option.ucisection = LUCI_SECTION_NAME;
 		option.value('none', _('None'));
