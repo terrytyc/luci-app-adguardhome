@@ -266,6 +266,19 @@ kill -CONT "$frozen"
 check_route thawed "$direct" "$standalone"
 [ "$(pidof AdGuardHome)" = "$frozen" ] || fail 'Replaced the paused core'
 
+# Hold the real advisory lock through the first early check. A single
+# bounded follow-up must repair the handoff without manual reconciliation.
+(
+	exec 9>"/var/lock/$app.lock"
+	/usr/bin/flock -x 9
+	kill -STOP "$frozen"
+	sleep 5
+	grep -Fq "$direct" "$pw/var" || fail 'Changed upstream under the PassWall lock'
+)
+check_route blocked-pause "$isp" "$standalone"
+kill -CONT "$frozen"
+check_route blocked-restore "$direct" "$standalone"
+
 # A staged plugin edit must not strand the direct branch on a suspended
 # writer. The marker stays committed until the edit is resolved.
 uci set adguardhome.luci.memory_writeback_interval=137
