@@ -420,3 +420,31 @@ mv /tmp/before-edit "$pw/var"
 uci delete "$app.@global[0].$mode_key"
 uci commit "$app"
 check_route concurrent-edit "$direct" "$standalone"
+
+# A CLI revert does not reload the service. Several notifications can
+# arrive while the cache still contains the endpoint from the first one.
+worker=/usr/share/luci-app-adguardhome/passwall.sh
+lease="/var/lock/AdGuardHome-$app.edit"
+uci set "$app.@global[0].test_pending=1"
+sed -i 's/127\.0\.0\.1#53335/127.0.0.1#53334/g' "$pw/var"
+/bin/sh "$worker" 53334 53336 &
+first=$!
+for i in 1 2 3 4 5; do
+	[ -f "$lease" ] && [ "$(cat "$lease")" = 53334 ] && break
+	sleep 1
+done
+[ -f "$lease" ] && [ "$(cat "$lease")" = 53334 ] || fail 'Missing pending DNS handoff'
+/bin/sh "$worker" 53336 53335 &
+second=$!
+sleep 3
+kill -0 "$first" && ! kill -0 "$second" 2>/dev/null || fail 'Did not coalesce pending edits'
+wait "$second" || fail 'Could not join pending handoff'
+[ "$(wc -l </tmp/pw.calls)" = "$calls" ] || fail 'Restarted with a pending edit'
+[ "$(uci -q get "$app.@global[0].test_pending")" = 1 ] || fail 'Lost pending edit'
+/usr/bin/flock -xn 7 7>/var/lock/AdGuardHome-passwall.lock || fail 'Held service lock during wait'
+/usr/bin/flock -x -w 1 8 8</var/lock/AdGuardHome-integration.lock || fail 'Held coordinator lock during wait'
+uci revert "$app.@global[0].test_pending"
+check_route reverted-edit "$direct" "$standalone"
+wait "$first" || fail 'Pending worker failed'
+[ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'Expected one DNS handoff'
+/usr/bin/flock -xn 4 4<>"$lease" || fail 'Leaked edit lock'

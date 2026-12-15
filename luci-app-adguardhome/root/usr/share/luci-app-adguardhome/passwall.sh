@@ -39,6 +39,7 @@ stale_direct() {
 }
 
 # 0 = stale, 1 = no action, 2 = temporarily unsafe, 3 = unverified result.
+# 4 = an actual saved UCI delta prevents the helper from committing safely.
 # Never start a disabled, stopped, ACL-only or manually pinned service.
 needs_refresh() {
 	local mode transaction result=0
@@ -52,7 +53,7 @@ needs_refresh() {
 		[ "$attempts" = 0 ] && return 1
 		return 3
 	}
-	stale_direct || return 1
+	[ "$deferred" = 1 ] || stale_direct || return 1
 	[ ! -e /var/run/luci-app-adguardhome-yaml/removing ] || return 2
 	# A core-only APK transaction has its own pre-stop gate. A stale marker
 	# from an interrupted transaction must not suppress fallback forever.
@@ -67,6 +68,7 @@ needs_refresh() {
 	[ -f "/etc/config/$pw" ] && [ -f /etc/config/dhcp ] || return 2
 	{
 		config_allows_refresh || result=$?
+		[ "$result" != 4 ] || return 4
 		# Stop or replacement can remove the runtime cache during UCI reads.
 		if [ "$result" = 0 ]; then
 			read_direct || return
@@ -74,17 +76,21 @@ needs_refresh() {
 		fi
 		[ "/etc/config/$pw" -ef /proc/self/fd/5 ] &&
 			[ /etc/config/dhcp -ef /proc/self/fd/6 ] &&
-			[ ! -s "/tmp/.uci/$pw" ] && [ ! -s /tmp/.uci/dhcp ] || return 2
+			! edits_pending || return 2
 	} 5<"/etc/config/$pw" 6</etc/config/dhcp || return 2
 	return "$result"
 }
 
 config_allows_refresh() {
-	local allowed owner changes package
+	local allowed owner committed changes package port
 	# The helper can commit both packages while regenerating the resolver.
 	# Leave edits in other, unrelated UCI packages alone.
 	for package in "$pw" dhcp; do
-		changes="$(uci -q changes "$package")" && [ -z "$changes" ] || return 2
+		changes="$(uci -q changes "$package")" || return 2
+		if [ -n "$changes" ]; then
+			[ ! -s "/tmp/.uci/$package" ] || return 4
+			return 2
+		fi
 	done
 	# Read the optional settings and the owner from successfully loaded
 	# packages. Never treat a read failure as auto mode or a withdrawal.
@@ -104,8 +110,15 @@ config_allows_refresh() {
 	case "$allowed" in auto:*) owner="${allowed#auto:}" ;; *) return 1 ;; esac
 	if [ -n "$owner" ]; then
 		# Absolute tuples see committed state even if LuCI is editing AGH.
-		[ -n "$new" ] && [ "$owner" = "$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_owner)" ] &&
-			[ "$new" = "$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_upstream)" ] || return 1
+		[ "$deferred" = 1 ] || [ -n "$new" ] || return 1
+		committed="$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_owner)" || return 2
+		[ "$owner" = "$committed" ] || return 1
+		port="$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_upstream)" || return 2
+		case "$port" in ''|*[!0-9]*) return 2 ;; esac
+		# Several changes may have joined a wait. Use the current port
+		# only after verifying that the committed owner is still ours.
+		[ "$deferred" = 0 ] || target="$port"
+		[ "$target" = "$port" ] || return 1
 	else
 		# A port change followed immediately by stop can leave the first
 		# port in the cache. Only withdraw an endpoint owned by this event.
@@ -114,9 +127,55 @@ config_allows_refresh() {
 	fi
 }
 
+edits_pending() {
+	[ -s "/tmp/.uci/$pw" ] || [ -s /tmp/.uci/dhcp ]
+}
+
+# Only confirmed saved edits can outlast the ordinary retry budget. Keep
+# one sleeping ash per affected app. No helper may commit someone else's
+# changes. A CLI revert need not generate a service event.
+wait_uci_delta() {
+	local status=0 timer="$lease.$$" before after rest warned=0
+	/usr/bin/flock -x -n -E 75 4 || status=$?
+	case "$status" in 0|75) ;; *) return 2 ;; esac
+	# Lock 7 serializes registration and handoff. Remember the endpoint
+	# actually being retired, even across A -> B -> stop while editing.
+	if [ -n "$old" ] && [ "$direct" = "127.0.0.1#$old" ]; then
+		printf '%s\n' "$old" >"$lease" || return 2
+	elif [ "$status" = 0 ]; then
+		: >"$lease" || return 2
+	fi
+	[ "$status" = 0 ] || return 1
+	mkfifo -m 600 "$timer" || return 2
+	{
+		rm -f "$timer" || return 2
+		deferred=1
+		exec 7>&-
+		while edits_pending; do
+			[ -x "$service" ] && [ -f "$0" ] || return 1
+			[ -s "$cache" ] || break
+			read -r before rest </proc/uptime || return 2
+			IFS= read -r -t 5 rest <&3 || :
+			read -r after rest </proc/uptime || return 2
+			[ $((${after%%.*} - ${before%%.*})) -ge 5 ] || return 2
+			if [ "$warned" = 0 ] && edits_pending; then
+				logger -t AdGuardHome "Waiting for pending $pw or DHCP edits before checking direct DNS" 4>&- 3>&-
+				warned=1
+			fi
+		done
+	} 3<>"$timer" || return 2
+	# Keep the edit lock across contention from a slow service restart.
+	# Return with lock 7 held to recheck the merged request without a gap.
+	exec 7>/var/lock/AdGuardHome-passwall.lock
+	/usr/bin/flock -x -w 120 7 || return 2
+	[ -f "$0" ] || return 1
+	IFS= read -r old <"$lease" || old=""
+}
+
 sync_direct() {
 	local pw="$1" service="/etc/init.d/$1" cache="/tmp/etc/$1/var" lock="/var/lock/$1.lock"
 	local delay option key direct target rc attempts=0
+	local old="$old" deferred=0 lease="/var/lock/AdGuardHome-$1.edit"
 	case "$pw" in
 		passwall) key=LOCAL_DNS option=direct_dns_mode ;;
 		passwall2) key=DIRECT_DNS option=direct_dns_protocol ;;
@@ -128,13 +187,22 @@ sync_direct() {
 		[ "$delay" = 0 ] || sleep "$delay"
 		exec 7>/var/lock/AdGuardHome-passwall.lock
 		/usr/bin/flock -x -w 30 7 || continue
-		# Serialize the final check against the coordinator, but never hold
-		# its lock while calling another service.
-		exec 8</var/lock/AdGuardHome-integration.lock
-		/usr/bin/flock -s -w 30 8 || { exec 8<&-; continue; }
-		rc=0
-		needs_refresh || rc=$?
-		exec 8<&-
+		while :; do
+			# The coordination lock must never cover a service call or sleep.
+			exec 8</var/lock/AdGuardHome-integration.lock
+			rc=0
+			if /usr/bin/flock -s -w 30 8; then
+				needs_refresh || rc=$?
+			else
+				rc=2
+			fi
+			exec 8<&-
+			[ "$rc" = 4 ] || break
+			rc=0
+			[ ! -L "$lease" ] || { rc=2; break; }
+			{ wait_uci_delta || rc=$?; } 4<>"$lease" || rc=2
+			[ "$rc" = 0 ] || break
+		done
 		case "$rc" in
 			1) return 0 ;;
 			2) continue ;;
@@ -154,9 +222,16 @@ sync_direct() {
 	return 1
 }
 
-# Debounce quick stop/start pairs, and serialize overlapping notifications.
+refresh_running() {
+	[ -s "/tmp/etc/$1/var" ] || [ -f "/var/lock/$1.lock" ] || return 0
+	sync_direct "$1" || logger -t AdGuardHome "Check $1 direct DNS, automatic refresh failed or changes are pending"
+}
+
+# During a plugin switch a leftover cache must not delay the other app.
 sleep 1
-for name in passwall passwall2; do
-	[ -s "/tmp/etc/$name/var" ] || [ -f "/var/lock/$name.lock" ] || continue
-	sync_direct "$name" || logger -t AdGuardHome "Check $name direct DNS, automatic refresh failed or changes are pending"
-done
+if [ -s /tmp/etc/passwall/var ] && [ -s /tmp/etc/passwall2/var ]; then
+	refresh_running passwall &
+else
+	refresh_running passwall
+fi
+refresh_running passwall2
