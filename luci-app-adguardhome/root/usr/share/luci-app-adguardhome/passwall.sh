@@ -33,12 +33,20 @@ stale_direct() {
 	fi
 }
 
-# 0 = stale, 1 = no action, 2 = temporarily unsafe. Do not consume pending
-# edits or start a disabled, stopped, ACL-only or manually pinned service.
+# 0 = stale, 1 = no action, 2 = temporarily unsafe, 3 = unverified result.
+# Never start a disabled, stopped, ACL-only or manually pinned service.
 needs_refresh() {
 	local mode owner changes package transaction
 	target="$new"
-	[ -x "$service" ] && read_direct && stale_direct || return 1
+	[ -x "$service" ] || return 1
+	# PassWall removes its cache while restarting. Probe its lock without
+	# holding it across the service call or delaying the coordinator.
+	[ ! -f "$lock" ] || /usr/bin/flock -s -n 9 9<"$lock" || return 2
+	if ! read_direct; then
+		[ "$attempts" = 0 ] && return 1
+		return 3
+	fi
+	stale_direct || return 1
 	[ ! -e /var/run/luci-app-adguardhome-yaml/removing ] || return 2
 	# A core-only APK transaction has its own pre-stop gate. A stale marker
 	# from an interrupted transaction must not suppress fallback forever.
@@ -73,13 +81,14 @@ needs_refresh() {
 }
 
 sync_direct() {
-	local pw="$1" service="/etc/init.d/$1" cache="/tmp/etc/$1/var" delay option key direct target rc attempts=0
+	local pw="$1" service="/etc/init.d/$1" cache="/tmp/etc/$1/var" lock="/var/lock/$1.lock"
+	local delay option key direct target rc attempts=0
 	case "$pw" in
 		passwall) key=LOCAL_DNS option=direct_dns_mode ;;
 		passwall2) key=DIRECT_DNS option=direct_dns_protocol ;;
 	esac
 	# Wait out maintenance or pending edits without blocking newer events.
-	# Retry a busy service at most twice, even during a long maintenance.
+	# One shared budget covers failures and successful no-ops.
 	for delay in 0 5 15 30 60 120 240; do
 		exec 7>&-
 		[ "$delay" = 0 ] || sleep "$delay"
@@ -95,13 +104,19 @@ sync_direct() {
 		case "$rc" in
 			1) return 0 ;;
 			2) continue ;;
+			3) return 1 ;;
 		esac
+		# A manual stop may have completed during the UCI reads.
+		read_direct && stale_direct || return 0
 		attempts=$((attempts + 1))
 		logger -t AdGuardHome "Refreshing $pw after the automatic direct DNS upstream changed"
-		"$service" restart 7>&- || return 1
-		# A busy PassWall init script may return success without restarting.
-		read_direct || return 1
-		stale_direct || return 0
+		"$service" restart 7>&- || rc=$?
+		# Success can mean busy, and a failure can leave a fresh cache.
+		# Revalidate all gates after backoff, even if the cache vanished.
+		if read_direct && ! stale_direct; then
+			[ "$rc" = 0 ] || logger -t AdGuardHome "$pw restart returned $rc after updating direct DNS. Check the service."
+			return 0
+		fi
 		[ "$attempts" -lt 3 ] || return 1
 	done
 	return 1
@@ -110,6 +125,6 @@ sync_direct() {
 # Debounce quick stop/start pairs, and serialize overlapping notifications.
 sleep 1
 for name in passwall passwall2; do
-	[ -s "/tmp/etc/$name/var" ] || continue
+	[ -s "/tmp/etc/$name/var" ] || [ -f "/var/lock/$name.lock" ] || continue
 	sync_direct "$name" || logger -t AdGuardHome "Check $name direct DNS, automatic refresh failed or changes are pending"
 done

@@ -12,9 +12,18 @@ mkdir -p "$box/etc/init.d" "$box/var/lock"
 
 # Run the complete worker, with no host UCI, service or lock interactions.
 cat >"$box/worker" <<'MOCK'
-flock() { :; }
+flock() {
+	if [ "$1" = -x ]; then echo waiting >>"$box/contenders"; fi
+	/usr/bin/flock "$@"
+}
 logger() { printf '%s\n' "$*" >>"$box/log"; }
 sleep() {
+	echo "$1" >>"$box/delays"
+	case "$scenario:$1" in
+		late_cache:5) cp "$box/fresh" "$box/tmp/etc/$app/var" ;;
+		stale_cache:5) cp "$box/stale" "$box/tmp/etc/$app/var" ;;
+		stopped:5) rm -f "$box/tmp/etc/$app/var" ;;
+	esac
 	if [ -f "$box/busy" ] && [ "$1" -gt 0 ]; then mv "$box/busy" "$box/retried"; fi
 	if [ "$1" = 5 ]; then rm -f "$box/removing"; fi
 }
@@ -22,15 +31,19 @@ uci() {
 	[ "$1" != -q ] || shift
 	case "$1:${2:-}" in
 		changes:*)
+			if [ "$scenario" = edit ] && [ -s "$box/events" ]; then echo "$2.pending=1"; fi
 			case "$scenario:$2" in
 				pending:dhcp|pending_pw:passwall|pending_pw:passwall2) echo "$2.pending=1" ;;
 			esac ;;
-		get:*.enabled) if [ "$scenario" = disabled ]; then echo 0; else echo 1; fi ;;
+		get:*.enabled)
+			if [ "$scenario" = disabled ] || { [ "$scenario" = disable ] && [ -s "$box/events" ]; }; then echo 0; else echo 1; fi ;;
 		get:passwall.*.direct_dns_mode|get:passwall2.*.direct_dns_protocol)
 			[ "$scenario" = manual ] || return 1
 			echo udp ;;
 		get:*.dns_shunt) if [ "$scenario" = smartdns ]; then echo smartdns; else echo dnsmasq; fi ;;
 		get:*.luci_adguardhome_owner)
+			if [ "$scenario" = stop_during_check ]; then rm -f "$box/tmp/etc/$app/var"; fi
+			if [ "$scenario" = superseded ] && [ -s "$box/events" ]; then echo other; return; fi
 			if [ "$scenario" = replaced ]; then echo other; elif [ -n "$target_port" ]; then echo token; fi ;;
 		get:/etc/config/adguardhome.luci.managed_dnsmasq_owner) [ -n "$target_port" ] && echo token ;;
 		get:/etc/config/adguardhome.luci.managed_dnsmasq_upstream) [ -n "$target_port" ] && echo "$target_port" ;;
@@ -50,10 +63,34 @@ if [ "$scenario" = busy ] && [ ! -e "$box/retried" ]; then
 	: >"$box/busy"
 	exit 0
 fi
+if [ "$scenario" = concurrent ] || [ "$scenario" = concurrent_failure ]; then
+	# Keep the first worker inside restart until the second tries the lock.
+	n=100
+	while [ "$(wc -l <"$box/contenders")" -lt 2 ]; do
+		n=$((n - 1))
+		[ "$n" -gt 0 ] || exit 1
+		sleep 0.02
+	done
+fi
+if [ /proc/self/fd/7 -ef "$box/var/lock/AdGuardHome-passwall.lock" ] ||
+   [ /proc/self/fd/8 -ef "$box/var/lock/AdGuardHome-integration.lock" ]; then
+	echo inherited >>"$box/events"
+fi
 echo "${0##*/} $1" >>"$box/events"
+case "$scenario" in
+	failed|edit|disable|stopped|superseded) exit 1 ;;
+	noop) exit 0 ;;
+	mixed) [ "$(wc -l <"$box/events")" = 2 ] && exit 0; exit 1 ;;
+	transient|concurrent_failure|late_cache|stale_cache)
+		if [ "$(wc -l <"$box/events")" = 1 ]; then
+			case "$scenario" in late_cache|stale_cache) mv "$box/tmp/etc/${0##*/}/var" "$box/stale" ;; esac
+			exit 1
+		fi ;;
+esac
 [ ! -e "$box/removing" ] || exit 1
 if [ "$scenario" = missing ]; then rm "$box/tmp/etc/${0##*/}/var"; exit 0; fi
-cp "$box/fresh" "$box/tmp/etc/${0##*/}/var"
+cp "$box/fresh" "$box/tmp/etc/${0##*/}/var" || exit 1
+[ "$scenario" != failed_fresh ]
 MOCK
 chmod 0755 "$box/service"
 
@@ -66,21 +103,36 @@ cache() {
 }
 
 check() {
-	export scenario="$1" target_port="$3"
+	export app scenario="$1" target_port="$3"
+	: >"$box/delays"
+	: >"$box/contenders"
 	if [ "$scenario" = immediate_stop ]; then target_port=""; fi
 	: >"$box/events"
 	: >"$box/log"
 	cache "$4" >"$box/tmp/etc/$app/var"
 	if [ "$scenario" = acl ]; then sed -i '/ENABLED_DEFAULT_ACL/d' "$box/tmp/etc/$app/var"; fi
 	if [ -n "$target_port" ]; then cache "127.0.0.1#$target_port"; else cache "$isp"; fi >"$box/fresh"
+	if [ "$scenario" = concurrent ] || [ "$scenario" = concurrent_failure ]; then
+		busybox ash "$box/worker" "$2" "$3" &
+		first=$!
+	fi
 	busybox ash "$box/worker" "$2" "$3"
+	if [ "$scenario" = concurrent ] || [ "$scenario" = concurrent_failure ]; then wait "$first"; fi
 	[ ! -e "$box/evaluated" ] || { echo 'PassWall cache executed as code' >&2; exit 1; }
-	[ "$(cat "$box/events")" = "${5:+$app restart}" ] || {
+	case "${5:-}" in '') expected=0 ;; restart) expected=1 ;; *) expected=$5 ;; esac
+	if [ "$(wc -l <"$box/events")" != "$expected" ] || grep -Fvxq "$app restart" "$box/events"; then
 		echo "Unexpected $app calls for $scenario: $(cat "$box/events")" >&2
 		exit 1
-	}
+	fi
 	case "$scenario" in
-		pending|pending_pw|missing) grep -q 'automatic refresh failed' "$box/log" ;;
+		failed|noop|mixed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15')" ] ;;
+		locked|pending|pending_pw|edit) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15\n30\n60\n120\n240')" ] ;;
+		transient|late_cache|stale_cache|missing|disable|stopped|superseded)
+			[ "$(cat "$box/delays")" = "$(printf '1\n5')" ] ;;
+		failed_fresh) grep -q 'restart returned 1' "$box/log"; [ "$(cat "$box/delays")" = 1 ] ;;
+	esac
+	case "$scenario" in
+		pending|pending_pw|missing|stopped|locked|edit|failed|noop|mixed) grep -q 'automatic refresh failed' "$box/log" ;;
 		*) if grep -q 'automatic refresh failed' "$box/log"; then exit 1; fi ;;
 	esac
 }
@@ -106,12 +158,32 @@ for app in passwall passwall2; do
 	check replaced '' 53335 "$isp"
 	check replaced 53335 '' "$agh"
 	check missing 53335 '' "$agh" restart
+	check transient 53335 '' "$agh" 2
+	check transient '' 53335 "$isp" 2
+	check stale_cache 53335 '' "$agh" 2
+	check late_cache 53335 '' "$agh" restart
+	check failed_fresh '' 53335 "$isp" restart
+	check failed 53335 '' "$agh" 3
+	check noop 53335 '' "$agh" 3
+	check mixed 53335 '' "$agh" 3
+	check stop_during_check '' 53335 "$isp"
+	check stopped '' 53335 "$isp" restart
+	check superseded '' 53335 "$isp" restart
+	check disable '' 53335 "$isp" restart
+	check edit '' 53335 "$isp" restart
+	(
+		exec 6>"$box/var/lock/$app.lock"
+		/usr/bin/flock -xn 6
+		check locked '' 53335 "$isp"
+	)
+	check concurrent '' 53335 "$isp" restart
+	check concurrent_failure '' 53335 "$isp" 2
 	if [ "$app" = passwall ]; then check smartdns '' 53335 "$isp"; fi
 	: >"$box/removing"
 	check upgrading '' 53335 "$isp" restart
 	[ ! -e "$box/removing" ]
 	check busy '' 53335 "$isp" restart
 	[ -e "$box/retried" ] || { echo "No delayed retry for $app" >&2; exit 1; }
-	rm "$box/retried" "$box/etc/init.d/$app"
+	rm "$box/retried" "$box/etc/init.d/$app" "$box/tmp/etc/$app/var" "$box/var/lock/$app.lock"
 done
 echo 'ok - PassWall automatic DNS refresh, ownership, pending settings and retry limits'
