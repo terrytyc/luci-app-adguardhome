@@ -156,6 +156,43 @@ check_core_loss() {
 "/etc/init.d/$app" start
 sleep 1
 check_route initial "$direct"
+
+# A force-apply deletes the old monitors while retaining the integration lock.
+# The discarded monitor must neither delay deletion nor change DNS on release.
+(
+	pid=$(ubus -S call service list '{"name":"AdGuardHome"}' | jsonfilter -e '@.AdGuardHome.instances.monitor.pid')
+	core=$(pidof AdGuardHome)
+	[ -n "$pid" ] && [ -n "$core" ] && [ "/proc/$core/exe" -ef /usr/bin/AdGuardHome ] || fail 'Missing supervised processes'
+	exec 9>/var/lock/AdGuardHome-integration.lock
+	/usr/bin/flock -x 9
+	trap 'kill -CONT "$core" 2>/dev/null || :' EXIT
+	kill -STOP "$core"
+	waiter=
+	for attempt in 1 2 3 4 5; do
+		sleep 1
+		for child in $(awk -v p="$pid" '$4 == p { print $1 }' /proc/[0-9]*/stat 2>/dev/null); do
+			for fd in /proc/"$child"/fd/*; do
+				[ "$fd" -ef /proc/self/fd/9 ] || continue
+				waiter=$child
+				break 3
+			done
+		done
+	done
+	[ -n "$waiter" ] || fail 'Monitor did not wait on the integration lock'
+	ubus call service delete '{"name":"AdGuardHome"}' >/dev/null
+	for attempt in 1 2 3; do
+		[ -d "/proc/$pid" ] || [ -d "/proc/$waiter" ] || break
+		sleep 1
+	done
+	[ ! -d "/proc/$pid" ] && [ ! -d "/proc/$waiter" ] || fail 'Monitor or lock waiter survived service deletion'
+	exec 9>&-
+	sleep 2
+	[ "$(uci -q get 'dhcp.@dnsmasq[0].server')" = "$direct" ] || fail 'Retired monitor changed DNS after unlock'
+)
+"$coordinator" start || fail 'Restart after monitor cancellation'
+"$coordinator" install_check || fail 'Health after monitor cancellation'
+check_route cancellation "$direct"
+
 frontend=$(dns_supervisor)
 
 # PassWall holds this lock while its startup code hides the saved server.
