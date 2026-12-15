@@ -8200,7 +8200,7 @@ stop_wrapper_locked() {
 }
 
 restart_wrapper_locked() {
-	local remaining=10 state
+	local remaining=10 state early=1
 	stop_wrapper_locked 0 restart || return 1
 	# Recreate the coordinator too: submitting an unchanged monitor definition
 	# preserves its PID. procd deletes the object only after that monitor exits.
@@ -8214,6 +8214,12 @@ restart_wrapper_locked() {
 				log_error "AdGuard Home coordinator did not finish stopping"
 				return 1
 			}
+			# DNS is already down. Give procd one short turn to reap the
+			# monitor before waiting a full second. Never skip confirmation.
+			if [ "$early" = 1 ]; then
+				early=0
+				early_core_retry && continue
+			fi
 			sleep 1
 			remaining=$((remaining - 1))
 		done

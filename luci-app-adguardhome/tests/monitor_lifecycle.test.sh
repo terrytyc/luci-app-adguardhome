@@ -347,6 +347,8 @@ done
 (
 	eval "$(function_body "$init_file" restart_wrapper_locked)"
 	events="$test_tmp/full-restart-events"
+	early_core_retry() { printf 'early\n' >>"$events"; [ "$scenario" != timer-failed ]; }
+	log_error() { printf 'timeout\n' >>"$events"; }
 	stop_wrapper_locked() { printf 'stop-data\n' >>"$events"; [ "$scenario" != stop-failed ]; }
 	orchestrate_core_locked() { [ "$2" = stopped ] || return 1; printf 'start\n' >>"$events"; }
 	jsonfilter() { cat; }
@@ -358,21 +360,36 @@ done
 				[ "$scenario" != query-failed ] || return 1
 				count="$(cat "$test_tmp/queries")"
 				printf '%s\n' "$((count + 1))" >"$test_tmp/queries"
-				[ "$count" -ge 2 ] || printf 'registered\n'
+				[ "$count" -ge "$cleared" ] || printf 'registered\n'
 				;;
 			*) return 1 ;;
 		esac
 	}
-	for scenario in normal stop-failed query-failed; do
+	for scenario in immediate normal slow timer-failed stuck stop-failed query-failed; do
 		: >"$events"
 		printf '0\n' >"$test_tmp/queries"
-		if [ "$scenario" = normal ]; then
-			restart_wrapper_locked
-			[ "$(cat "$events")" = "$(printf 'stop-data\ndelete\nwait\nstart')" ]
-		else
-			if restart_wrapper_locked; then exit 1; fi
-			[ "$(cat "$events")" = stop-data ]
-		fi
+		cleared=2
+		case "$scenario" in
+			immediate) cleared=1; expected='stop-data\ndelete\nstart' ;;
+			normal) expected='stop-data\ndelete\nearly\nstart' ;;
+			slow) cleared=3; expected='stop-data\ndelete\nearly\nwait\nstart' ;;
+			timer-failed) expected='stop-data\ndelete\nearly\nwait\nstart' ;;
+			stuck) cleared=99 ;;
+		esac
+		case "$scenario" in
+			stop-failed|query-failed)
+				if restart_wrapper_locked; then exit 1; fi
+				[ "$(cat "$events")" = stop-data ] ;;
+			stuck)
+				if restart_wrapper_locked; then exit 1; fi
+				[ "$(grep -c '^wait$' "$events")" = 10 ]
+				[ "$(grep -c '^early$' "$events")" = 1 ]
+				[ "$(tail -n 1 "$events")" = timeout ]
+				! grep -q '^start$' "$events" ;;
+			*)
+				restart_wrapper_locked
+				[ "$(cat "$events")" = "$(printf '%b' "$expected")" ] ;;
+		esac
 	done
 )
 
