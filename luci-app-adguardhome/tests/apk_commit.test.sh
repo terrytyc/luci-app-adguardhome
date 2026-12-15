@@ -49,11 +49,6 @@ config_get_bool() { [ "$*" = 'service_enabled config enabled 0' ]; service_enabl
 official_running() { [ "$TEST_RUNNING" = 1 ]; }
 monitors_running() { [ "${TEST_MONITORS:-1}" = 1 ]; }
 ubus() {
-	if [ "$*" = '-t 5 call service delete {"name":"AdGuardHome"}' ]; then
-		record delete-coordinator
-		TEST_COORDINATOR=""
-		return 0
-	fi
 	[ "$*" = '-t 2 -S call service list {"name":"AdGuardHome"}' ]
 	if [ -n "$TEST_COORDINATOR" ]; then printf '{"AdGuardHome":%s}\n' "$TEST_COORDINATOR"; else echo '{}'; fi
 }
@@ -208,25 +203,6 @@ assert_events() {
 	TEST_RUNNING=1
 	apk_commit post-commit core 103
 	assert_events "$(printf 'locked:apk_reconcile_locked stopped\nofficial:disable\nstop-wrapper:0')"
-	# A bare APK upgrade can replace just the plugin. Its default_postinst
-	# starts the coordinator, but both official package files stay unchanged.
-	initscript="$test_tmp/plugin"
-	: >"$initscript"
-	for result in plugin unrelated; do
-		reset_events
-		TEST_RUNNING=0 TEST_COORDINATOR=""
-		apk_commit pre-commit core 105
-		grep -qx 'stopped:105' "$snapshot"
-		[ "$result" != plugin ] || replace_file "$initscript"
-		TEST_RUNNING=1 TEST_COORDINATOR='{}'
-		apk_commit post-commit core 105
-		if [ "$result" = plugin ]; then
-			assert_events "$(printf 'locked:apk_reconcile_locked stopped\nofficial:disable\nstop-wrapper:0\ndelete-coordinator')"
-		else
-			# No package was replaced. Preserve a concurrent explicit start.
-			assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
-		fi
-	done
 	reset_events
 	TEST_RUNNING=1 TEST_COORDINATOR='{}'
 	apk_commit pre-commit core 104

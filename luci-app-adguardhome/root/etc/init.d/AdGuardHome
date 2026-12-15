@@ -7353,22 +7353,18 @@ reconcile() {
 }
 
 core_package_fingerprint() {
-	local path watch_plugin=0
+	local path
 	# APK replaces package files by rename, including same-version reinstalls.
 	# ls includes inode/size/mtime without requiring the optional stat applet or
 	# reading the whole core binary. Never interpret this snapshot as shell code.
 	# ponytail: APK rename is the boundary; use a hash if in-place updates are supported.
-	# A bare upgrade may replace only the plugin. Its default_postinst
-	# starts the service even when the coordinator was manually stopped.
-	case "${1:-}" in stopped:*) watch_plugin=1 ;; esac
 	set -- "$CORE_BINARY" "$OFFICIAL_SERVICE"
 	if ! installation_complete; then
 		# Distinguish an old failed installation from a new failure.
 		# Reinstalling the plugin replaces this inode even at equal version.
 		printf 'incomplete\n'
-		watch_plugin=1
+		set -- "$@" "${initscript:-/etc/init.d/AdGuardHome}"
 	fi
-	[ "$watch_plugin" = 0 ] || set -- "$@" "${initscript:-/etc/init.d/AdGuardHome}"
 	for path in "$@"; do
 		if [ -e "$path" ] || [ -L "$path" ]; then
 			LC_ALL=C ls -lni "$path" 2>/dev/null || return 1
@@ -7438,6 +7434,7 @@ apk_commit() {
 		(umask 077; mkdir "$NORMALIZER_RUNTIME_DIR") || return 1
 	fi
 	root_private_directory "$NORMALIZER_RUNTIME_DIR" || return 1
+	current="$(core_package_fingerprint)" || return 1
 	if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
 		bounded_private_file "$snapshot" || return 1
 	fi
@@ -7488,7 +7485,6 @@ apk_commit() {
 			fi
 			[ "$operation" != remove ] || prestop=1
 		fi
-		current="$(core_package_fingerprint "$resume")" || return 1
 		temporary="$(mktemp "${NORMALIZER_RUNTIME_DIR}/.apk-core.XXXXXX")" || return 1
 		if ! { [ -z "$resume" ] || printf '%s\n' "$resume"; } >"$temporary" ||
 		   ! printf '%s\n' "$current" >>"$temporary" ||
@@ -7526,7 +7522,6 @@ apk_commit() {
 				{ IFS= read -r resume && previous="$(cat)"; } <"$snapshot" || return 1
 				;;
 		esac
-		current="$(core_package_fingerprint "$resume")" || return 1
 		[ "$previous" = "$current" ] || changed=1
 		if [ "$changed" = 0 ] && [ "$operation" != remove ]; then
 			case "$current" in
