@@ -318,6 +318,9 @@ msgstr "刷新"
 msgid "No log output."
 msgstr "暂无日志输出。"
 
+msgid "Refresh failed. Showing the previous result."
+msgstr "刷新失败，仍显示上次成功读取的结果。"
+
 msgid "Showing up to %d lines (%d returned)."
 msgstr "最多显示 %d 行（实际返回 %d 行）。"
 

@@ -116,6 +116,7 @@ async function testLogPresentation() {
 		section.attrs.open = false;
 	}
 	for (const output of Object.values(view.logOutputs)) {
+		assert.equal(String(output.value), 'No log output.', 'an empty success remains distinct from a failed read');
 		assert.equal(output.rows, 1, 'empty logs must not reserve a large blank editor');
 		assert.equal(output.wrap, 'off');
 		assert.match(output.attrs.class, /adguardhome-log-output/);
@@ -150,6 +151,16 @@ async function testLogErrorPresentation() {
 	assert.match(initialFailure.notifications[0].text, /Unable to read the AdGuard Home core log: core reader failed/);
 	assert.match(initialFailure.notifications[1].text, /Unable to read the plugin runtime log: plugin reader failed/);
 
+	for (const source of [ 'core', 'plugin' ]) {
+		assert.equal(initialFailure.definition.logOutputs[source].value, '',
+			'a failed read must not claim the system log is empty');
+		assert.equal(initialFailure.definition.logSummaries[source].textContent, 'Unable to read the system log');
+	}
+	await initialFailure.definition.handleRefresh();
+	assert.equal(initialFailure.notifications.length, 2, 'a continuing failure must not stack notifications');
+	assert.equal(initialFailure.definition.logSummaries.core.textContent, 'Unable to read the system log',
+		'retrying a failed initial load cannot imply that older results exist');
+
 	let refresh = false;
 	const partialFailure = loadLogView(async (_method, source) => {
 		if (!refresh)
@@ -182,6 +193,25 @@ async function testLogErrorPresentation() {
 	assert.match(partialFailure.notifications[0].text, /Unable to read the AdGuard Home core log: core refresh failed/);
 	assert.equal(partialFailure.successes.length, 0,
 		'a partial refresh failure must not be reported as a successful refresh');
+
+	const view = partialFailure.definition;
+	assert.equal(view.logSummaries.core.className, 'label warning');
+	assert.equal(String(view.logSummaries.core.textContent), 'Refresh failed. Showing the previous result.');
+	assert.equal(view.logSummaries.plugin.textContent, 'Showing up to 100 lines (1 returned).');
+	view.lineSelect.value = '500';
+	await view.handleRefresh();
+	assert.equal(partialFailure.notifications.length, 1);
+	assert.equal(view.logOutputs.core.value, 'core-old');
+	assert.equal(String(view.logSummaries.core.textContent), 'Refresh failed. Showing the previous result.');
+	assert.equal(view.logSummaries.plugin.textContent, 'Showing up to 500 lines (1 returned).');
+	refresh = false;
+	await view.handleRefresh();
+	assert.equal(view.logSummaries.core.textContent, 'Showing up to 500 lines (1 returned).',
+		'a successful retry must clear the warning even for unchanged content');
+	assert.equal(view.logSummaries.core.className, '');
+	refresh = true;
+	await view.handleRefresh();
+	assert.equal(partialFailure.notifications.length, 2, 'a new failure after recovery must be reported');
 
 	for (const broken of [ { source: 'core', lines: 0 }, { source: 'core', log: '', lines: null } ]) {
 		let reads = 0;

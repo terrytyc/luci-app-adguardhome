@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/ram-paths.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.8.6
+PKG_VERSION:=3.8.7
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -96,10 +96,12 @@ endef
 define Build/Prepare/luci-app-adguardhome
 	printf '%s\n' '$(PKG_VERSION)' >$(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/version
 	# LuCI's resource version can stay unchanged across plugin upgrades.
-	# Give the settings view its own URL without keeping a second copy.
+	# Version the two independent views without keeping a second copy.
 	cd $(PKG_BUILD_DIR)/htdocs/luci-static/resources/view/adguardhome && \
-		mv overview.js overview_$(subst .,_,$(PKG_VERSION)).js
-	sed -i 's|"adguardhome/overview"|"adguardhome/overview_$(subst .,_,$(PKG_VERSION))"|' \
+		mv overview.js overview_$(subst .,_,$(PKG_VERSION)).js && \
+		mv log.js log_$(subst .,_,$(PKG_VERSION)).js
+	sed -i -e 's|"adguardhome/overview"|"adguardhome/overview_$(subst .,_,$(PKG_VERSION))"|' \
+		-e 's|"adguardhome/log"|"adguardhome/log_$(subst .,_,$(PKG_VERSION))"|' \
 		$(PKG_BUILD_DIR)/root/usr/share/luci/menu.d/luci-app-adguardhome.json
 	mkdir -p $(PKG_BUILD_DIR)/root/etc/AdGuardHome
 	cp -p $(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/default.yaml \

@@ -82,13 +82,14 @@ function logOutput(result) {
 		spellcheck: 'false',
 		wrap: 'off',
 	});
-	output.value = result.log || _('No log output.');
+	output.value = result.error ? '' : result.log || _('No log output.');
 	return output;
 }
 
 function logSummary(lines, result) {
-	return E('span', {},
-		_('Showing up to %d lines (%d returned).').format(lines, result.lines));
+	return E('span', { 'aria-live': 'polite', class: result.error ? 'label warning' : null },
+		result.error ? _('Unable to read the system log')
+			: _('Showing up to %d lines (%d returned).').format(lines, result.lines));
 }
 
 return view.extend({
@@ -109,6 +110,7 @@ return view.extend({
 			return operation.abandonInactiveLoad(operation.pageInactiveError());
 
 		this.refreshing = false;
+		this.failedSources = new Set();
 		this.logOutputs = {
 			core: logOutput(result.core),
 			plugin: logOutput(result.plugin),
@@ -142,6 +144,7 @@ return view.extend({
 			    !operation.isPageActive(pageScope))
 				continue;
 
+			this.failedSources.add(source);
 			ui.addNotification(null, E('p', {}, [
 				sourceErrorMessage(source, result[source].error) ]), 'error');
 		}
@@ -191,15 +194,24 @@ return view.extend({
 
 			for (const source of LOG_SOURCES) {
 				const result = results[source];
+				const summary = this.logSummaries[source];
 				if (result.error) {
-					failures.push(sourceErrorMessage(source, result.error));
+					// Keep the last good output and notify once per outage.
+					if (!this.failedSources.has(source)) {
+						this.failedSources.add(source);
+						summary.className = 'label warning';
+						summary.textContent = _('Refresh failed. Showing the previous result.');
+						failures.push(sourceErrorMessage(source, result.error));
+					}
 					continue;
 				}
 
+				if (this.failedSources.delete(source))
+					summary.className = '';
 				this.logOutputs[source].value = result.log || _('No log output.');
 				this.logOutputs[source].rows = result.log ? 20 : 1;
 				this.logOutputs[source].scrollTop = 0;
-				this.logSummaries[source].textContent =
+				summary.textContent =
 					_('Showing up to %d lines (%d returned).').format(lines, result.lines);
 			}
 
