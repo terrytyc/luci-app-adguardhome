@@ -2489,17 +2489,20 @@ function deferred_read(request, read, key, project, limits) {
 			timer = null;
 		}
 	}
-	function rejected() {
+	function close_batch() {
 		replied = true;
 		cancel_timer();
+		delete batch.start;
+	}
+	function rejected() {
+		close_batch();
 		disconnect();
 		return { error: 'Unable to schedule AdGuard Home status' };
 	}
 	function finish(result) {
 		if (replied)
 			return;
-		replied = true;
-		cancel_timer();
+		close_batch();
 		if (limits && running_log_batch === batch)
 			running_log_batch = null;
 		if (active_reads[key] === batch)
@@ -2532,7 +2535,10 @@ function deferred_read(request, read, key, project, limits) {
 		let started = clock(true);
 		batch.poll = request.args?.poll === true;
 		connection = connect();
-		function start_overview(rc, state) {
+		// A forced refresh can require a second lookup. Keep its callback
+		// on the batch and release it on every exit instead of capturing
+		// the function itself in the worker's output closure.
+		batch.start = function(rc, state) {
 			if (replied)
 				return;
 			let snapshot = service_snapshot(rc, state);
@@ -2572,7 +2578,7 @@ function deferred_read(request, read, key, project, limits) {
 				// workers or returning a cached result to the fresh caller.
 				if (snapshot.poll && !batch.poll) {
 					try {
-						if (connection.defer('service', 'list', { name: SERVICE_NAME }, start_overview))
+						if (connection.defer('service', 'list', { name: SERVICE_NAME }, batch.start))
 							return;
 					}
 					catch (error) { }
@@ -2581,8 +2587,8 @@ function deferred_read(request, read, key, project, limits) {
 				finish(result);
 			}))
 				finish(null);
-		}
-		pending = connection?.defer('service', 'list', { name: SERVICE_NAME }, start_overview);
+		};
+		pending = connection?.defer('service', 'list', { name: SERVICE_NAME }, batch.start);
 	}
 	else {
 		if (request.defer)

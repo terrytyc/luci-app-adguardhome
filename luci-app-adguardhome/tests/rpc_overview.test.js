@@ -423,6 +423,8 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	assert.equal(work.length, 9);
 	work.at(-1).finish(emptyLogs());
 	assert.equal(overview(32, true), 'pending');
+	const refreshing = sandbox.active_reads.overview;
+	assert.equal(refreshing.start, lookups[0]);
 	lookups.shift()(0, {});
 	assert.equal(work.at(-1).fn().poll, true);
 	assert.equal(overview(33, false), 33);
@@ -430,18 +432,22 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	work.at(-1).finish({ cached: true });
 	assert.equal(answers.at(-1)[0], 31, 'a late explicit refresh must not receive cached data');
 	assert.equal(lookups.length, 1);
+	assert.equal(refreshing.start, lookups[0], 'reuse the lookup only during the refresh');
 	lookups.shift()(0, {});
 	assert.equal(work.at(-1).fn().poll, false);
 	work.at(-1).finish({ fresh: true });
+	assert.equal(refreshing.start, undefined, 'completed batch retained the recursive lookup');
 	assert.deepEqual(answers.slice(-3).map(([ id, result ]) => [ id, result.fresh ]),
 		[ [ 32, true ], [ 33, true ], [ 34, true ] ]);
 	assert.equal(overview(35, true), 'pending');
+	const expired = sandbox.active_reads.overview;
 	const deadline = timers.at(-1);
 	logs(36, 'core', 100);
 	for (let i = 0; i < 5; i++) timers.at(-1)();
 	assert.ok(sandbox.running_log_batch, 'a stalled lookup cannot starve the log reader');
 	work.at(-1).finish(emptyLogs());
 	deadline();
+	assert.equal(expired.start, undefined, 'timed-out batch retained the recursive lookup');
 	lookups.shift()(0, {});
 	assert.deepEqual(Object.keys(sandbox.active_reads), []);
 	const path = ('/' + 'x'.repeat(255)).repeat(15) + '/' + 'a'.repeat(199);
