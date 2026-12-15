@@ -24,21 +24,21 @@ fetch rootfs.tar.gz 11c2f26b9d48c02cbdb3b63d499e1f6413ed62bcdbbea78937b12279b95a
 	https://downloads.openwrt.org/releases/25.12.0/targets/x86/64/openwrt-25.12.0-x86-64-rootfs.tar.gz
 fetch apk-tools-static.apk fcae260cc4d023fa49bb1f525e9acfd784fdce79d1f32aaf2d794835ada02932 \
 	https://dl-cdn.alpinelinux.org/alpine/v3.23/main/x86_64/apk-tools-static-3.0.12-r0.apk
-fetch digest.apk 0748956f7fc2198c7bba9f8426894b8fa97a83e1c25b438c36ac9cc30dcaa9f8 \
+# In-place rebuilds verified against the signed 25.12 base and packages
+# indexes on 2026-12-15. Pin the exact bytes as well as the versions.
+fetch digest.apk 764c06ed947eff921367378f61e91343ac8b5458acad8c95b19a4d511984791c \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/ucode-mod-digest-2026.07.09~b885dd0f-r5.apk
-# OpenWrt rebuilt 1.0.1-r2 in place. Verified against the signed 25.12 packages
-# index (APK identity fcd0ef3b703fb6fcf7fcb136850b35b15b740d65b8d9878b2d451d39c9325aeb).
-fetch adguardhome.apk a6f3efafcdd631a68a08c2c595e78303fef0495aed21fa5ec660b9f28d33276b \
+fetch adguardhome.apk f4460bec8a90903465838a2297290dfe3b05b975240e0c336f2d6fa4158da6e2 \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/adguardhome-1.0.1-r2.apk
-fetch flock.apk 2beb095dd74e47e6545af914d4a19d3f575fa1dd597882aa31624055050d82f3 \
+fetch flock.apk 2b48f79b0116eae1574da43db5a84f70da1cc8e4a6821c05ee5b8b8f94b3c4d5 \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/flock-2.41.5-r1.apk
-fetch rsync.apk fc889afa7da50a09e392d7afb7d8b495a380620623b3595b49797eb4ad54530f \
+fetch rsync.apk aa7b67f8ac678ce9d3257053da1c51520669f012f3d2e08ee7e5f8b36d4c80ab \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/rsync-3.5.2-r1.apk
-fetch libacl.apk ca84a01c017e088f8ab7ff485a85b09f7f86b72acd755234a96a53bdce91c008 \
+fetch libacl.apk 18f5994bbce9b12671e6f8dad03043b01b8a3a95c53104f38b672c73478a230f \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/libacl-2.3.2-r2.apk
-fetch libattr.apk 3706aa111273afe0f5c0da25cc1a26b429eb8e3ee3f3646c017a6902c344a4ea \
+fetch libattr.apk fb2b138a434060b8543c72320a58f6ecbf77670ea45822eeb26d48665c7cbd68 \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/packages/libattr-2.5.2-r3.apk
-fetch libpopt0.apk 3d8af4d033c1842ca0e50101c7a968c3a8c12381afeb016d5135b17fad1f51c8 \
+fetch libpopt0.apk 17577be80f4e0a3fb3671fbc1aba30d002e6d55f776363957265a6edba05e512 \
 	https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/base/libpopt0-1.19-r1.apk
 
 # Preserve target permissions even when the caller is unprivileged.
