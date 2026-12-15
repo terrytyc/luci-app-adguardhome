@@ -11,6 +11,7 @@ init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
 fail_safe_body="$(function_body "$init_file" fail_safe_locked)"
 stopped_copy_body="$(function_body "$init_file" memory_copy_stopped_data_locked)"
 dnsmasq_clear_body="$(function_body "$init_file" clear_managed_dnsmasq_upstream)"
+passwall_dns_idle() { :; }
 dnsmasq_withdraw_policy() { DNSMASQ_RELOAD=reload; }
 wait_for_dnsmasq_frontend() { :; }
 for dns_action in write_dnsmasq_marker write_dnsmasq_upstream delete_dnsmasq_marker restore_dnsmasq_config; do
@@ -207,6 +208,25 @@ done
 		fi
 		! grep -qx remove "$events"
 	done
+
+	# Activation failed after the new log path was validated but before
+	# launch. The restored writer must bind to the previous YAML immediately.
+	eval "$(function_body "$init_file" start_official_core)"
+	validate_work_dir_mount_dependency() { :; }
+	validate_dedicated_work_dir() { :; }
+	querylog_guard() { [ "$*" = 'inspect /persistent' ] && cat "$config_file"; }
+	querylog_bind_runtime() { step "bind:$QUERYLOG_START_PATH"; }
+	recovery_service() { [ "$1" = start ] && CORE_RUNNING=1; }
+	CORE_RUNNING=0 MEMORY_ACTIVE=0 FAIL_STEP=''
+	QUERYLOG_START_PATH=/persistent/new-logs
+	printf '%s\n' "$QUERYLOG_START_PATH" >"$config_file"
+	printf '%s\n' /persistent/old-logs >"$backup"
+	: >"$events"
+	attempt_yaml_rollback "$backup" 1
+	[ "$CORE_RUNNING" = 1 ] && grep -qx 'bind:/persistent/old-logs' "$events" || {
+		printf 'rollback did not rebind log protection to the restored YAML\n' >&2
+		exit 1
+	}
 )
 
 # A stopped-core RAM write-back failure keeps the RAM generation intact, so
@@ -233,12 +253,25 @@ done
 	memory_verify_running_mount() { :; }
 	memory_paths_verified() { :; }
 	resume_yaml_runtime() { printf 'resume:%s\n' "$1" >>"$events"; }
+	sync_monitor_instance() { printf 'monitors\n' >>"$events"; }
 	log_error() { printf 'error:%s\n' "$*" >>"$events"; }
-	if orchestrate_core_locked; then
+	# Force Apply removes both monitors before reaching the write-back.
+	eval "$(function_body "$init_file" restart_wrapper_locked)"
+	stop_wrapper_locked() { [ "$*" = '0 restart' ]; }
+	jsonfilter() { cat; }
+	registered=1
+	ubus() {
+		case "$*" in
+			*'service list'*) [ "$registered" = 0 ] || echo registered ;;
+			*'service delete'*) registered=0; printf 'delete\n' >>"$events" ;;
+			*) return 1 ;;
+		esac
+	}
+	if restart_wrapper_locked; then
 		printf 'orchestrator accepted a failed stopped RAM write-back\n' >&2
 		exit 1
 	fi
-	[ "$(cat "$events")" = "$(printf 'service:disable\ncleanup\nservice:stop\nwait\ncopy\nresume:1')" ] || {
+	[ "$(cat "$events")" = "$(printf 'delete\nservice:disable\ncleanup\nservice:stop\nwait\ncopy\nresume:1\nmonitors')" ] || {
 		printf 'orchestrator did not restore service after stopped RAM write-back failure\n' >&2
 		exit 1
 	}

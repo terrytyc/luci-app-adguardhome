@@ -186,7 +186,7 @@ return baseclass.extend({
 					return result;
 				}
 				if (typeof result.error === 'string' && result.error)
-					throw makeError(result.error);
+					throw makeError(_(result.error));
 				if (result.state !== 'pending' && result.state !== 'running')
 					throw makeError(messages.unknown);
 			} else if (lastError == null) {

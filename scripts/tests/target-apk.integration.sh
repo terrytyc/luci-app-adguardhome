@@ -22,6 +22,9 @@ tar -xpzf "$runtime/rootfs.tar.gz" -C "$root"
 mkdir "$root"/{.oldroot,test}
 case "${AGH_SCENARIO:-}" in
 	'') ;;
+	passwall|passwall2)
+		cp "$(dirname -- "$0")/scenarios/passwall.sh" "$root/test/scenario"
+		;;
 	core-package|ram-paths|profile)
 		cp "$(dirname -- "$0")/scenarios/$AGH_SCENARIO.sh" "$root/test/scenario"
 		if [[ $AGH_SCENARIO == profile && ${AGH_PROFILE_PEAKS:-0} == 1 ]]; then
@@ -121,6 +124,10 @@ wait_for luci.adguardhome
 rpc_pid=$(pidof rpcd)
 version=$(cat /usr/share/luci-app-adguardhome/version)
 [ -n "$version" ] && [ -d "/proc/$rpc_pid/fd" ] || fail 'Expected one rpcd'
+view=$(jsonfilter -i /usr/share/luci/menu.d/luci-app-adguardhome.json \
+	-e '@["admin/services/adguardhome/settings"].action.path')
+[ "$view" = "adguardhome/overview_${version//./_}" ] &&
+	[ -s "/www/luci-static/resources/view/$view.js" ] || fail 'Missing versioned settings view'
 echo "ok - target package solver and install hooks loaded release $version"
 if [ -f /test/scenario ]; then
 	. /test/scenario

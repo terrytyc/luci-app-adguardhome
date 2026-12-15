@@ -186,7 +186,8 @@ async function getVersions(scope) {
 	try {
 		const result = await operation.requestActive(callGetVersions, scope);
 		return {
-			core: String(result?.version ?? '').trim() || _('Unknown'),
+			// The localized label already names the field. Keep the version and build suffix.
+			core: String(result?.version ?? '').trim().replace(/^AdGuard Home, version (?=v?\d)/, '') || _('Unknown'),
 			plugin: String(result?.plugin_version ?? '').trim() || _('Unknown'),
 		};
 	} catch (error) {
@@ -369,7 +370,7 @@ function validateMemoryWritebackInterval(_sectionId, value) {
 
 function normalizeSettings(result) {
 	if (typeof result?.error === 'string' && result.error)
-		throw new Error(result.error);
+		throw new Error(_(result.error));
 
 	const workDir = typeof result?.work_dir === 'string'
 		? result.work_dir
@@ -536,7 +537,7 @@ return view.extend({
 			pendingNotice,
 			...(settings ? [] : [ E('div', { class: 'alert-message warning' }, [
 				E('p', {}, _('Settings unavailable. Saving is disabled.')),
-				E('p', {}, [ _(settingsError) ]),
+				E('p', {}, [ settingsError ]),
 				E('button', {
 					class: 'cbi-button cbi-button-action',
 					type: 'button',
@@ -785,7 +786,7 @@ return view.extend({
 					throw uncertainMemoryWritebackError();
 				});
 			if (typeof response?.error === 'string' && response.error)
-				throw new Error(response.error);
+				throw new Error(_(response.error));
 			if (response?.accepted === false)
 				throw new Error(_('The server did not accept the memory write-back job.'));
 			if (response?.accepted !== true || typeof response.token !== 'string' || !/^[0-9a-f]{32}$/.test(response.token))
@@ -798,10 +799,10 @@ return view.extend({
 			}, uncertainMemoryWritebackError);
 			if (result?.indeterminate === true)
 				throw uncertainMemoryWritebackError(typeof result?.error === 'string' && result.error
-					? result.error : undefined);
+					? _(result.error) : undefined);
 			if (result?.ok !== true)
 				throw new Error(typeof result?.error === 'string' && result.error
-					? result.error : _('The server rejected the memory write-back.'));
+					? _(result.error) : _('The server rejected the memory write-back.'));
 			operation.success(_('Memory data written back.'), operationTicket);
 		} catch (error) {
 			if (operation.isPageInactiveError(error) || !operation.isPageActive(scope))
@@ -841,7 +842,7 @@ return view.extend({
 		try {
 			info = await operation.requestActive(callGetCredentials, scope);
 			if (typeof info?.error === 'string' && info.error)
-				throw new Error(info.error);
+				throw new Error(_(info.error));
 			if (info?.available !== true || typeof info.username !== 'string' ||
 			    !USERNAME_RE.test(info.username) ||
 			    typeof info.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(info.sha256))
@@ -1123,7 +1124,7 @@ return view.extend({
 			const result = await waitForSettingsUpdate(response.token, scope);
 			if (result?.indeterminate === true)
 				throw uncertainSettingsUpdateError(typeof result?.error === 'string' && result.error
-					? result.error
+					? _(result.error)
 					: _('The settings update outcome is unknown. Reload this page before applying settings again.'));
 			if (result?.ok === true &&
 			    (typeof result.revision !== 'string' ||
@@ -1133,7 +1134,7 @@ return view.extend({
 				);
 			if (result?.ok !== true)
 				throw new Error(typeof result?.error === 'string' && result.error
-					? result.error
+					? _(result.error)
 					: _('The server rejected the settings update.'));
 
 			let committed = null;

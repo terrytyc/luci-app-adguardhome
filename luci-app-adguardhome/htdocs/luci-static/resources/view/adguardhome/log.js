@@ -37,9 +37,10 @@ function errorMessage(error) {
 }
 
 function sourceErrorMessage(source, error) {
+	const reason = _(errorMessage(error));
 	return source === 'plugin'
-		? _('Unable to read the plugin runtime log: %s').format(errorMessage(error))
-		: _('Unable to read the AdGuard Home core log: %s').format(errorMessage(error));
+		? _('Unable to read the plugin runtime log: %s').format(reason)
+		: _('Unable to read the AdGuard Home core log: %s').format(reason);
 }
 
 async function fetchLogs(lines, scope) {

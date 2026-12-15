@@ -97,6 +97,10 @@ for mode in standalone batch; do
 done
 "$coordinator" memory_writeback || fail 'Live write-back after core reinstall'
 "$coordinator" stop || fail 'Manual stop'
+require_success luci-app-adguardhome
+if /etc/init.d/adguardhome running || [ -e "$ram" ] || uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner'; then
+	fail 'Plugin reinstall overrode a manual stop'
+fi
 require_success adguardhome
 if /etc/init.d/adguardhome running || [ -e "$ram" ]; then
 	fail 'Official post-upgrade overrode a manual stop'

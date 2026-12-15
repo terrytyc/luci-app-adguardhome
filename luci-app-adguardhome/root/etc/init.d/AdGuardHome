@@ -244,7 +244,7 @@ run_locked() (
 # per transaction. It can own the descriptor directly until that process
 # exits. All other callers go through the isolating wrapper above.
 run_locked_body() {
-	local lock_fd="" candidate
+	local lock_fd="" candidate command_rc PW_DNS_OLD="" PW_DNS_NEW=""
 	[ -d "${INTEGRATION_LOCK%/*}" ] || mkdir -p "${INTEGRATION_LOCK%/*}" || exit 1
 	# Pick an unused descriptor instead of clobbering a read-only staged YAML or
 	# the update lock inherited by an asynchronous worker.  The descriptor is
@@ -270,6 +270,9 @@ run_locked_body() {
 			[ -L /proc/self/fd/185 ] || monitor_timer_open || true ;;
 	esac
 	"$@"
+	command_rc=$?
+	[ -z "$PW_DNS_OLD$PW_DNS_NEW" ] || notify_passwall
+	return "$command_rc"
 }
 
 close_integration_lock_descriptor() {
@@ -291,7 +294,7 @@ close_integration_lock_descriptor() {
 # an RPC worker cancellation reaches the rollback trap instead of killing an
 # untrapped parent while an orphaned locking subshell continues the commit.
 run_yaml_locked() {
-	local lock_fd="" candidate command_rc
+	local lock_fd="" candidate command_rc PW_DNS_OLD="" PW_DNS_NEW=""
 	mkdir -p "${INTEGRATION_LOCK%/*}" || return 1
 	for candidate in 199 198 197 196 195 194 193 192; do
 		[ ! -e "/proc/self/fd/${candidate}" ] || continue
@@ -313,6 +316,7 @@ run_yaml_locked() {
 	"$@"
 	command_rc=$?
 	finalize_yaml_update_process
+	[ -z "$PW_DNS_OLD$PW_DNS_NEW" ] || notify_passwall
 	if ! close_integration_lock_descriptor "$lock_fd"; then
 		[ "$command_rc" -ne 0 ] || command_rc=1
 	fi
@@ -3876,8 +3880,99 @@ settings_current_revision() {
 		"$memory_writeback_interval"
 }
 
+# PassWall briefly hides ordinary servers in UCI while it rebuilds dnsmasq.
+# A missing server during this window is not a request to repair or take over.
+passwall_dns_idle() {
+	local lock wait=20
+	case "${action:-}" in monitor|reconcile|network_ready) wait=0 ;; esac
+	for lock in /var/lock/passwall.lock /var/lock/passwall2.lock; do
+		[ -f "$lock" ] || continue
+		/usr/bin/flock -s -w "$wait" 9 9<"$lock" || return 1
+	done
+	return 0
+}
+
+# In shared mode PassWall deliberately restores the saved server list after
+# starting dnsmasq without it. Only its default instance fragment is relevant.
+# A standalone PassWall listener or a domain-only rule is not a takeover.
+passwall_shared_dns() {
+	local section="${DNSMASQ_SECTION:-}" line server rules exclusive fragment path pw
+	case "$section" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac
+	[ -x /etc/init.d/passwall ] || [ -x /etc/init.d/passwall2 ] || return 1
+	config_get PW_CONF_DIR "$section" confdir "/tmp/dnsmasq.$section.d"
+	PW_SHARED=""
+	for pw in passwall passwall2; do
+		fragment="${PW_CONF_DIR%%,*}/dnsmasq-$pw.conf"
+		[ -x "/etc/init.d/$pw" ] && [ -f "$fragment" ] && [ ! -L "$fragment" ] || continue
+		case "$pw" in
+			passwall) path=default/dnsmasq.d ;;
+			passwall2) path=acl_default_dnsmasq.d ;;
+		esac
+		server=0 rules=0 exclusive=0
+		while IFS= read -r line || [ -n "$line" ]; do
+			case "$line" in
+				"conf-dir=/tmp/etc/$pw/acl/$path") rules=1 ;;
+				no-resolv) exclusive=1 ;;
+				server=|server=/*) ;;
+				server=*) server=1 ;;
+			esac
+		done <"$fragment"
+		[ "$rules$server$exclusive" = 111 ] || continue
+		[ -z "$PW_SHARED" ] || return 2
+		PW_SHARED="$pw"
+	done
+	[ -n "$PW_SHARED" ]
+}
+
+# Check the generated file, not the saved UCI list restored by PassWall.
+# Never interpret an unreadable or unrelated file as a clean runtime.
+dnsmasq_generated_matches() {
+	local generated="/var/etc/dnsmasq.conf.$DNSMASQ_SECTION"
+	[ -f "$generated" ] && [ ! -L "$generated" ] || return 2
+	[ -z "$PW_SHARED" ] || [ -s "/tmp/etc/$PW_SHARED/var" ] || return 2
+	awk -v dir="$PW_CONF_DIR" -v shared="$PW_SHARED" -v server="server=127.0.0.1#$1" '
+		$0 == "conf-dir=" dir { included=1 }
+		$0 == server { present=1 }
+		END { exit (!included ? 2 : (shared != "" ? present + 0 : !present)) }
+	' "$generated"
+}
+
+# Use a private DHCP view for a compulsory restart (crash, rollback or
+# existing duplicate). Never commit PassWall's temporary view to /etc.
+restart_shared_dnsmasq() (
+	local upstream="$1" dns_private_dir
+	umask 077
+	dns_private_dir="$(mktemp -d /tmp/agh-dns-XXXXXX)" || exit 1
+	trap 'rm -rf "$dns_private_dir"' EXIT
+	uci_guard_no_delta dhcp &&
+		cp "$UCI_CONFIG_DIRECTORY/dhcp" "$dns_private_dir/dhcp" &&
+		ln -s "$UCI_CONFIG_DIRECTORY/system" "$dns_private_dir/system" &&
+		ln -s "$UCI_CONFIG_DIRECTORY/network" "$dns_private_dir/network" &&
+		dns_uci del_list "$DNSMASQ_UCI.server=$upstream" &&
+		uci_guard_no_delta dhcp &&
+		UCI_CONFIG_DIR="$dns_private_dir" /etc/init.d/dnsmasq restart >/dev/null 2>&1
+)
+
+# Coalesce withdrawal and reapplication under one lock. Check the cached
+# endpoint even after a same-port restart to heal previously missed updates.
+notify_passwall() {
+	[ "${WRAPPER_BOOT:-0}:${WRAPPER_SHUTDOWN:-0}" = 0:0 ] || return 0
+	[ -s /tmp/etc/passwall/var ] || [ -s /tmp/etc/passwall2/var ] || return 0
+	# Close inherited procd, integration and RPC locks in a fresh shell.
+	# shellcheck disable=SC2016
+	/usr/bin/setsid /bin/sh -c '
+		for path in /proc/self/fd/[0-9]*; do
+			fd="${path##*/}"
+			case "$fd" in 0|1|2) continue ;; *[!0-9]*) exit 125 ;; esac
+			eval "exec ${fd}>&-" || exit 125
+		done
+		exec /bin/sh /usr/share/luci-app-adguardhome/passwall.sh "$@"
+	' AGHPassWall "$PW_DNS_OLD" "$PW_DNS_NEW" </dev/null >/dev/null 2>&1 &
+}
+
 reload_service_if_present() {
 	local service="$1" action="$2" previous="" services pid
+	local managed="" withdrawn="${3:-}" PW_CONF_DIR PW_SHARED
 	[ "${RELOAD_SERVICES:-1}" = 0 ] && return 0
 	# Never discard the disabled ownership record until the runtime
 	# rules have actually been reloaded. A missing script cannot do so.
@@ -3896,8 +3991,31 @@ reload_service_if_present() {
 			'{}'|*'"dnsmasq"'*) ;;
 			*) return 1 ;;
 		esac
+		if passwall_shared_dns; then
+			managed="$(uci -q get "$DNSMASQ_UCI.$DNSMASQ_OWNER_OPTION")" || managed=""
+			if [ -n "$managed" ]; then
+				[ "$managed" = "$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.$MANAGED_DNSMASQ_OWNER")" ] || return 1
+				managed="$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.$MANAGED_DNSMASQ_UPSTREAM")" &&
+					is_valid_port "$managed" || return 1
+			fi
+			# Do not restart a healthy shared frontend just to change the
+			# saved server that PassWall intentionally hides on both legs.
+			if [ -n "$previous" ] && [ -n "${managed:-$withdrawn}" ] &&
+			   dnsmasq_generated_matches "${managed:-$withdrawn}" &&
+			   dnsmasq_frontend_listening; then
+				return 0
+			fi
+		elif [ "$?" = 2 ]; then
+			log_error "Multiple PassWall default DNS configurations on the same dnsmasq instance"
+			return 1
+		fi
 	fi
-	"$service" "$action" >/dev/null 2>&1 || return 1
+	if [ -n "$managed" ]; then
+		restart_shared_dnsmasq "127.0.0.1#$managed" &&
+			dnsmasq_generated_matches "$managed" || return 1
+	else
+		"$service" "$action" >/dev/null 2>&1 || return 1
+	fi
 	for pid in $previous; do
 		case "$pid" in ''|*[!0-9]*) return 1 ;; esac
 		[ ! -d "/proc/$pid" ] || {
@@ -3997,7 +4115,7 @@ remember_first_dnsmasq() {
 }
 
 dnsmasq_instances_absent() {
-	local services
+	local services pid arg config
 	uci -q export dhcp >/dev/null 2>&1 || return 1
 	services="$(ubus -t 2 -S call service list '{"name":"dnsmasq"}' 2>/dev/null)" || return 1
 	case "$services" in
@@ -4005,7 +4123,24 @@ dnsmasq_instances_absent() {
 		*) return 1 ;;
 	esac
 	case "$services" in *'"running":true'*) return 1 ;; esac
-	! pidof dnsmasq >/dev/null 2>&1
+	# procd can be empty while an old system resolver is still exiting.
+	# Other DNS listeners may use the same binary with a private config.
+	for pid in $(pidof dnsmasq 2>/dev/null); do
+		[ -d "/proc/$pid" ] || continue
+		config=""
+		while IFS= read -r -d '' arg; do
+			case "$arg" in
+				-C|--conf-file) IFS= read -r -d '' config || return 1 ;;
+				--conf-file=*) config="${arg#*=}" ;;
+				-C?*) config="${arg#-C}" ;;
+			esac
+		done <"/proc/$pid/cmdline" || return 1
+		case "$config" in
+			/tmp/etc/passwall/acl/*|/tmp/etc/passwall2/acl/*|/dev/null) ;;
+			*) return 1 ;;
+		esac
+	done
+	return 0
 }
 
 load_dnsmasq_section() {
@@ -4291,6 +4426,7 @@ clear_managed_dnsmasq_upstream() {
 	fi
 	managed_port="$(uci -q get "${section}.${MANAGED_DNSMASQ_UPSTREAM}")" || managed_port=""
 	[ -n "$managed_port" ] || return 0
+	passwall_dns_idle || return 1
 	is_valid_port "$managed_port" || {
 		log_error "Invalid managed dnsmasq upstream port '${managed_port}'"
 		return 1
@@ -4360,7 +4496,7 @@ clear_managed_dnsmasq_upstream() {
 			"$previous_value" || return 1
 	fi
 	if [ "$DNSMASQ_RELOAD" != skip ]; then
-		if ! reload_service_if_present /etc/init.d/dnsmasq restart ||
+		if ! reload_service_if_present /etc/init.d/dnsmasq restart "$managed_port" ||
 		   { [ "$DNSMASQ_RELOAD" = verify ] && ! wait_for_dnsmasq_frontend "$DNSMASQ_CHECK_SECTION"; }; then
 			# Keep the durable marker and the live core. If this was a
 			# working, owned route, put it back only on unchanged inputs.
@@ -4376,6 +4512,11 @@ clear_managed_dnsmasq_upstream() {
 		fi
 	fi
 	dns_revision_matches dhcp "$dhcp_revision" || return 1
+	# A separate interception listener can remain up while port 53 is down.
+	if [ -n "$owner" ]; then
+		[ -n "${PW_DNS_OLD:-}" ] || PW_DNS_OLD="$managed_port"
+		PW_DNS_NEW=""
+	fi
 	if [ -n "$defer_marker" ]; then
 		[ "$DNSMASQ_RELOAD" != verify ] || dnsmasq_record dnsmasq-restored \
 			"$plugin_revision $dhcp_revision $DNSMASQ_CHECK_SECTION"
@@ -4409,6 +4550,7 @@ write_dnsmasq_upstream() {
 set_dnsmasq_upstream() {
 	local upstream="127.0.0.1#${dns_port}" previous_present=0 previous_value=""
 	local plugin_revision dhcp_revision owner
+	passwall_dns_idle || return 1
 	dhcp_revision="$(dns_config_revision dhcp)" || return 1
 	plugin_revision="$(dns_config_revision "$PLUGIN_CONFIG")" || return 1
 	load_dnsmasq_section || return 1
@@ -4438,6 +4580,7 @@ set_dnsmasq_upstream() {
 		clear_managed_dnsmasq_upstream || true
 		return 1
 	fi
+	PW_DNS_NEW="$dns_port"
 }
 
 inspect_active_server() {
@@ -4449,12 +4592,28 @@ inspect_active_server() {
 	fi
 }
 
+# Limit automatic repairs separately for crashes and duplicate defaults.
+dnsmasq_retry_allowed() {
+	local name="$1" owner="$2" now previous since attempts next
+	local record="$NORMALIZER_RUNTIME_DIR/$name"
+	now="$(monotonic_seconds)" || return 1
+	if bounded_private_file "$record" && read -r previous since attempts next <"$record" &&
+	   [ "$previous" = "$owner" ] && [ "$since" -ge 0 ] 2>/dev/null &&
+	   [ "$now" -lt "$((since + 3600))" ]; then
+		[ "$attempts" -lt 3 ] && [ "$now" -ge "$next" ] || return 1
+	else
+		since="$now" attempts=0
+	fi
+	attempts=$((attempts + 1))
+	next=$((now + 60 * attempts))
+	dnsmasq_record "$name" "$owner $since $attempts $next"
+}
+
 # A stopped procd service has no instance. An instance awaiting procd's own
 # retry retains its respawn policy. Only the exhausted, failed registration
 # can be restarted here, after rechecking the exact committed owner and port.
 dnsmasq_recover_registered() {
-	local owner="$1" services selector state now previous since attempts next revision
-	local record="$NORMALIZER_RUNTIME_DIR/dnsmasq-retries"
+	local owner="$1" services selector state revision
 	services="$(ubus -t 2 -S call service list '{"name":"dnsmasq"}' 2>/dev/null)" || return 1
 	case "$services" in
 		*'"running":false'*) ;;
@@ -4477,18 +4636,7 @@ dnsmasq_recover_registered() {
 		[ "$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.$MANAGED_DNSMASQ_UPSTREAM")" = "$dns_port" ] &&
 		revision="$(dns_config_revision dhcp)" &&
 		[ "$(uci -q get "$DNSMASQ_UCI.$DNSMASQ_OWNER_OPTION")" = "$owner" ] || return 1
-	now="$(monotonic_seconds)" || return 1
-	attempts=0
-	if bounded_private_file "$record" && read -r previous since attempts next <"$record" &&
-	   [ "$previous" = "$owner" ] && [ "$since" -ge 0 ] 2>/dev/null &&
-	   [ "$now" -lt "$((since + 3600))" ]; then
-		[ "$attempts" -lt 3 ] && [ "$now" -ge "$next" ] || return 1
-	else
-		since="$now" attempts=0
-	fi
-	attempts=$((attempts + 1))
-	next=$((now + 60 * attempts))
-	dnsmasq_record dnsmasq-retries "$owner $since $attempts $next" &&
+	passwall_dns_idle && dnsmasq_retry_allowed dnsmasq-retries "$owner" &&
 		dns_revision_matches dhcp "$revision" &&
 		[ "$(ubus -t 2 -S call service list '{"name":"dnsmasq"}' 2>/dev/null)" = "$services" ] &&
 		reload_service_if_present /etc/init.d/dnsmasq restart &&
@@ -4514,10 +4662,24 @@ dnsmasq_integration_matches() (
 	[ "$noresolv" = 1 ] || return 1
 	dnsmasq_server_foreach "$DNSMASQ_SECTION" inspect_active_server || return 1
 	[ "$EXPECTED_UPSTREAM_COUNT" = 1 ] && [ "$UNEXPECTED_GENERIC_SERVER" = 0 ] || exit 1
-	# Only a writer holding the integration lock may repair a crash.
-	# Distinguish a failed repair from a request to change the configuration.
+	# A failed crash repair must not be retried by the takeover path.
 	if [ "${DNSMASQ_MONITOR:-0}" = 1 ]; then
 		dnsmasq_recover_registered "$owner" || exit 3
+	fi
+	# Detect both a duplicate after an external restart and a missing default
+	# if PassWall removed its fragment but failed to restore dnsmasq.
+	local PW_CONF_DIR="" PW_SHARED=""
+	passwall_shared_dns || [ "$?" = 1 ] || exit 3
+	if [ -n "$PW_CONF_DIR" ]; then
+		dnsmasq_generated_matches "$dns_port" || {
+			[ "$?" = 1 ] && [ "${DNSMASQ_MONITOR:-0}" = 1 ] && [ -n "$owner" ] &&
+				uci_guard_no_delta "$PLUGIN_CONFIG" && uci_guard_no_delta dhcp &&
+				dnsmasq_frontend_listening && passwall_dns_idle &&
+				dnsmasq_retry_allowed dnsmasq-shared-retries "$owner" &&
+				reload_service_if_present /etc/init.d/dnsmasq restart &&
+				wait_for_dnsmasq_frontend && dnsmasq_generated_matches "$dns_port" || exit 3
+			rm -f "$NORMALIZER_RUNTIME_DIR/dnsmasq-shared-retries"
+		}
 	fi
 	[ "${DNSMASQ_REQUIRE_LISTENER:-0}" != 1 ] || dnsmasq_frontend_listening
 )
@@ -5078,8 +5240,15 @@ official_owns_ipv4_reachable_socket() {
 
 dns_port_listening() {
 	local OFFICIAL_SOCKET_PIDS="${OFFICIAL_SOCKET_PIDS:-}" OFFICIAL_LISTENERS="${OFFICIAL_LISTENERS:-}"
-	local OFFICIAL_SOCKET_INODES OFFICIAL_LOOPBACK
+	local OFFICIAL_SOCKET_INODES OFFICIAL_LOOPBACK pid stat
 	[ "${OFFICIAL_SOCKET_SNAPSHOT_READY:-0}" = 1 ] || official_socket_snapshot || return 1
+	# A stopped process still owns both sockets. Keep treating it as a live
+	# writer for storage safety, but do not forward DNS to it.
+	for pid in $OFFICIAL_SOCKET_PIDS; do
+		if IFS= read -r stat 2>/dev/null <"/proc/$pid/stat"; then
+			case "${stat##*) }" in [Tt]' '*) return 1 ;; esac
+		fi
+	done
 	official_memory_data_mount_visible || return 1
 	if [ "$redirect_mode" = dnsmasq-upstream ]; then
 		# dnsmasq is configured with 127.0.0.1#port.  Require both UDP and
@@ -5284,7 +5453,8 @@ resume_yaml_runtime() {
 }
 
 rollback_yaml_update() {
-	local backup="$1" was_running="$2"
+	# Inspect the restored YAML at startup, never the rejected candidate's path.
+	local backup="$1" was_running="$2" QUERYLOG_START_PATH=""
 	# Do not stop a listener still referenced by DNS, or replace a configuration
 	# whose current bytes cannot be attributed to this transaction.
 	[ -f "$backup" ] && [ ! -L "$backup" ] &&
@@ -6209,7 +6379,11 @@ querylog_reconcile_writer() (
 		load_dnsmasq_section && dnsmasq_frontend_listening || exit 1
 	fi
 	log_error "Re-establishing query log protection after the core was replaced"
-	orchestrate_core_locked && querylog_writer_current
+	# This subshell cannot return DNS changes to the outer transaction.
+	local PW_DNS_OLD="" PW_DNS_NEW="" rc=0
+	orchestrate_core_locked && querylog_writer_current || rc=$?
+	[ -z "$PW_DNS_OLD$PW_DNS_NEW" ] || notify_passwall
+	exit "$rc"
 )
 
 querylog_reserve_slot() {
@@ -6946,8 +7120,9 @@ orchestrate_core_locked() {
 		   memory_resume_checkpoint; then
 			log_error "Verified stopped RAM checkpoint from package upgrade"
 		elif ! memory_copy_stopped_data_locked; then
-			resume_yaml_runtime 1 >/dev/null 2>&1 ||
-				log_error "Unable to restore AdGuard Home after RAM write-back failure"
+			# Force Apply may already have removed both procd monitors.
+			resume_yaml_runtime 1 >/dev/null 2>&1 && sync_monitor_instance ||
+				log_error "Unable to restore AdGuard Home and its monitors after RAM write-back failure"
 			return 1
 		fi
 	fi
@@ -7248,11 +7423,18 @@ apk_commit() {
 	if [ "$phase" = pre-commit ]; then
 		# This volatile snapshot is replaced on every transaction, including
 		# after interruption. Never hold a lock across an APK transaction.
-		if [ "$operation" = remove ] || [ "$operation" = core ]; then
+		if [ "$operation" = remove ] || [ "$operation" = core ] || [ "$operation" = plugin ]; then
 			case "$transaction" in ''|0*|*[!0-9]*) return 1 ;; esac
 			coordinator_present || present=$?
 			[ "$present" -le 1 ] || return 1
-			if [ "$operation" = core ]; then
+			if [ "$operation" = plugin ]; then
+				# default_postinst starts the coordinator even for a reinstall.
+				# Keep a deliberate runtime stop distinct from disabling boot.
+				if [ "$present" = 1 ] && installation_complete &&
+				   [ "$(uci -q get adguardhome.config.enabled)" = 1 ]; then
+					official_running || { [ "$?" = 1 ] || return 1; resume="stopped:$transaction"; }
+				fi
+			elif [ "$operation" = core ]; then
 				# The official post-upgrade will start a *disk* writer before
 				# the post-commit hook can inspect the new package. Finish any
 				# RAM generation now, while APK can still abort replacement.
@@ -7340,8 +7522,8 @@ apk_commit() {
 		if { [ "$operation" = remove ] || [ "$operation" = core ]; } &&
 		   [ "$resume" = "restore:$transaction" ]; then
 			changed=1
-		elif [ "$operation" = core ] && [ "$resume" = "stopped:$transaction" ] &&
-		     [ "$changed" = 1 ]; then
+		elif [ "$resume" = "stopped:$transaction" ] &&
+		     { [ "$operation" = plugin ] || { [ "$operation" = core ] && [ "$changed" = 1 ]; }; }; then
 			changed=stopped
 		fi
 	fi

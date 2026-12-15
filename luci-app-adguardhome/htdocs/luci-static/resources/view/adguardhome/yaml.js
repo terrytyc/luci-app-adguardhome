@@ -50,7 +50,7 @@ function normalizeYaml(result) {
 	// The backend never returns an empty file. Do not turn a missing body
 	// into an empty but writable editor, especially on a post-save read.
 	if (typeof result?.error === 'string' && result.error)
-		throw new Error(result.error);
+		throw new Error(_(result.error));
 	if (typeof result?.content !== 'string' || !result.content ||
 	    typeof result.sha256 !== 'string' || !/^[0-9a-f]{64}$/.test(result.sha256))
 		throw new Error(_('The YAML configuration is unavailable.'));
@@ -873,7 +873,7 @@ return view.extend({
 			if (!operation.isPageActive(scope))
 				return;
 			if (typeof template?.error === 'string' && template.error)
-				throw new Error(template.error);
+				throw new Error(_(template.error));
 			if (typeof template?.content !== 'string' || !template.content)
 				throw new Error(_('The packaged YAML template is unavailable.'));
 

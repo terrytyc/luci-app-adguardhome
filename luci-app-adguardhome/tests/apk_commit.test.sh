@@ -96,9 +96,9 @@ assert_events() {
 	check_operation remove apk --repositories-file /test/list --sync=no del other luci-app-adguardhome@local
 	check_operation none apk del luci-i18n-adguardhome-zh-cn
 	check_operation none apk del --simulate luci-app-adguardhome
-	check_operation none apk fix luci-app-adguardhome
-	check_operation none apk add del luci-app-adguardhome
-	check_operation none apk --repository del add luci-app-adguardhome
+	check_operation plugin apk fix luci-app-adguardhome
+	check_operation plugin apk add del luci-app-adguardhome
+	check_operation plugin apk --repository del add luci-app-adguardhome
 	check_operation core apk fix --reinstall adguardhome
 	check_operation core apk fix --reinstall --depends luci-app-adguardhome
 	check_operation core apk fix -rd luci-i18n-adguardhome-zh-cn
@@ -110,8 +110,10 @@ assert_events() {
 	check_operation core apk upgrade 'adguardhome>=0.107.76-r1'
 	check_operation core apk add /tmp/adguardhome-1.0.1-r2.apk
 	check_operation core apk add ./adguardhome.apk
-	check_operation none apk add /tmp/luci-app-adguardhome-3.8.0.apk
-	check_operation none apk upgrade luci-app-adguardhome luci-i18n-adguardhome-zh-cn
+	check_operation plugin apk add /tmp/luci-app-adguardhome-3.8.0.apk
+	check_operation plugin apk upgrade luci-app-adguardhome luci-i18n-adguardhome-zh-cn
+	check_operation plugin apk add 'luci-app-adguardhome@custom=3.8.2'
+	check_operation core apk add luci-app-adguardhome adguardhome
 	check_operation none apk upgrade --repository adguardhome other
 	check_operation none apk add --virtual adguardhome unrelated
 	check_operation none apk upgrade adguardhome-helper

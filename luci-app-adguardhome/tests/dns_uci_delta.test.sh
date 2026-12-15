@@ -356,7 +356,10 @@ fi
 		for value in $loaded_servers; do "$3" "$value"; done
 	}
 	reload_service_if_present() {
-		[ "$*" = '/etc/init.d/dnsmasq restart' ] || return 1
+		case "$restart_calls:$*" in
+			'0:/etc/init.d/dnsmasq restart'|'1:/etc/init.d/dnsmasq restart 53335') ;;
+			*) return 1 ;;
+		esac
 		restart_calls=$((restart_calls + 1))
 		[ "$restart_calls" -gt 1 ]
 	}

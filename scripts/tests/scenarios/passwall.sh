@@ -1,0 +1,289 @@
+#!/bin/sh
+# SPDX-License-Identifier: Apache-2.0
+# Sourced inside target-apk's private OpenWrt root. Simulate both PassWall
+# resolver layouts, including the discrepancy between UCI and runtime.
+coordinator=/etc/init.d/AdGuardHome
+app=$AGH_SCENARIO
+pw=/tmp/etc/$app
+case "$app" in
+	passwall) ram=1; rules="$pw/acl/default/dnsmasq.d" ;;
+	passwall2) ram=0; rules="$pw/acl/acl_default_dnsmasq.d" ;;
+	*) fail 'Unknown PassWall scenario' ;;
+esac
+direct=127.0.0.1#53335
+isp=127.0.0.3#53
+
+# Synthetic Xray (:15353), AGH upstream (:15453) and ISP (127.0.0.3:53).
+# Query logs catch duplicate requests even if the right answer wins.
+resolver() {
+	local port="$1" host=127.0.0.1
+	shift
+	[ "$port" != 53 ] || host="${isp%#*}"
+	dnsmasq -d -C /dev/null --no-hosts --no-resolv --cache-size=0 --listen-address="$host" \
+		--bind-interfaces --port="$port" --log-queries=extra "$@" >"/tmp/$port.log" 2>&1 &
+}
+resolver 15453 --address=/example.org/192.0.2.9
+resolver 53 --address=/example.org/192.0.2.10
+echo "nameserver ${isp%#*}" >/tmp/resolv.conf.d/resolv.conf.auto
+echo 'server=/direct.example.org/127.0.0.1#53335' >/tmp/direct.conf
+resolver 15353 --address=/proxy.example.org/198.18.0.9 --servers-file=/tmp/direct.conf
+echo $! >/tmp/xray.pid
+sed -i '/^  upstream_dns:$/,/^  upstream_dns_file:/c\
+  upstream_dns:\
+    - 127.0.0.1:15453\
+  upstream_dns_file: ""' /etc/AdGuardHome/AdGuardHome.yaml
+uci set 'dhcp.@dnsmasq[0].allservers=1'
+uci set 'dhcp.@dnsmasq[0].cachesize=0'
+uci set 'dhcp.@dnsmasq[0].rebind_protection=0'
+uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
+uci commit dhcp
+uci set adguardhome.config.enabled=1
+uci set adguardhome.luci.run_from_memory="$ram"
+uci set adguardhome.luci.redirect=dnsmasq-upstream
+uci commit adguardhome
+"$coordinator" start || fail 'Initial AGH start'
+check_storage_mode "$ram" || fail "Unexpected storage mode for $app"
+conf=$(echo /var/etc/dnsmasq.conf.*)
+dir=$(sed -n 's/^conf-dir=//p' "$conf" | head -1)
+[ -d "$dir" ] || fail 'No dnsmasq conf-dir'
+mkdir -p "$rules"
+uci add_list "dhcp.@dnsmasq[0].addnmount=$rules"
+uci commit dhcp
+cat >"/etc/config/$app" <<'EOF'
+config global
+	option enabled '1'
+	option dns_redirect '0'
+EOF
+if [ "$app" = passwall ]; then
+	uci set 'passwall.@global[0].dns_mode=xray'
+	uci set 'passwall.@global[0].dns_shunt=dnsmasq'
+	uci commit passwall
+fi
+cat >"$dir/dnsmasq-$app.conf" <<EOF
+conf-dir=$rules
+server=127.0.0.1#15353
+all-servers
+no-resolv
+EOF
+# In shared mode PassWall removes the default server while regenerating
+# dnsmasq.conf, then restores UCI without regenerating the file again.
+cat >"/etc/init.d/$app" <<'SCRIPT'
+#!/bin/sh
+set -eu
+case "$1" in start|restart|reload) ;; *) exit 1;; esac
+exec 9>"/var/lock/${0##*/}.lock"
+/usr/bin/flock -xn 9 || exit 0
+echo "$1" >>/tmp/pw.calls
+pw=/tmp/etc/${0##*/}
+saved=$(uci -q get 'dhcp.@dnsmasq[0].server' || :)
+dns=${saved:-$(awk '/^nameserver / {print $2 "#53"; exit}' /tmp/resolv.conf.d/resolv.conf.auto)}
+[ -n "$dns" ] || exit 1
+echo "server=/direct.example.org/$dns" >/tmp/direct.conf
+kill -HUP "$(cat /tmp/xray.pid)"
+if [ "$(uci get "${0##*/}.@global[0].dns_redirect")" = 0 ]; then
+	uci -q delete 'dhcp.@dnsmasq[0].server' || :
+	uci commit dhcp
+	/etc/init.d/dnsmasq restart
+	if [ -n "$saved" ]; then
+		uci add_list "dhcp.@dnsmasq[0].server=$saved"
+		uci commit dhcp
+	fi
+fi
+case "${0##*/}" in
+	passwall) printf "ENABLED_DEFAULT_ACL='1'\nLOCAL_DNS='%s'\nDEFAULT_DNS='%s'\n" "$dns" "$dns" ;;
+	passwall2) printf 'ENABLED_DEFAULT_ACL="1"\nDIRECT_DNS="%s"\nDEFAULT_DNS="%s"\n' "$dns" "$dns" ;;
+esac >"$pw/var.new"
+mv "$pw/var.new" "$pw/var"
+SCRIPT
+chmod +x "/etc/init.d/$app"
+
+check_answer() {
+	local domain="$1" listener="$2" expected="$3" attempt answer
+	# procd can accept a restart just before the new dnsmasq binds.
+	for attempt in 1 2 3; do
+		if answer=$(nslookup -type=A "$domain." "$listener" 2>/dev/null); then
+			printf '%s\n' "$answer" | grep -F "$expected" >/dev/null
+			return
+		fi
+		sleep 1
+	done
+	return 1
+}
+
+check_route() {
+	local phase="$1" target="$2" listener="${3:-127.0.0.1}" address=192.0.2.9 n=24
+	while ! grep -Fq "$target" "$pw/var"; do
+		n=$((n - 1))
+		[ "$n" -gt 0 ] || fail "Stale direct DNS after $phase"
+		sleep 1
+	done
+	[ "$target" != "$isp" ] || address=192.0.2.10
+	if [ "${4:-}" = manual-stop ]; then
+		[ -z "$(dns_supervisor)" ] || fail "Manually stopped dnsmasq was started after $phase"
+	elif [ "$listener" != 127.0.0.1 ]; then
+		if [ "$target" = "$direct" ]; then
+			grep -Fqx "server=$direct" "$conf" || fail "Missing system upstream after $phase"
+		elif grep -q '^server=127' "$conf"; then
+			fail "Stale system upstream after $phase"
+		fi
+		check_answer "$phase.system.example.org" 127.0.0.1 "$address" || fail "Lost system DNS after $phase"
+	elif grep -q '^server=127' "$conf"; then
+		fail "Unexpected default server after $phase"
+	fi
+	check_answer "$phase.proxy.example.org" "$listener" 198.18.0.9 ||
+		fail "FakeDNS probe failed after $phase"
+	check_answer "$phase.direct.example.org" "$listener" "$address" ||
+		fail "Direct DNS probe failed after $phase"
+	if grep -Fq "$phase.proxy.example.org" /tmp/15453.log /tmp/53.log; then
+		fail "Proxy query leaked after $phase"
+	fi
+	echo "ok - $phase: proxy via Xray only, direct via $target"
+}
+
+dns_supervisor() {
+	ubus -S call service list '{"name":"dnsmasq"}' | jsonfilter -e '@.dnsmasq.instances[*].pid'
+}
+
+# Simulate a dead core after procd has exhausted its respawn attempts.
+check_core_loss() {
+	local prefix="${1:-}" listener="${2:-127.0.0.1}"
+	/etc/init.d/adguardhome stop
+	sleep 1
+	"$coordinator" reconcile || fail 'Dead core reconciliation'
+	check_route "${prefix}crashed" "$isp" "$listener"
+	"$coordinator" restart || fail 'Restore after lost core'
+	check_route "${prefix}recovered" "$direct" "$listener"
+}
+
+"/etc/init.d/$app" start
+sleep 1
+check_route initial "$direct"
+frontend=$(dns_supervisor)
+
+# PassWall holds this lock while its startup code hides the saved server.
+# The AGH monitor must defer without rewriting the temporary UCI view.
+(
+	exec 9>"/var/lock/$app.lock"
+	/usr/bin/flock -x 9
+	[ "$(uci get 'dhcp.@dnsmasq[0].server')" = "$direct" ] || fail 'Missing saved upstream'
+	uci delete 'dhcp.@dnsmasq[0].server'
+	uci commit dhcp
+	state=$(sha256sum /etc/config/dhcp /etc/config/adguardhome)
+	core=$(ubus -S call service list '{"name":"adguardhome"}' | jsonfilter -e '@.adguardhome.instances.adguardhome.pid')
+	if "$coordinator" reconcile 9>&-; then fail 'Reconciled during PassWall restart'; fi
+	[ "$state" = "$(sha256sum /etc/config/dhcp /etc/config/adguardhome)" ] &&
+		[ -z "$(uci -q changes)" ] && [ "$frontend" = "$(dns_supervisor)" ] &&
+		[ -n "$core" ] && [ -d "/proc/$core" ] && [ "$(cat /tmp/pw.calls)" = start ] ||
+		fail 'Changed ownership, upstream or resolver during PassWall restart'
+	uci add_list "dhcp.@dnsmasq[0].server=$direct"
+	uci commit dhcp
+)
+"$coordinator" reconcile || fail 'Reconciliation after PassWall released its lock'
+check_route unlocked "$direct"
+
+"$coordinator" restart || fail 'AGH restart'
+sleep 4
+check_route restart "$direct"
+[ -n "$frontend" ] && [ "$frontend" = "$(dns_supervisor)" ] || fail 'Unnecessary dnsmasq restart'
+[ "$(cat /tmp/pw.calls)" = start ] || fail 'Unnecessary PassWall restart'
+
+# A package pre-stop is temporary. Avoid restarting the proxy while APK
+# replaces a RAM writer. A short concurrent service lock must be tolerated.
+if [ "$ram" = 1 ]; then
+	for package in adguardhome luci-app-adguardhome; do
+		(
+			exec 9>"/var/lock/$app.lock"
+			/usr/bin/flock -x 9
+			: >/tmp/pw.locked
+			sleep 4
+		) &
+		locker=$!
+		while [ ! -f /tmp/pw.locked ]; do sleep 1; done
+		apk --allow-untrusted --network=no --repositories-file /dev/null \
+			--repository /test/packages.adb --sync=no fix --reinstall "$package" >/tmp/combined.log 2>&1 ||
+			fail "Failed to reinstall $package with active PassWall"
+		wait "$locker"
+		rm /tmp/pw.locked
+		if grep -Eq 'exited with error|^ERROR:' /tmp/combined.log; then fail "$package hook failed"; fi
+		"$coordinator" install_check || fail "Health check after $package replacement"
+		check_route "apk-$package" "$direct"
+		[ "$(cat /tmp/pw.calls)" = start ] || fail "Extra PassWall restart during $package transaction"
+	done
+fi
+
+/etc/init.d/dnsmasq restart
+grep -Fqx "server=$direct" "$conf" || fail 'External restart did not reproduce the conflict'
+status=$(ubus -t 5 -S call luci.adguardhome get_overview | jsonfilter -e '@.status.dns_integration')
+[ -n "$status" ] && [ "$status" != ready ] || fail 'Conflict reported as healthy'
+"$coordinator" reconcile || fail 'Reconciliation after external dnsmasq restart'
+check_route repaired "$direct"
+
+check_core_loss
+
+"$coordinator" stop || fail 'AGH stop'
+check_route stopped "$isp"
+"$coordinator" start || fail 'AGH start'
+check_route resumed "$direct"
+"$coordinator" install_check || fail 'Health check after PassWall handoff'
+
+# Simulate an interrupted PassWall stop. The fragment is gone but the
+# still-running dnsmasq was never restarted to pick up the saved upstream.
+if grep -Fqx "server=$direct" "$conf"; then fail 'Expected hidden upstream before PassWall exit'; fi
+uci set "$app.@global[0].enabled=0"
+uci commit "$app"
+rm "$dir/dnsmasq-$app.conf" "$pw/var"
+uci del_list "dhcp.@dnsmasq[0].addnmount=$rules"
+uci commit dhcp
+"$coordinator" reconcile || fail 'Reconciliation after incomplete PassWall stop'
+grep -Fqx "server=$direct" "$conf" &&
+	check_answer final.proxy.example.org 127.0.0.1 192.0.2.9 ||
+	fail 'Ordinary upstream did not recover without PassWall'
+"$coordinator" install_check || fail 'Health check without PassWall'
+echo 'ok - normal DNS service restored after PassWall removal'
+
+# Redirect mode uses a separate listener. Send queries directly to it so
+# this scenario has no dependency on the host's nftables kernel modules.
+uci set "$app.@global[0].enabled=1"
+uci set "$app.@global[0].dns_redirect=1"
+uci commit "$app"
+resolver 11400 --server=127.0.0.1#15353
+standalone=127.0.0.1:11400
+: >/tmp/pw.calls
+"/etc/init.d/$app" start
+sleep 1
+check_route separate "$direct" "$standalone"
+"$coordinator" restart || fail 'AGH restart with separate listener'
+sleep 4
+check_route separate-restart "$direct" "$standalone"
+[ "$(cat /tmp/pw.calls)" = start ] || fail 'Unnecessary PassWall restart in redirect mode'
+check_core_loss separate- "$standalone"
+
+# A frozen core still owns its sockets. Stop only the real executable,
+# not its supervising jail, and require recovery without replacing the PID.
+frozen=$(pidof AdGuardHome)
+[ -n "$frozen" ] && [ "/proc/$frozen/exe" -ef /usr/bin/AdGuardHome ] || fail 'Expected one real core'
+kill -STOP "$frozen"
+sleep 1
+"$coordinator" reconcile || fail 'Frozen core reconciliation'
+check_route frozen "$isp" "$standalone"
+kill -CONT "$frozen"
+"$coordinator" reconcile || fail 'Thawed core reconciliation'
+check_route thawed "$direct" "$standalone"
+[ "$(pidof AdGuardHome)" = "$frozen" ] || fail 'Replaced the paused core'
+
+"$coordinator" stop || fail 'AGH stop with separate listener'
+check_route separate-stop "$isp" "$standalone"
+"$coordinator" start || fail 'AGH start with separate listener'
+check_route separate-start "$direct" "$standalone"
+
+# The separate listener still needs its own fallback when an administrator
+# deliberately stopped system dnsmasq. Only the administrator may restore it.
+/etc/init.d/dnsmasq stop
+[ -z "$(dns_supervisor)" ] || fail 'System dnsmasq did not stop'
+"$coordinator" stop || fail 'AGH stop with system dnsmasq off'
+check_route system-off "$isp" "$standalone" manual-stop
+/etc/init.d/dnsmasq start
+check_route system-restored "$isp" "$standalone"
+"$coordinator" start || fail 'AGH restart after manual dnsmasq restoration'
+check_route all-restored "$direct" "$standalone"
+"$coordinator" install_check || fail 'Health check with separate listener'

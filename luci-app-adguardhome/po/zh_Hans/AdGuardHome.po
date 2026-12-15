@@ -497,3 +497,110 @@ msgstr "用户名或密码的修改结果未知。服务器已接受任务，但
 
 msgid "The username or password update outcome is unknown. Reload this page before making any other change."
 msgstr "用户名或密码的修改结果未知。请重新加载此页面后再进行其他修改。"
+
+#. Keep the previous settings text for browsers still using the 3.6 overview.js.
+msgid "Working directory"
+msgstr "工作目录"
+
+msgid "Persistent data and AdGuardHome.yaml are stored in this directory."
+msgstr "持久化数据和 AdGuardHome.yaml 保存在此目录。"
+
+msgid "Run from memory"
+msgstr "从内存运行"
+
+msgid "Only data is copied to RAM; the core executable and YAML stay in place. Live write-back does not restart services and cannot guarantee consistency during concurrent changes or power loss."
+msgstr "仅将 data 目录复制到内存，核心程序和 YAML 文件保留在原处。在线回写不会重启服务，并发修改或断电时无法保证数据一致性。"
+
+msgid "Active storage"
+msgstr "当前运行模式"
+
+msgid "Persistent storage"
+msgstr "本地模式"
+
+msgid "Persistent storage (memory fallback)"
+msgstr "本地模式（内存模式回退）"
+
+msgid "Persistent storage (memory on next start)"
+msgstr "本地模式（下次启动使用内存模式）"
+
+#. Fixed rpcd messages translated by the views at the point of display.
+msgid "Settings changed since the page was loaded"
+msgstr "页面载入后设置已变更。请刷新页面后重试。"
+
+msgid "Settings were rejected or changed concurrently"
+msgstr "设置未通过校验，或已被其他操作修改。"
+
+msgid "The settings update was interrupted; reload the current settings before editing them again"
+msgstr "设置更新已中断。请重新载入当前设置后再编辑。"
+
+msgid "Invalid settings"
+msgstr "设置无效。"
+
+msgid "Invalid or missing settings revision"
+msgstr "设置的版本标识无效或缺失。"
+
+msgid "Another operation is already in progress; wait for it to finish before forcing a restart"
+msgstr "已有操作正在进行。请等待操作完成后再强制重启。"
+
+msgid "Unable to start the requested operation"
+msgstr "无法启动请求的操作。"
+
+msgid "RAM data is not currently running"
+msgstr "当前未使用内存模式。"
+
+msgid "The write-back was interrupted; refresh the page before trying again"
+msgstr "回写已中断。请刷新页面后重试。"
+
+msgid "Write-back failed or RAM data is no longer running; check the plugin log"
+msgstr "回写失败，或内存模式已停止。请查看插件日志。"
+
+msgid "The YAML user account is unavailable or ambiguous"
+msgstr "无法确定 YAML 中的用户账号。请在 YAML 编辑器中检查 users 段。"
+
+msgid "No username or password change was requested"
+msgstr "用户名和密码均未修改。"
+
+msgid "Cannot change the username while multiple YAML user accounts are configured; change only the password or use the YAML editor"
+msgstr "YAML 中配置了多个用户账号，此处只能修改密码。请在 YAML 编辑器中修改用户名。"
+
+msgid "Unable to open the system log reader"
+msgstr "无法启动系统日志读取程序。"
+
+msgid "Unable to read the system log"
+msgstr "无法读取系统日志。"
+
+msgid "The system log reader exited unsuccessfully"
+msgstr "系统日志读取程序异常退出。"
+
+msgid "The system log reader returned invalid output"
+msgstr "系统日志读取程序返回的内容无效。"
+
+msgid "YAML configuration is unavailable"
+msgstr "无法读取 YAML 配置。"
+
+msgid "The packaged YAML template is unavailable or unsafe"
+msgstr "随软件包提供的 YAML 模板不可用或未通过安全检查。"
+
+msgid "Invalid YAML content"
+msgstr "YAML 内容无效。"
+
+msgid "YAML updates are temporarily unavailable during package maintenance"
+msgstr "软件包维护期间暂时无法更新 YAML。"
+
+msgid "Another YAML update is already in progress"
+msgstr "已有 YAML 更新任务正在运行。"
+
+msgid "Another YAML update is still finishing"
+msgstr "上一次 YAML 更新尚未完成。"
+
+msgid "A previous YAML update was interrupted; reload the YAML before editing it again"
+msgstr "上一次 YAML 更新已中断。请重新载入 YAML 后再编辑。"
+
+msgid "YAML update job is unavailable"
+msgstr "无法获取 YAML 更新任务。"
+
+msgid "Settings update job is unavailable"
+msgstr "无法获取设置更新任务。"
+
+msgid "Write-back update job is unavailable"
+msgstr "无法获取回写任务。"

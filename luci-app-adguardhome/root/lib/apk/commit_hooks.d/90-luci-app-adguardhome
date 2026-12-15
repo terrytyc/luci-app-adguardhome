@@ -37,7 +37,10 @@ apk_operation() {
 		case "$command:$arg" in
 			del:luci-app-adguardhome|del:luci-app-adguardhome@*) operation=remove ;;
 			del:*) ;;
-			fix:luci-app-adguardhome|fix:luci-app-adguardhome@*|fix:luci-i18n-adguardhome-*) plugin=1 ;;
+			*:luci-app-adguardhome|*:luci-app-adguardhome[@=~\<\>]*|*:luci-app-adguardhome.apk|*:*/luci-app-adguardhome.apk|*:luci-app-adguardhome-[0-9]*.apk|*:*/luci-app-adguardhome-[0-9]*.apk)
+				plugin=1
+				[ -n "$operation" ] || operation=plugin ;;
+			fix:luci-i18n-adguardhome-*) plugin=1 ;;
 			*:adguardhome|*:adguardhome[@=~\<\>]*|*:adguardhome.apk|*:*/adguardhome.apk|*:adguardhome-[0-9]*.apk|*:*/adguardhome-[0-9]*.apk)
 				operation=core ;;
 		esac
