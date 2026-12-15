@@ -98,6 +98,9 @@ define Build/Prepare/luci-app-adguardhome
 	# Invalidate cached LuCI views without shipping duplicate scripts.
 	cd $(PKG_BUILD_DIR)/htdocs/luci-static/resources/view/adguardhome && \
 		$(foreach view,overview log yaml,mv $(view).js $(view)_$(subst .,_,$(PKG_VERSION)).js || exit 1;)
+	cd $(PKG_BUILD_DIR)/htdocs/luci-static/resources && \
+		mv adguardhome/operation.js adguardhome/operation_$(subst .,_,$(PKG_VERSION)).js && \
+		sed -i 's/require adguardhome\.operation as/require adguardhome.operation_$(subst .,_,$(PKG_VERSION)) as/' view/adguardhome/*.js
 	sed -i -E 's@"adguardhome/(overview|log|yaml)"@"adguardhome/\1_$(subst .,_,$(PKG_VERSION))"@' \
 		$(PKG_BUILD_DIR)/root/usr/share/luci/menu.d/luci-app-adguardhome.json
 	mkdir -p $(PKG_BUILD_DIR)/root/etc/AdGuardHome

@@ -136,6 +136,14 @@ view=$(jsonfilter -i /usr/share/luci/menu.d/luci-app-adguardhome.json \
 	-e '@["admin/services/adguardhome/yaml"].action.path')
 [ "$view" = "adguardhome/yaml_${version//./_}" ] &&
 	[ -s "/www/luci-static/resources/view/$view.js" ] || fail 'Missing versioned YAML view'
+resource=/www/luci-static/resources
+module="operation_${version//./_}"
+[ -s "$resource/adguardhome/$module.js" ] && [ ! -e "$resource/adguardhome/operation.js" ] ||
+	fail 'Missing or stale status module'
+for page in overview log yaml; do
+	grep -Fq "require adguardhome.$module as operation" "$resource/view/adguardhome/${page}_${version//./_}.js" ||
+		fail "Wrong status module for $page"
+done
 echo "ok - target package solver and install hooks loaded release $version"
 if [ -f /test/scenario ]; then
 	. /test/scenario

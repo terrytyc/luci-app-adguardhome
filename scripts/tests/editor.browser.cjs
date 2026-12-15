@@ -17,7 +17,10 @@ function readPackagedEditor(root) {
 	const dir = path.join(root, 'view/adguardhome');
 	const views = fs.readdirSync(dir).filter(name => /^yaml(?:_\d+_\d+_\d+)?\.js$/.test(name));
 	assert.equal(views.length, 1, 'Expected a single packaged editor');
-	return read(path.join(dir, views[0]));
+	const view = read(path.join(dir, views[0]));
+	const module = view.match(/require adguardhome\.(operation(?:_\d+_\d+_\d+)?) as operation/);
+	assert.ok(module, 'Expected the editor to declare its status module');
+	return { view, operation: read(path.join(root, 'adguardhome', module[1] + '.js')) };
 }
 const sources = {
 	view: read(path.join(resources, 'view/adguardhome/yaml.js')),
@@ -87,10 +90,7 @@ async function mount(page, stylesheet, label) {
 		window.frame = () => new Promise(resolve => requestAnimationFrame(resolve));
 		await window.frame();
 		await window.frame();
-	}, label === 'apk' && process.env.AGH_APK_RESOURCES ? {
-		view: readPackagedEditor(process.env.AGH_APK_RESOURCES),
-		operation: read(path.join(process.env.AGH_APK_RESOURCES, 'adguardhome/operation.js')),
-	} : sources);
+	}, label === 'apk' && process.env.AGH_APK_RESOURCES ? readPackagedEditor(process.env.AGH_APK_RESOURCES) : sources);
 	assert.deepEqual(requests, [ '?v=' + version ]);
 }
 

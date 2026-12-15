@@ -11,7 +11,7 @@ const JOB_POLL_LIMIT = 180;
 
 return baseclass.extend({
 	_timer: null,
-	_modalVisible: false,
+	_modalContent: null,
 	_generation: 0,
 	_scopeGeneration: 0,
 	_activeScope: null,
@@ -49,8 +49,7 @@ return baseclass.extend({
 		if (this._pageHideGuard != null) {
 			window.removeEventListener('pagehide', this._pageHideGuard);
 			this._pageHideGuard();
-			if (this._modalVisible)
-				this._hide();
+			this._hide();
 		}
 
 		const generation = ++this._scopeGeneration;
@@ -93,8 +92,7 @@ return baseclass.extend({
 				// Retire this one permanently, even if its DOM is reattached.
 				window.removeEventListener('pagehide', this._pageHideGuard);
 				this._pageHideGuard();
-				if (this._modalVisible)
-					this._hide();
+				this._hide();
 				return false;
 			},
 		};
@@ -234,12 +232,16 @@ return baseclass.extend({
 		] : content, ...classes);
 		// LuCI creates an empty heading which Argon renders as a colored bar.
 		modal.firstElementChild.remove();
-		this._modalVisible = true;
+		this._modalContent = content;
 	},
 
 	_hide() {
-		this._modalVisible = false;
-		ui.hideModal();
+		// LuCI reuses the same dialog for all views. A success timer or
+		// a late close event must not dismiss another prompt in its place.
+		const content = this._modalContent;
+		this._modalContent = null;
+		if (content && content.isConnected !== false)
+			ui.hideModal();
 	},
 
 	start(message) {

@@ -103,7 +103,7 @@ assert.equal(state.rendered.at(-1).headingRemoved, true, 'pending status must no
 assert.equal(state.timers.size, 0,
 	'pending operations must wait for a real result without repaint or countdown timers');
 assert.equal(state.rendered.length, 1);
-assert.equal(state.operation._modalVisible, true,
+assert.equal(state.operation._modalContent, state.rendered.at(-1).child,
 	'a pending operation without a timer must still own its visible modal');
 
 state.operation.success(undefined, initialTicket);
@@ -113,7 +113,7 @@ assert.equal(state.rendered.at(-1).headingRemoved, true, 'success status must no
 assert.equal(state.hidden(), 0);
 state.advanceOne();
 assert.equal(state.hidden(), 1, 'success status must close automatically');
-assert.equal(state.operation._modalVisible, false);
+assert.equal(state.operation._modalContent, null);
 
 state.operation.success('saved, reload required');
 assert.equal(state.rendered.at(-1).child.text, 'saved, reload required');
@@ -146,12 +146,23 @@ state.operation.failure('obsolete result', staleTicket);
 assert.equal(state.rendered.length, currentRenderCount);
 assert.equal(state.hidden(), 3,
 	'an old result-close callback must not hide the current pending modal');
-assert.equal(state.operation._modalVisible, true);
+assert.equal(state.operation._modalContent, state.rendered.at(-1).child);
 state.operation.failure('current result', currentTicket);
 assert.equal(state.rendered.at(-1).child.text, 'current result');
 assert.equal(state.timers.size, 0);
 state.rendered.at(-1).content[1].children[0].attrs.click();
 assert.equal(state.hidden(), 4);
+
+state.operation.success('saved');
+state.rendered.at(-1).child.isConnected = false;
+state.advanceOne();
+assert.equal(state.hidden(), 4, 'the result timer must not close a subsequent YAML confirmation');
+assert.equal(state.operation._modalContent, null);
+state.operation.failure('retry');
+const replaced = state.rendered.at(-1);
+replaced.child.isConnected = false;
+replaced.content[1].children[0].attrs.click();
+assert.equal(state.hidden(), 4, 'a stale close control must not close a replacement dialog');
 
 const overview = fs.readFileSync(path.join(
 	packageRoot,
