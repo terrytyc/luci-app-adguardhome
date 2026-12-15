@@ -2469,7 +2469,10 @@ function deferred_read(request, read, key, project, limits) {
 	let count = waiting ? length(waiting.replies) : 0;
 	if (limits && running_log_batch) {
 		count += length(running_log_batch.replies);
-		if (limits.core <= running_log_batch.limits.core &&
+		// Once a wider read is queued or delivery starts, all new requests
+		// belong to the next snapshot. Never extend a draining batch.
+		if (!waiting && !running_log_batch.dispatch &&
+		    limits.core <= running_log_batch.limits.core &&
 		    limits.plugin <= running_log_batch.limits.plugin)
 			waiting = running_log_batch;
 	}
@@ -2526,8 +2529,6 @@ function deferred_read(request, read, key, project, limits) {
 		if (replied)
 			return;
 		close_batch();
-		if (limits && running_log_batch === batch)
-			running_log_batch = null;
 		if (active_reads[key] === batch)
 			delete active_reads[key];
 		if (key == 'overview') {
@@ -2543,21 +2544,45 @@ function deferred_read(request, read, key, project, limits) {
 			else
 				result.version = null;
 		}
-		for (let send in batch.replies) {
-			// One caller may have disconnected while the probe ran.
-			try { send(result); }
-			catch (error) { }
+		// uhttpd shares one ubus connection across tabs. Sending a burst
+		// of large log replies can lose payloads despite a success status.
+		// Keep the reader slot until delivery ends, releasing each waiter
+		// before a split log request can return for its second stream.
+		function dispatch() {
+			cancel_timer();
+			while (length(batch.replies)) {
+				let send = shift(batch.replies);
+				try { send(result); }
+				catch (error) { /* A disconnected caller must not block its peers. */ }
+				if (batch.dispatch && length(batch.replies)) {
+					if (arm(15, batch.dispatch))
+						return;
+					// No timer available. Send small explicit errors to the rest.
+					delete batch.dispatch;
+					result = null;
+				}
+			}
+			delete batch.dispatch;
+			delete batch.replies;
+			if (limits && running_log_batch === batch)
+				running_log_batch = null;
+			if (limits && active_reads.logs && !running_log_batch)
+				active_reads.logs.start();
 		}
-		delete batch.replies;
-		if (limits && active_reads.logs && !running_log_batch)
-			active_reads.logs.start();
+		// At most 15 gaps (225 ms). Single reads and small batches stay synchronous.
+		if (limits && length(batch.replies) > 1 &&
+		    ((result?.core?.bytes || 0) + (result?.plugin?.bytes || 0)) * length(batch.replies) > MAX_LOG_LENGTH)
+			batch.dispatch = dispatch;
+		dispatch();
 	}
 	if (!waiting && key == 'overview') {
 		// procd may be busy. Yield to rpcd even before the service lookup,
 		// then reuse its result in the worker rather than querying twice.
 		let started = clock(true);
 		batch.poll = request.args?.poll === true;
-		connection = connect();
+		// A transient socket setup failure is safe to retry once before
+		// issuing any request. Never replay a submitted ubus operation.
+		connection = connect() || connect();
 		// A forced refresh can require a second lookup. Keep its callback
 		// on the batch and release it on every exit instead of capturing
 		// the function itself in the worker's output closure.
@@ -2619,7 +2644,7 @@ function deferred_read(request, read, key, project, limits) {
 		else {
 			// Older rpcd accepts only a ubus.deferred handle. An independent
 			// local session request supplies it even when procd is unavailable.
-			connection = connect();
+			connection = connect() || connect();
 			pending = connection?.defer('session', 'access', {}, function() {});
 		}
 	}

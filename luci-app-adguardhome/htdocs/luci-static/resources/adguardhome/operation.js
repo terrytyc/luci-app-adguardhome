@@ -56,19 +56,20 @@ return baseclass.extend({
 		let hidden = false;
 		let root = null;
 		let dispose = null;
-		let wasConnected = false;
+		let awaitingMount = false;
 		let mountFrame = null;
 
 		const scope = {
 			attach(node, cleanup) {
 				root = node;
 				dispose = cleanup;
-				// LuCI inserts a rendered view after render() returns. Observe
-				// that first mount before a slow poll or request can complete.
-				wasConnected = node.isConnected === true;
+				// LuCI inserts the view in a promise continuation before the
+				// first frame. Navigation can remove it again by that frame.
+				awaitingMount = node.isConnected !== true;
 				if (node.isConnected === false && window.requestAnimationFrame)
 					mountFrame = window.requestAnimationFrame(() => {
 						mountFrame = null;
+						awaitingMount = false;
 						scope.active();
 					});
 				return node;
@@ -84,8 +85,8 @@ return baseclass.extend({
 				const connected = root.isConnected === true ||
 					(document.documentElement?.contains(root) === true);
 				if (connected)
-					wasConnected = true;
-				if (!wasConnected || connected)
+					awaitingMount = false;
+				if (awaitingMount || connected)
 					return true;
 
 				// Navigation outside the plugin need not create another scope.

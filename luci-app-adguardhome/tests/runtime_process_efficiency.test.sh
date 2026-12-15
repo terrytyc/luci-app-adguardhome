@@ -149,7 +149,7 @@ fi
 # Exercise the FD scan against real procfs metadata, including regular
 # files, pipes, O_PATH socket nodes and a sibling's foreign listener.
 socket_check="${test_tmp}/socket-check"
-function_body "$init_file" socket_inodes | sed 's|/usr/bin/ucode -e|target_ucode -e|' >"$socket_check"
+function_body "$init_file" socket_inodes | sed 's|exec /usr/bin/ucode -e|target_ucode -e|' >"$socket_check"
 for name in official_core_pids official_socket_snapshot official_owns_socket pid_is_supervised_descendant \
 	official_owns_ipv4_reachable_socket official_memory_data_mount_visible dns_port_listening; do
 	function_body "$init_file" "$name" >>"$socket_check"

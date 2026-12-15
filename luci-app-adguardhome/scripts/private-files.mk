@@ -1,7 +1,8 @@
 # Shared source for the self-contained package hooks and initialization script.
 define AdGuardHome/PrivateFiles
 entry_metadata() {
-	LC_ALL=C ls -ldn "$$1" 2>/dev/null
+	# Only used in command substitutions. Do not fork a second process.
+	LC_ALL=C exec ls -ldn "$$1" 2>/dev/null
 }
 
 root_private_directory() {

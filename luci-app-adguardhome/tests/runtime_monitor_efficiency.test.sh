@@ -309,6 +309,38 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 	done
 )
 
+# The cheap writer hint only avoids stopped-RAM recovery on a normal tick.
+# Stale records and a paused writer must still run the conservative probe.
+(
+	NORMALIZER_RUNTIME_DIR="$test_tmp"
+	MEMORY_STATE_FILE="$test_tmp/memory-state"
+	: >"$MEMORY_STATE_FILE"
+	querylog_recover_stopped() { record stopped; }
+	querylog_guard() { record "$1"; }
+	reconcile_core_locked() {
+		record reconcile
+		MONITOR_SETTINGS_READY=1 service_enabled=1 config_file=yaml
+		memory_requested=1 MEMORY_ACTIVE=1 memory_writeback_interval=60
+		MEMORY_BACKING_WORK_DIR=/work persistent_work_dir=/work
+	}
+	querylog_process_identity() {
+		QUERYLOG_PROCESS=123:456 QUERYLOG_PROCESS_STATE="$procstate"
+	}
+	for procstate in S T Z stale absent; do
+		: >"$events"
+		case "$procstate" in
+			absent) rm -f "$test_tmp/querylog-runtime" ;;
+			stale) echo '123:455|wrong' >"$test_tmp/querylog-runtime" ;;
+			*) echo '123:456|valid' >"$test_tmp/querylog-runtime" ;;
+		esac
+		[ "$(monitor_interval_locked)" = 60 ]
+		if [ "$procstate" = S ]; then
+			[ "$(cat "$events")" = "$(printf 'reconcile\nbacking')" ]
+		else
+			[ "$(cat "$events")" = "$(printf 'stopped\nreconcile\nbacking')" ]
+		fi
+	done
+)
 # The scheduling result must survive command substitution without relying on
 # variable changes escaping run_locked's subshell.  Only an active, matching
 # RAM generation gets a nonzero interval, and reconciliation output is private.

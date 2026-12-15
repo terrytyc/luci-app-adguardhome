@@ -91,6 +91,7 @@ function loadOperation() {
 
 	return {
 		operation: new ModuleClass(),
+		window: fakeWindow,
 		listeners,
 		rendered,
 		timerDelays,
@@ -1377,6 +1378,24 @@ async function main() {
 		'a BFCache restoration must rebuild the LuCI view exactly once');
 	assert.equal(bfcacheScope.active(), false,
 		'a BFCache restoration must not reactivate old promises or DOM updates');
+
+	for (const removed of [ false, true ]) {
+		const page = loadOperation();
+		let frame;
+		page.window.requestAnimationFrame = callback => { frame = callback; return 1; };
+		const root = { isConnected: false };
+		const scope = page.operation.createPageScope();
+		let cleanups = 0;
+		scope.attach(root, () => cleanups++);
+		assert.equal(scope.active(), true, 'LuCI has not inserted the rendered root yet');
+		root.isConnected = true;
+		if (removed)
+			root.isConnected = false;
+		frame();
+		assert.equal(scope.active(), !removed, 'navigation can remove a view before its first frame');
+		assert.equal(cleanups, removed ? 1 : 0);
+		assert.equal(page.listeners.get('pagehide').length, removed ? 0 : 1);
+	}
 
 	const state = loadOperation();
 	const root = { isConnected: false };

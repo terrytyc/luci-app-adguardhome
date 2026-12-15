@@ -20,7 +20,7 @@ const memoryStatus = {
 	persistent_work_dir: localDir, active_work_dir: ramDir,
 };
 
-function loadOverview() {
+function loadOverview(immediatePoll = false) {
 	const calls = [];
 	const updates = [];
 	const errors = [];
@@ -95,6 +95,8 @@ function loadOverview() {
 			add(callback, interval) {
 				assert.equal(interval, 10);
 				polls.add(callback);
+				if (immediatePoll)
+					callback();
 			},
 			remove(callback) { polls.delete(callback); },
 		},
@@ -750,6 +752,14 @@ async function testRejectedSettingsRetry() {
 }
 
 async function main() {
+	const fresh = loadOverview(true);
+	await fresh.view.render(await fresh.view.load());
+	assert.equal(fresh.calls.filter(call => call === 'get_overview').length, 1,
+		'starting an idle LuCI poll queue must reuse the initial overview');
+	fresh.calls.length = 0;
+	await fresh.view.statusPollCallback();
+	assert.deepEqual(fresh.calls, [ 'get_overview' ], 'the first scheduled tick must still poll');
+
 	const state = loadOverview();
 	const initial = await state.view.load();
 	assert.deepEqual(state.calls.sort(), [ 'get_overview', 'get_settings', 'get_version' ]);

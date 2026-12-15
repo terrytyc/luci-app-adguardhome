@@ -566,7 +566,9 @@ return view.extend({
 			poll.remove(this.statusPollCallback);
 
 		let statusRequestId = 0;
-		let statusPending = false;
+		// load() supplied this render. Starting an idle LuCI poll queue
+		// can invoke the callback synchronously inside poll.add().
+		let statusPending = true;
 		let refreshDeferred = false;
 		const onVisibilityChange = () => {
 			if (!document.hidden && refreshDeferred)
@@ -649,6 +651,7 @@ return view.extend({
 		};
 		this.statusPollCallback = statusPollCallback;
 		poll.add(statusPollCallback, POLL_INTERVAL);
+		statusPending = false;
 
 		return pageScope.attach(E('div', { class: 'adguardhome-view' }, [
 			E('link', { rel: 'stylesheet', href: operation.stylesheet() }),

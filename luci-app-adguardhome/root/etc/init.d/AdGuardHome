@@ -7,7 +7,7 @@
 
 USE_PROCD=1
 # rc.common sources procd.sh (and takes its service lock) before dispatch.
-case "${action:-}" in integration_status|web_listening|overview_status|memory_status|install_check) USE_PROCD="" ;; esac
+case "${action:-}" in isrunning|integration_status|web_listening|overview_status|memory_status|install_check) USE_PROCD="" ;; esac
 START=18
 STOP=90
 
@@ -5187,7 +5187,8 @@ socket_inodes() {
 	# One interpreter for the whole scan, without a process per descriptor.
 	# /proc/net prints IPv4 addresses as host-order words. EI_DATA gives
 	# the host endianness without also accepting the opposite address.
-	/usr/bin/ucode -e '
+	# Called only inside $(). Reuse the substitution process.
+	exec /usr/bin/ucode -e '
 		import { lsdir, readfile, readlink } from "fs";
 		let endian = ord(readfile("/proc/self/exe", 6), 5);
 		if (endian != 1 && endian != 2) exit(1);
@@ -6499,7 +6500,8 @@ querylog_live_record() {
 	# One read-only probe replaces the process-wide pidof scan, two
 	# permission lookups and the executable lookup on every guard tick.
 	# The record is short, root-private and deliberately never cached.
-	/usr/bin/ucode -e '
+	# Called only inside $(). Reuse the substitution process.
+	exec /usr/bin/ucode -e '
 		import { lstat, readfile, readlink } from "fs";
 		let dir = ARGV[0], file = dir + "/querylog-runtime";
 		let d = lstat(dir);
@@ -7856,8 +7858,16 @@ querylog_monitor() {
 
 monitor_interval_locked() {
 	local MONITOR_SETTINGS_READY=0 MONITOR_SETTINGS_BUSY=0 PW_DNS_DEFERRED=""
-	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped ||
-		log_error "Unable to check stopped RAM query log space"
+	# Only skip the stopped-volume probe for an active writer. The hint
+	# never authorizes cleanup or replaces live, backing or DNS checks.
+	if [ -f "${MEMORY_STATE_FILE:-}" ]; then
+		local MONITOR_HINT=""
+		monitor_writer_hint
+		case "$MONITOR_HINT" in
+			""|paused:*) querylog_recover_stopped ||
+				log_error "Unable to check stopped RAM query log space" ;;
+		esac
+	fi
 	# Return only this round's normalized scheduling value across run_locked's
 	# subshell.  A DNS-only reconciliation failure must not reset a valid RAM
 	# deadline; failed settings/RAM loading leaves this local flag unset.

@@ -69,7 +69,7 @@ const sandbox = {
 	CONFIG_NAME: 'adguardhome', CONFIG_SECTION: 'config', LUCI_SECTION: 'luci',
 	CONFIG_FILENAME: 'AdGuardHome.yaml', SERVICE_NAME: 'adguardhome',
 	INSTANCE_NAME: 'adguardhome', YAML_UPDATE_COMMAND: '/etc/init.d/AdGuardHome',
-	MAX_CONFIG_LENGTH: 512 * 1024,
+	MAX_CONFIG_LENGTH: 512 * 1024, MAX_LOG_LENGTH: 512 * 1024,
 	YAML_JOB_DIRECTORY: '/var/run/luci-app-adguardhome-yaml',
 	YAML_JOB_LOCK: '/var/run/luci-app-adguardhome-yaml/update.lock',
 	ensure_yaml_job_directory: () => true,
@@ -81,7 +81,7 @@ const sandbox = {
 		: pathname === '/usr/share/luci-app-adguardhome/version' ? '3.0.0-r6\n'
 		: pathname === '/proc/uptime' ? '150.5' : pathname.endsWith('/querylog-tick') ? '140' : null,
 	type: value => value == null ? 'null' : Array.isArray(value) ? 'array' : Number.isInteger(value) ? 'int' : typeof value,
-	push: (values, value) => values.push(value),
+	push: (values, value) => values.push(value), shift: values => values.shift(),
 	lc: value => value.toLowerCase(),
 	// Native global match() returns a list of capture arrays.
 	match: (value, expression) => expression.global ? Array.from(value.matchAll(expression)) : value.match(expression),
@@ -311,7 +311,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 			return child;
 		},
 		timer(limit, expire) {
-			assert.ok([ 5, 25, 3000 ].includes(limit));
+			assert.ok([ 5, 15, 25, 3000 ].includes(limit));
 			timers.push(expire);
 			// A fired uloop timer retains its callback until explicitly cancelled.
 			const timer = { cancel() { retained.delete(timer); } };
@@ -523,6 +523,81 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	work.at(-1).finish(emptyLogs());
 	assert.equal(answers.at(-1)[1].lines, 0, 'first retry after scheduling failures must work');
 	assert.equal(retained.size, 0, 'timeout or scheduling failure retained a timer');
+
+	// Older rpcd needs a second local connection for a joining reader.
+	// Retry only socket creation, never an operation already sent to ubus.
+	const connect = sandbox.connect;
+	let connections = 0;
+	sandbox.connect = () => ++connections % 2 ? null : connect();
+	assert.equal(overview(47, true), 'pending');
+	assert.equal(sandbox.rpc.get_overview.call({ reply: request(48).reply }), 'pending');
+	assert.equal(connections, 4);
+	assert.equal(lookups.length, 2);
+	lookups.shift()(0, {});
+	lookups.shift()();
+	work.at(-1).finish({ status: {} });
+	assert.deepEqual(answers.slice(-2).map(([ id ]) => id), [ 47, 48 ]);
+	sandbox.connect = () => { connections++; return null; };
+	assert.ok(overview(49, true).error);
+	assert.equal(connections, 6);
+	sandbox.connect = () => ({ defer() { connections++; return null; }, disconnect() {} });
+	assert.ok(overview(50, true).error);
+	assert.equal(connections, 7, 'failed defer must not replay the ubus call');
+	sandbox.connect = connect;
+
+	// Hold 16 near-limit deliveries in one reader slot. Each tab can
+	// immediately request its second stream without starving the next batch.
+	const rows = Array(500).fill('x'.repeat(1046));
+	function completeLog(core, plugin) {
+		const child = work.at(-1);
+		sandbox.worker_read = () => ({ core, plugin });
+		const last = child.fn({ send(frame) { child.finish(frame); return true; } });
+		sandbox.worker_read = readWorker;
+		child.finish(last);
+	}
+	for (let i = 0; i < 16; i++)
+		assert.equal(logs(100 + i, 'both', 500), 100 + i);
+	timers.at(-1)();
+	const first = sandbox.running_log_batch;
+	const readers = work.length;
+	const before = answers.length;
+	completeLog(rows, rows);
+	for (let i = 0; i < 16; i++) {
+		if (i) timers.at(-1)();
+		assert.equal(answers.length, before + i + 1, 'deliver one large response per turn');
+		assert.equal(answers.at(-1)[0], 100 + i);
+		assert.equal(answers.at(-1)[1].core.lines, 500);
+		assert.equal(answers.at(-1)[1].plugin.retry, true);
+		assert.equal(logs(200 + i, 'plugin', 500), 200 + i);
+		assert.ok(logs(300, 'core', 100).error, 'count all unsent and queued replies');
+		assert.equal(retained.size, 1, 'only the next delivery or reader deadline is live');
+		assert.equal(work.length, readers + Number(i === 15));
+	}
+	assert.equal(first.dispatch, undefined);
+	assert.equal(first.replies, undefined);
+	completeLog([], rows);
+	for (let i = 1; i < 16; i++) timers.at(-1)();
+	assert.deepEqual(answers.slice(-16).map(([ id, result ]) => [ id, result.lines ]),
+		Array.from({ length: 16 }, (_, i) => [ 200 + i, 500 ]));
+	assert.equal(sandbox.running_log_batch, null);
+	assert.equal(retained.size, 0);
+	assert.equal(logs(301, 'both', 500), 301);
+	timers.at(-1)();
+	completeLog(rows, rows);
+	assert.equal(answers.at(-1)[0], 301, 'one large reply never needs pacing');
+	assert.equal(retained.size, 0);
+	for (const timer of [ () => null, () => { throw new Error('no timer'); } ]) {
+		assert.equal(logs(302, 'both', 500), 302);
+		assert.equal(logs(303, 'both', 500), 303);
+		timers.at(-1)();
+		sandbox.uloop = { ...loop, timer };
+		completeLog(rows, rows);
+		assert.equal(answers.at(-2)[1].core.lines, 500);
+		assert.ok(answers.at(-1)[1].error, 'never strand a waiter on a timer failure');
+		assert.equal(sandbox.running_log_batch, null);
+		assert.equal(retained.size, 0);
+		sandbox.uloop = loop;
+	}
 	Object.assign(sandbox, saved);
 	delete sandbox.uloop;
 }
