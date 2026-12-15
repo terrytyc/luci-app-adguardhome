@@ -880,6 +880,9 @@ async function testYamlEditing() {
 	modals.at(-1).children[1].children[0].attrs.click();
 	assert.equal(view.yamlEditor.value, '# draft\n', 'Cancel preserves draft text');
 	await modals.at(-1).children[1].children.at(-1).attrs.click();
+	assert.equal(calls.length, 2, 'a cancelled confirmation cannot discard the draft');
+	await view.handleReload();
+	await modals.at(-1).children[1].children.at(-1).attrs.click();
 	assert.equal(view.yamlEditor.value, active);
 	assertYamlLineNumbers(view, 3);
 	assert.equal(view.draftStatus.hidden, true);
@@ -904,6 +907,7 @@ async function testYamlEditing() {
 	modals.at(-1).children[1].children[0].attrs.click();
 	assert.equal(view.yamlEditor.value, template + '# keep my draft\n', 'Cancel preserves the template draft');
 	assert.equal(view.beforeUnloadListenerCount(), 1);
+	await view.resetButton.attrs.click();
 	await modals.at(-1).children[1].children.at(-1).attrs.click();
 	assert.equal(view.yamlEditor.value, template);
 	assert.equal(calls.filter(call => call === 'template').length, templateCalls + 1);
@@ -992,6 +996,74 @@ async function testYamlEditing() {
 	assert.equal(view.pageHideListenerCount(), 0);
 	assert.equal(view.beforeUnloadListenerCount(), 0,
 		'leaving YAML must remove its current draft warning');
+}
+
+async function testYamlConfirmations() {
+	for (const action of [ 'handleReload', 'resetYaml', 'handleSaveClick' ]) {
+		const state = loadOperation(), calls = [];
+		let confirm, cancel, accept, hidden = 0, retired = 0;
+		const view = loadView('yaml', state.operation, {
+			createHandlerFn: (owner, method) => (...args) => typeof method === 'function'
+				? method.apply(owner, args) : owner[method](...args),
+			showModal(_title, children) {
+				const buttons = children[1];
+				buttons.remove = () => { retired++; };
+				cancel = buttons.children[0].attrs.click;
+				accept = buttons.children.at(-1);
+				confirm = accept.attrs.click;
+			},
+			hideModal() { hidden++; },
+		}, {
+			get_yaml() { calls.push('read'); return { content: '# disk', sha256: 'a'.repeat(64) }; },
+			reset_yaml() { calls.push('template'); return { content: '# template' }; },
+			set_yaml() { calls.push('save'); return { error: 'rejected' }; },
+		});
+		view.render(await view.load());
+		view.yamlEditor.value = '# first';
+		view.yamlEditor.attrs.input();
+		await view[action]();
+		const old = confirm, oldEditor = view.yamlEditor;
+		view.render(await view.load());
+		view.yamlEditor.value = '# second';
+		view.yamlEditor.attrs.input();
+		await view[action]();
+		const later = confirm, dismissed = hidden;
+		oldEditor.attrs.input();
+		await old();
+		assert.equal(hidden, dismissed, action + ': an obsolete click must not close the current modal');
+		view.yamlEditor.value = '# latest';
+		view.yamlEditor.attrs.input();
+		await later();
+		assert.deepEqual(calls, [ 'read', 'read' ], action + ': stale confirmations cannot issue RPCs');
+		assert.equal(view.yamlEditor.value, '# latest');
+		assert.equal(view.beforeUnloadListenerCount(), 1);
+		await view[action]();
+		cancel();
+		await confirm();
+		await view[action]();
+		view.yamlEditor.value = '# changed without input';
+		await confirm();
+		await view[action]();
+		const lastHidden = hidden;
+		accept.closest = selector => selector === '#modal_overlay' ? {} : null;
+		await confirm();
+		assert.equal(hidden, lastHidden, 'a hidden dialog must not be closed a second time');
+		await view[action]();
+		accept.isConnected = false;
+		await confirm();
+		assert.equal(hidden, lastHidden, 'a replacement modal must stay open');
+		assert.equal(retired, 6, 'only our own buttons should be retired, exactly once');
+		assert.equal(view.yamlEditor.value, '# changed without input');
+		assert.deepEqual(calls, [ 'read', 'read' ], action + ': invalid prompts cannot issue RPCs');
+		await view[action]();
+		const current = confirm;
+		await current();
+		await current();
+		assert.deepEqual(calls, [ 'read', 'read', {
+			handleReload: 'read', resetYaml: 'template', handleSaveClick: 'save',
+		}[action] ], action + ': a fresh confirmation must run only once');
+		state.dispatch('pagehide');
+	}
 }
 
 async function testYamlModes() {
@@ -1678,6 +1750,7 @@ async function main() {
 	await testYamlReadback();
 	await testMemoryWriteback();
 	await testYamlEditing();
+	await testYamlConfirmations();
 	await testYamlModes();
 	await testYamlHighlightResume();
 	await testYamlVirtualLineNumbers();
