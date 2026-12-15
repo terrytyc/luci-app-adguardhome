@@ -336,7 +336,6 @@ events="${test_tmp}/monitor"
 	querylog_check_running() { record "guard:$ROUND"; }
 	reconcile_core_locked() {
 		record "reconcile:$ROUND"
-		case "$ROUND" in 6|7|8|14) PW_DNS_DEFERRED=1 ;; esac
 		MONITOR_SETTINGS_READY=1
 		service_enabled=1
 		memory_requested=1
@@ -396,10 +395,7 @@ events="${test_tmp}/monitor"
 	}
 	monitor_timer_open() { :; }
 	monitor_wait() {
-		case "$ROUND" in
-			6|14) [ "$*" = 6 ] || exit 1 ;;
-			*) [ "$*" = 30 ] || exit 1 ;;
-		esac
+		[ "$*" = 30 ] || exit 1
 		record "state:${ROUND}:${next_writeback}:${last_interval}"
 	}
 	monitor

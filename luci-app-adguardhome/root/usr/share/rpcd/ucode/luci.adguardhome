@@ -2626,6 +2626,9 @@ function deferred_read(request, read, key, project, limits) {
 		// reader. Cap the delay at 100 ms for logs and 200 ms for version.
 		let retries = limits ? 4 : 8;
 		batch.start = function() {
+			// A fired uloop timer still roots its callback. Release it before
+			// replacing the launch or retry handle with the next deadline.
+			cancel_timer();
 			if (replied)
 				return;
 			let busy = active_reads.overview || (limits ? active_reads.version?.running :

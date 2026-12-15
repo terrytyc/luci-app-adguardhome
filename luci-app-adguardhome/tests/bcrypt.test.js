@@ -42,7 +42,6 @@ function createLuCIClass() {
 function loadModule(cryptoImplementation) {
 	const LuCIClass = createLuCIClass();
 	const sandbox = {
-		_: id => id,
 		crypto: cryptoImplementation,
 		setImmediate: setImmediate,
 		setTimeout: setTimeout

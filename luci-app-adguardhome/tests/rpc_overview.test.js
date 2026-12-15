@@ -292,6 +292,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 // handle without even opening the YAML file in the parent process.
 {
 	const work = [], timers = [], answers = [];
+	const retained = new Set();
 	const request = id => ({
 		defer: () => id,
 		reply: result => answers.push([ id, result ]),
@@ -305,7 +306,10 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 		timer(limit, expire) {
 			assert.ok([ 5, 25, 3000 ].includes(limit));
 			timers.push(expire);
-			return { cancel() {} };
+			// A fired uloop timer retains its callback until explicitly cancelled.
+			const timer = { cancel() { retained.delete(timer); } };
+			retained.add(timer);
+			return timer;
 		},
 	};
 	for (let i = 1; i <= 16; i++)
@@ -378,6 +382,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	assert.equal(work.length, 6);
 	work[5].finish(emptyLogs());
 	assert.equal(answers[23][1].lines, 0);
+	assert.equal(retained.size, 0, 'completed log batches retained launch timers');
 	assert.equal(sandbox.running_log_batch, null);
 	assert.deepEqual(Object.keys(sandbox.active_reads), []);
 	// A cold version request should coalesce and yield to an active writer,
@@ -385,11 +390,15 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	sandbox.active_write_job = {};
 	assert.equal(sandbox.rpc.get_version.call(request(27)), 27);
 	assert.equal(sandbox.rpc.get_version.call(request(28)), 28);
-	for (let i = 0; i < 8; i++) timers.at(-1)();
+	for (let i = 0; i < 8; i++) {
+		timers.at(-1)();
+		assert.equal(retained.size, 1, 'a busy retry must replace its own timer');
+	}
 	assert.equal(work.length, 6);
 	timers.at(-1)();
 	assert.equal(work.length, 7);
 	work[6].finish({ version: 'core', plugin_version: 'plugin' });
+	assert.equal(retained.size, 0, 'the version check retained a timer');
 	assert.equal(answers.at(-2)[1].version, 'core');
 	assert.equal(answers.at(-1)[1].version, 'core');
 	sandbox.active_write_job = null;
@@ -500,6 +509,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	timers.at(-1)();
 	work.at(-1).finish(emptyLogs());
 	assert.equal(answers.at(-1)[1].lines, 0, 'first retry after scheduling failures must work');
+	assert.equal(retained.size, 0, 'timeout or scheduling failure retained a timer');
 	Object.assign(sandbox, saved);
 	delete sandbox.uloop;
 }

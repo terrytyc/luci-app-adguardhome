@@ -1225,7 +1225,7 @@ function assertString(value, name) {
 function requireWebCrypto() {
 	if (typeof crypto !== 'object' || crypto === null ||
 	    typeof crypto.getRandomValues !== 'function')
-		throw new Error(_('Web Crypto getRandomValues() is required for bcrypt salt generation'));
+		throw new Error('Web Crypto getRandomValues() is required for bcrypt salt generation');
 }
 
 function hash(password) {

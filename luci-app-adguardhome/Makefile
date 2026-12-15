@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/ram-paths.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.8.12
+PKG_VERSION:=3.8.7
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -97,8 +97,9 @@ define Build/Prepare/luci-app-adguardhome
 	printf '%s\n' '$(PKG_VERSION)' >$(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/version
 	# Invalidate cached LuCI views without shipping duplicate scripts.
 	cd $(PKG_BUILD_DIR)/htdocs/luci-static/resources/view/adguardhome && \
-		$(foreach view,overview log yaml,mv $(view).js $(view)_$(subst .,_,$(PKG_VERSION)).js || exit 1;)
-	sed -i -E 's@"adguardhome/(overview|log|yaml)"@"adguardhome/\1_$(subst .,_,$(PKG_VERSION))"@' \
+		mv overview.js overview_$(subst .,_,$(PKG_VERSION)).js && \
+		mv log.js log_$(subst .,_,$(PKG_VERSION)).js
+	sed -i -E 's@"adguardhome/(overview|log)"@"adguardhome/\1_$(subst .,_,$(PKG_VERSION))"@' \
 		$(PKG_BUILD_DIR)/root/usr/share/luci/menu.d/luci-app-adguardhome.json
 	mkdir -p $(PKG_BUILD_DIR)/root/etc/AdGuardHome
 	cp -p $(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/default.yaml \

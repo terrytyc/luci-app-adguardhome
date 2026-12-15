@@ -3890,10 +3890,7 @@ passwall_dns_idle() {
 	case "${action:-}" in monitor|reconcile|network_ready) wait=0 ;; esac
 	for lock in /var/lock/passwall.lock /var/lock/passwall2.lock; do
 		[ -f "$lock" ] || continue
-		/usr/bin/flock -s -w "$wait" 9 9<"$lock" || {
-			PW_DNS_DEFERRED=1
-			return 1
-		}
+		/usr/bin/flock -s -w "$wait" 9 9<"$lock" || return 1
 	done
 	return 0
 }
@@ -7356,22 +7353,18 @@ reconcile() {
 }
 
 core_package_fingerprint() {
-	local path watch_plugin=0
+	local path
 	# APK replaces package files by rename, including same-version reinstalls.
 	# ls includes inode/size/mtime without requiring the optional stat applet or
 	# reading the whole core binary. Never interpret this snapshot as shell code.
 	# ponytail: APK rename is the boundary; use a hash if in-place updates are supported.
-	# A bare upgrade may replace only the plugin. Its default_postinst
-	# starts the service even when the coordinator was manually stopped.
-	case "${1:-}" in stopped:*) watch_plugin=1 ;; esac
 	set -- "$CORE_BINARY" "$OFFICIAL_SERVICE"
 	if ! installation_complete; then
 		# Distinguish an old failed installation from a new failure.
 		# Reinstalling the plugin replaces this inode even at equal version.
 		printf 'incomplete\n'
-		watch_plugin=1
+		set -- "$@" "${initscript:-/etc/init.d/AdGuardHome}"
 	fi
-	[ "$watch_plugin" = 0 ] || set -- "$@" "${initscript:-/etc/init.d/AdGuardHome}"
 	for path in "$@"; do
 		if [ -e "$path" ] || [ -L "$path" ]; then
 			LC_ALL=C ls -lni "$path" 2>/dev/null || return 1
@@ -7441,6 +7434,7 @@ apk_commit() {
 		(umask 077; mkdir "$NORMALIZER_RUNTIME_DIR") || return 1
 	fi
 	root_private_directory "$NORMALIZER_RUNTIME_DIR" || return 1
+	current="$(core_package_fingerprint)" || return 1
 	if [ -e "$snapshot" ] || [ -L "$snapshot" ]; then
 		bounded_private_file "$snapshot" || return 1
 	fi
@@ -7491,7 +7485,6 @@ apk_commit() {
 			fi
 			[ "$operation" != remove ] || prestop=1
 		fi
-		current="$(core_package_fingerprint "$resume")" || return 1
 		temporary="$(mktemp "${NORMALIZER_RUNTIME_DIR}/.apk-core.XXXXXX")" || return 1
 		if ! { [ -z "$resume" ] || printf '%s\n' "$resume"; } >"$temporary" ||
 		   ! printf '%s\n' "$current" >>"$temporary" ||
@@ -7529,7 +7522,6 @@ apk_commit() {
 				{ IFS= read -r resume && previous="$(cat)"; } <"$snapshot" || return 1
 				;;
 		esac
-		current="$(core_package_fingerprint "$resume")" || return 1
 		[ "$previous" = "$current" ] || changed=1
 		if [ "$changed" = 0 ] && [ "$operation" != remove ]; then
 			case "$current" in
@@ -7723,15 +7715,13 @@ querylog_monitor() {
 }
 
 monitor_interval_locked() {
-	local MONITOR_SETTINGS_READY=0 MONITOR_SETTINGS_BUSY=0 PW_DNS_DEFERRED=0
+	local MONITOR_SETTINGS_READY=0 MONITOR_SETTINGS_BUSY=0
 	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped ||
 		log_error "Unable to check stopped RAM query log space"
 	# Return only this round's normalized scheduling value across run_locked's
 	# subshell.  A DNS-only reconciliation failure must not reset a valid RAM
 	# deadline; failed settings/RAM loading leaves this local flag unset.
 	ADGUARDHOME_LOG_SILENT=1 reconcile_core_locked >/dev/null || true
-	# Report lock contention independently of the RAM schedule.
-	[ "$PW_DNS_DEFERRED" = 0 ] || printf 'retry '
 	if [ "$MONITOR_SETTINGS_BUSY" = 1 ] && ! memory_read_committed_active; then
 		printf 'busy\n'
 		return 0
@@ -7772,7 +7762,7 @@ monitor_writer_hint() {
 }
 
 monitor_dns_wait() {
-	local before="$MONITOR_HINT" left="${1:-$MONITOR_INTERVAL}"
+	local before="$MONITOR_HINT" left="$MONITOR_INTERVAL"
 	# Never turn a failed FIFO timer into a stream of sleep processes.
 	while [ "$MONITOR_TIMER_READY" = 1 ] && [ "$left" -gt 2 ]; do
 		monitor_wait 2
@@ -7785,7 +7775,7 @@ monitor_dns_wait() {
 
 monitor() {
 	local MONITOR_TIMER_READY=0 MONITOR_SLEEP_PID=""
-	local MONITOR_HINT="" dns_retry=0 delay
+	local MONITOR_HINT=""
 	local interval last_interval="" interval_seconds=0
 	local last_verified="" verified
 	local now=0 next_writeback=0 writeback_rc=0
@@ -7799,16 +7789,6 @@ monitor() {
 	while :; do
 		[ "$MONITOR_TIMER_READY" != 1 ] || monitor_writer_hint
 		interval="$(run_locked monitor_interval_locked)" || interval=busy
-		# A state change can coincide with PassWall's temporary UCI view.
-		# Retry once after releasing the integration lock, not on every tick.
-		delay="$MONITOR_INTERVAL"
-		case "$interval" in
-			'retry '*)
-				interval="${interval#retry }"
-				[ "$dns_retry" = 1 ] || delay=6
-				dns_retry=1 ;;
-			*) dns_retry=0 ;;
-		esac
 		if [ "$interval" = busy ]; then
 			: # A pending UCI edit does not cancel a previously scheduled write.
 		elif [ "$interval" -eq 0 ] 2>/dev/null; then
@@ -7854,7 +7834,7 @@ monitor() {
 				fi
 			fi
 		fi
-		monitor_dns_wait "$delay"
+		monitor_dns_wait
 	done
 }
 

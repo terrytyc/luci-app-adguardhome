@@ -240,8 +240,8 @@ if [ -n "${UCODE:-}" ]; then
 	[ "$growth" = 0 ]
 	dd if=/dev/zero of="$source/new.db" bs=1024 count=128 2>/dev/null
 	memory_copy_live_data_locked
-	read -r pending growth _ <"$temporary/last-plan"
-	[ "$pending:$growth" = inodes=1:128 ]
+	read -r growth _ <"$temporary/last-plan"
+	[ "$growth" = 128 ]
 fi
 (
 	# A partial or failed scan must never authorize an offline quarantine.
