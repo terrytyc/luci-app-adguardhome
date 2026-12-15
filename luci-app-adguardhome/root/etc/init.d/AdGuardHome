@@ -7565,7 +7565,13 @@ apk_commit() {
 		# when neither the core binary nor the init script was replaced.
 		if { [ "$operation" = remove ] || [ "$operation" = core ]; } &&
 		   [ "$resume" = "restore:$transaction" ]; then
-			changed=1
+			# A bare upgrade may have replaced only this plugin. Pre-commit
+			# verified the old RAM generation was retired. A healthy new one
+			# was already started by postinst and must not be restarted again.
+			if [ "$operation" != core ] || [ "$changed" != 0 ] ||
+			   [ ! -f "$MEMORY_STATE_FILE" ] || ! install_check >/dev/null 2>&1; then
+				changed=1
+			fi
 		elif [ "$resume" = "stopped:$transaction" ] &&
 		     { [ "$operation" = plugin ] || { [ "$operation" = core ] && [ "$changed" = 1 ]; }; }; then
 			changed=stopped

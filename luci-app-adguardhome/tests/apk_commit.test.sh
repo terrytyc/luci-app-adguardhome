@@ -182,7 +182,11 @@ assert_events() {
 		assert_events prestop
 		[ -f "$MEMORY_STATE_FILE" ]
 	done
-	for result in replaced retained interrupted; do
+	install_check() {
+		record recheck
+		[ "$result" = resumed ]
+	}
+	for result in replaced retained interrupted resumed unhealthy replaced-running; do
 		reset_events
 		TEST_RUNNING=1 TEST_COORDINATOR='{}'
 		: >"$MEMORY_STATE_FILE"
@@ -192,13 +196,20 @@ assert_events() {
 		case "$result" in
 			replaced) replace_file "$CORE_BINARY"; TEST_RUNNING=1 ;;
 			interrupted) transaction=102 ;;
+			resumed|unhealthy|replaced-running)
+				[ "$result" != replaced-running ] || replace_file "$CORE_BINARY"
+				TEST_RUNNING=1 TEST_COORDINATOR='{}'
+				: >"$MEMORY_STATE_FILE"
+				;;
 		esac
 		apk_commit post-commit core "$transaction"
-		if [ "$result" = interrupted ]; then
-			assert_events "$(printf 'prestop\nlocked:apk_reconcile_locked 0\nofficial:disable')"
-		else
-			assert_events "$(printf 'prestop\nlocked:apk_reconcile_locked 1\nofficial:disable\norchestrate')"
-		fi
+		case "$result" in
+			interrupted) assert_events "$(printf 'prestop\nlocked:apk_reconcile_locked 0\nofficial:disable')" ;;
+			resumed) assert_events "$(printf 'prestop\nrecheck\nlocked:apk_reconcile_locked 0\nofficial:disable')" ;;
+			unhealthy) assert_events "$(printf 'prestop\nrecheck\nlocked:apk_reconcile_locked 1\nofficial:disable\norchestrate')" ;;
+			*) assert_events "$(printf 'prestop\nlocked:apk_reconcile_locked 1\nofficial:disable\norchestrate')" ;;
+		esac
+		rm -f "$MEMORY_STATE_FILE"
 	done
 	reset_events
 	TEST_RUNNING=0 TEST_COORDINATOR=""
