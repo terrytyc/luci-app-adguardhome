@@ -266,6 +266,21 @@ kill -CONT "$frozen"
 check_route thawed "$direct" "$standalone"
 [ "$(pidof AdGuardHome)" = "$frozen" ] || fail 'Replaced the paused core'
 
+# A staged plugin edit must not strand the direct branch on a suspended
+# writer. The marker stays committed until the edit is resolved.
+uci set adguardhome.luci.memory_writeback_interval=137
+pending=$(uci changes adguardhome)
+revision=$(sha256sum /etc/config/adguardhome)
+kill -STOP "$frozen"
+check_route pending-pause "$isp" "$standalone"
+[ "$(uci changes adguardhome)" = "$pending" ] &&
+	[ "$(sha256sum /etc/config/adguardhome)" = "$revision" ] || fail 'Consumed a pending plugin edit'
+kill -CONT "$frozen"
+uci revert adguardhome
+"$coordinator" reconcile || fail 'Reconciliation after discarding a staged edit'
+check_route pending-restored "$direct" "$standalone"
+[ "$(pidof AdGuardHome)" = "$frozen" ] || fail 'Replaced the writer after staged edit'
+
 "$coordinator" stop || fail 'AGH stop with separate listener'
 check_route separate-stop "$isp" "$standalone"
 "$coordinator" start || fail 'AGH start with separate listener'

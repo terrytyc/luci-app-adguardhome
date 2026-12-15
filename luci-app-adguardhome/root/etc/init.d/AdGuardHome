@@ -4390,11 +4390,25 @@ core_respawn_pending() {
 	[ "$state" = false ]
 }
 
-pending_dns_core_absent() {
+# An uncommitted work directory or port cannot determine readiness. Only a
+# single verified, suspended core can extend the DNS withdrawal case. It is
+# still a live writer and never authorizes storage cleanup.
+pending_dns_running() {
+	local supervisor OFFICIAL_SOCKET_PIDS stat
+	supervisor="$(official_pid)" || return $?
+	official_core_pids "$supervisor" || return 0
+	set -- $OFFICIAL_SOCKET_PIDS
+	[ "$#" = 1 ] && IFS= read -r stat 2>/dev/null <"/proc/$1/stat" || return 0
+	case "${stat##*) }" in [Tt]' '*) return 1 ;; esac
+	return 0
+}
+
+pending_dns_unavailable() {
 	local wait_seconds=2
 	core_respawn_pending && wait_seconds=6
 	sleep "$wait_seconds" || return 1
-	official_stopped
+	pending_dns_running && return 1
+	[ "$?" = 1 ]
 }
 
 # Volatile records never authorize UCI writes. The durable recovery token
@@ -4460,7 +4474,7 @@ clear_managed_dnsmasq_upstream() {
 	if [ -n "$defer_marker" ]; then
 		[ -n "$owner" ] && [ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
 		if [ -n "$DNSMASQ_SECTION" ] && [ "$defer_marker" = pending ]; then
-			pending_dns_core_absent || return 0
+			pending_dns_unavailable || return 0
 		fi
 		[ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
 	else
@@ -4481,7 +4495,7 @@ clear_managed_dnsmasq_upstream() {
 		   DNSMASQ_SECTION="$DNSMASQ_CHECK_SECTION" dnsmasq_frontend_listening; then
 			return 0
 		fi
-		[ "$defer_marker" != pending ] || pending_dns_core_absent || return 0
+		[ "$defer_marker" != pending ] || pending_dns_unavailable || return 0
 		[ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
 	fi
 	if [ -n "$DNSMASQ_SECTION" ]; then
@@ -4737,7 +4751,7 @@ clear_firewall_redirect() {
 	[ "$owner" = "$FIREWALL_OWNER_VALUE" ] || return 0
 	revision="$(dns_config_revision firewall)" || return 1
 	if [ "${1:-}" = pending ]; then
-		pending_dns_core_absent || return 0
+		pending_dns_unavailable || return 0
 	fi
 	dns_edit_config firewall "$revision" withdraw_firewall_rule disable || return 1
 	revision="$DNS_APPLIED_REVISION"
@@ -7186,7 +7200,7 @@ reconcile_core_locked() {
 		MONITOR_SETTINGS_BUSY=1
 		# A staged plugin edit must not leave clients pointed at a dead
 		# upstream. Only retire committed, owned records, never apply edits.
-		official_running && return 0
+		pending_dns_running && return 0
 		[ "$?" = 1 ] || return 1
 		if ! clear_managed_dnsmasq_upstream pending || ! clear_firewall_redirect pending; then
 			ADGUARDHOME_LOG_SILENT=0 log_error "Unable to withdraw DNS while settings are pending; check DHCP and firewall changes"

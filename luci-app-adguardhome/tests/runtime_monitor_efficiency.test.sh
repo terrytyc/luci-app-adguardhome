@@ -39,6 +39,7 @@ load_settings() {
 clear_recorded_integration_locked() { record cleanup; }
 orchestrate_core_locked() { record orchestrate; }
 official_running() { [ "$TEST_RUNNING" = 1 ]; }
+pending_dns_running() { official_running; }
 official_test_service() { record "service:$*"; }
 wait_for_core_stopped() { record stopped; }
 memory_deactivate_locked() { record "deactivate:$*"; }
