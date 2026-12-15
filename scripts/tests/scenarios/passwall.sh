@@ -278,8 +278,19 @@ check_route separate-start "$direct" "$standalone"
 
 # The separate listener still needs its own fallback when an administrator
 # deliberately stopped system dnsmasq. Only the administrator may restore it.
+previous=$(dns_supervisor)
+[ -n "$previous" ] || fail 'Missing system dnsmasq before manual stop'
 /etc/init.d/dnsmasq stop
-[ -z "$(dns_supervisor)" ] || fail 'System dnsmasq did not stop'
+# procd can acknowledge deletion before the supervised process has exited.
+# Wait only for the original PID, never accept a replacement instance.
+for attempt in 1 2 3 4 5 6; do
+	state=$(ubus -S call service list '{"name":"dnsmasq"}') || fail 'Lost procd during stop'
+	current=$(printf '%s' "$state" | jsonfilter -e '@.dnsmasq.instances[*].pid' || :)
+	[ -z "$current" ] && [ ! -d "/proc/$previous" ] && break
+	[ -z "$current" ] || [ "$current" = "$previous" ] || fail 'System dnsmasq was restarted'
+	[ "$attempt" -lt 6 ] || fail 'System dnsmasq did not stop'
+	sleep 1
+done
 "$coordinator" stop || fail 'AGH stop with system dnsmasq off'
 check_route system-off "$isp" "$standalone" manual-stop
 /etc/init.d/dnsmasq start

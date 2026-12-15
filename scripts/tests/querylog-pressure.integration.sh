@@ -213,10 +213,16 @@ echo 'ok - sparse log omissions require equal contents and never outlive one tra
 	# stopped RAM cleanup request or reclaim the unrelated RAM rotation.
 	(
 		data="$target"
+		# Force a new revision even when both fixtures run in the same
+		# second. A stopped disk writer needs its own recorded YAML.
+		mv "$work/AdGuardHome.yaml" "$work/ram.yaml"
 		config ''
 		write "$target/$old" 512
 		if guard stopped 2>/dev/null; then exit 1; fi
+		guard disk
 		[[ -s "$target/$old" ]]
+		record=$(probe record)
+		export AGH_QUERYLOG_STOPPED_YAML="${record##*$'\n'}"
 		guard disk
 		[[ ! -e "$target/$old" ]]
 	)
