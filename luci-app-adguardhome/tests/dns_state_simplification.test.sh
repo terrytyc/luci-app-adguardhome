@@ -66,6 +66,7 @@ config_get() {
 	local actual
 	case "$config_context:$2:$3" in
 		dhcp:cfg01411c:confdir) actual="$test_tmp" ;;
+		dhcp:cfg01411c:serversfile) actual="$test_tmp/dynamic" ;;
 		dhcp:cfg01411c:port) actual="${TEST_FRONTEND_PORT:-}" ;;
 		dhcp:cfg01411c:disabled) actual="${TEST_FRONTEND_DISABLED:-}" ;;
 		dhcp:cfg01411c:luci_adguardhome_owner) actual="${TEST_OWNER:-}" ;;
@@ -611,6 +612,17 @@ printf 'server=/test.example.org/127.0.0.2#53\n' >"$test_tmp/dynamic"
 	rc=0
 	dnsmasq_generated_matches 53335 || rc=$?
 	[ "$rc" = 2 ]
+	config_context=dhcp DNSMASQ_MONITOR=1
+	rc=0
+	dnsmasq_generated_matches 53335 || rc=$?
+	[ "$rc" = 1 ]
+	for other in 'server=/#/127.0.0.1' 'server=192.0.2.1' 'server=/lan/*/192.0.2.1' 'conf-file=/other'; do
+		printf '%s\n' "$other" >"$test_tmp/dynamic"
+		rc=0
+		dnsmasq_generated_matches 53335 || rc=$?
+		[ "$rc" = 2 ]
+	done
+	printf 'server=/test.example.org/127.0.0.2#53\n' >"$test_tmp/dynamic"
 )
 printf 'server=127.0.0.1#53335\n' >>"$generated"
 expect_status 0 53335 dnsmasq-upstream

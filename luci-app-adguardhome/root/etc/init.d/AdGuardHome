@@ -4090,7 +4090,7 @@ dnsmasq_includes_fragment() {
 # starting dnsmasq without it. Only its default instance fragment is relevant.
 # A standalone PassWall listener or a domain-only rule is not a takeover.
 passwall_shared_dns() {
-	local section="${DNSMASQ_SECTION:-}" line server rules exclusive fragment path pw port v4 v6 include
+	local section="${DNSMASQ_SECTION:-}" line server rules exclusive fragment path pw port v4 v6 include catchall
 	case "$section" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac
 	# A split DNS uninstall can leave the saved upstream in UCI but not
 	# in the running configuration. Check a standard generated file too.
@@ -4113,7 +4113,7 @@ passwall_shared_dns() {
 			passwall) path=default/dnsmasq.d ;;
 			passwall2) path=acl_default_dnsmasq.d ;;
 		esac
-		server=0 rules=0 exclusive=0 port="" v4=0 v6=0
+		server=0 rules=0 exclusive=0 port="" v4=0 v6=0 catchall=0
 		while IFS= read -r line || [ -n "$line" ]; do
 			case "$line" in
 				"conf-dir=/tmp/etc/$pw/acl/$path") rules=1 ;;
@@ -4125,7 +4125,7 @@ passwall_shared_dns() {
 					[ -f "${line#*=}" ] || return 2
 					PW_EXTERNAL=1 ;;
 				no-resolv) exclusive=1 ;;
-				server=/*) is_conditional_dnsmasq_server "${line#server=}" || return 2 ;;
+				server=/*) is_conditional_dnsmasq_server "${line#server=}" || { server=1; catchall=1; } ;;
 				server=) ;;
 				server=*)
 					server=1
@@ -4144,6 +4144,19 @@ passwall_shared_dns() {
 		# A stale included fragment can select a second default or point
 		# at a missing directory. Do not restart into either condition.
 		[ "$rules" != 1 ] || [ -d "/tmp/etc/$pw/acl/$path" ] || return 2
+		if [ -n "${1:-}" ] && [ "$server$exclusive" = 01 ]; then
+			log_error "$fragment contains no-resolv without a default server; check DNS after withdrawal"
+		fi
+		# A user can place an independent default in this directory.
+		# Never infer ownership from its name or block their service
+		# operations. Neither report exclusive routing nor repair it.
+		if [ "$rules$server" = 01 ] &&
+		   { [ "$exclusive" = 0 ] || [ ! -x "/etc/init.d/$pw" ]; }; then
+			[ "${DNS_VIEW:-0}" != 1 ] || return 2
+			PW_EXTERNAL=1
+			continue
+		fi
+		[ "$catchall" = 0 ] || return 2
 		[ "$server" = 0 ] || [ -x "/etc/init.d/$pw" ] || return 2
 		case "$rules$server$exclusive:$pw" in
 			111:*) ;;
@@ -4163,24 +4176,47 @@ passwall_shared_dns() {
 # Check the generated file, not the saved UCI list restored by PassWall.
 # Never interpret an unreadable or unrelated file as a clean runtime.
 dnsmasq_generated_matches() {
-	local generated="/var/etc/dnsmasq.conf.$DNSMASQ_SECTION"
+	local generated="/var/etc/dnsmasq.conf.$DNSMASQ_SECTION" dynamic="" rc=0
+	local metadata _mode _links _owner _group size _rest
 	[ -f "$generated" ] && [ ! -L "$generated" ] || return 2
 	[ -z "$PW_SHARED" ] || [ -s "/tmp/etc/$PW_SHARED/var" ] || return 2
+	if [ "${DNSMASQ_MONITOR:-0}" = 1 ] && [ -z "$PW_SHARED" ]; then
+		config_get dynamic "$DNSMASQ_SECTION" serversfile
+	fi
 	awk -v dir="$PW_CONF_DIR" -v shared="$PW_SHARED" -v external="${PW_EXTERNAL:-0}" \
-		-v server="server=127.0.0.1#$1" '
+		-v dynamic="$dynamic" -v server="server=127.0.0.1#$1" '
 		$0 == "conf-dir=" dir { included=1 }
 		$0 == server { present++; next }
 		/^server=/ && (substr($0,8,1) != "/" || /\/([#*]|[.]+)\//) { other=1 }
-		/^servers-file=/ && shared == "" { external=1 }
+		/^servers-file=/ && shared == "" {
+			if (dynamic == "" || $0 != "servers-file=" dynamic || extra) external=1
+			extra=1
+		}
 		END {
 			if (substr(dir,1,1) == "/" && !included) exit 2
 			# An external file may contain only conditional rules. Do not
 			# reject a matching default or guess how to repair a missing one.
 			mismatch=(shared != "" ? present + 0 : !present)
 			if (other || present > 1 || (external && mismatch)) exit 2
-			exit mismatch
+			if (mismatch) exit (extra ? 3 : 4)
 		}
-	' "$generated"
+	' "$generated" || rc=$?
+	# Reserve explicit mismatch codes. A failing reader is not a repair request.
+	case "$rc" in 0) return 0 ;; 4) return 1 ;; 3) ;; *) return 2 ;; esac
+
+	# Only a missing default needs this extra read. Limit it to the
+	# configured, regular file and simple domain-specific rules.
+	case "$dynamic" in /*) ;; *) return 2 ;; esac
+	[ -f "$dynamic" ] && [ ! -L "$dynamic" ] &&
+		metadata="$(entry_metadata "$dynamic")" || return 2
+	read -r _mode _links _owner _group size _rest <<-EOF
+	$metadata
+	EOF
+	[ "$size" -le 524288 ] 2>/dev/null && awk '
+		/^[[:space:]]*(#|$)/ { next }
+		!/^server=\/.*\// || /\/([#*]|[.]+)\// { exit 1 }
+	' "$dynamic" || return 2
+	return 1
 }
 
 # Use a private DHCP view for a compulsory restart (crash, rollback or
@@ -4240,7 +4276,7 @@ reload_service_if_present() {
 			'{}'|*'"dnsmasq"'*) ;;
 			*) return 1 ;;
 		esac
-		if passwall_shared_dns; then
+		if passwall_shared_dns "$withdrawn"; then
 			managed="$(uci -q get "$DNSMASQ_UCI.$DNSMASQ_OWNER_OPTION")" || managed=""
 			if [ -n "$managed" ]; then
 				[ "$managed" = "$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.$MANAGED_DNSMASQ_OWNER")" ] || return 1
@@ -4347,7 +4383,8 @@ load_dnsmasq_config() {
 	for section in ${DNSMASQ_LOADED_SECTIONS:-}; do
 		unset "CONFIG_${section}_TYPE" "CONFIG_${section}_server" "CONFIG_${section}_server_LENGTH" \
 			"CONFIG_${section}_${DNSMASQ_OWNER_OPTION}" "CONFIG_${section}_noresolv" \
-			"CONFIG_${section}_disabled" "CONFIG_${section}_port" "CONFIG_${section}_confdir"
+			"CONFIG_${section}_disabled" "CONFIG_${section}_port" "CONFIG_${section}_confdir" \
+			"CONFIG_${section}_serversfile"
 	done
 	config_load dhcp
 }

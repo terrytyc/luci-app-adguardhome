@@ -428,11 +428,14 @@ check_route resumed "$direct"
 
 # Simulate an interrupted PassWall uninstall. Neither init script remains
 # and the running dnsmasq was never restarted to reload the saved upstream.
-uci delete 'dhcp.@dnsmasq[0].serversfile'
-uci commit dhcp
-"/etc/init.d/$app" restart
-check_route before-removal "$direct"
-if grep -q '^servers-file=' "$conf"; then fail 'Stale servers file'; fi
+# One layout retains the dynamic file. The other has no custom forwarders.
+if [ "$ram" = 1 ]; then
+	uci delete 'dhcp.@dnsmasq[0].serversfile'
+	uci commit dhcp
+	"/etc/init.d/$app" restart
+	check_route before-removal "$direct"
+	if grep -q '^servers-file=' "$conf"; then fail 'Stale servers file'; fi
+fi
 exec 9>/var/lock/procd_dnsmasq.lock
 flock -x 9
 expect_overview ready
@@ -456,6 +459,28 @@ expect_overview ready
 	check_answer final.proxy.example.org 127.0.0.1 192.0.2.9 ||
 	fail 'Ordinary upstream did not recover without PassWall'
 "$coordinator" install_check || fail 'Health check without PassWall'
+if [ "$ram" = 0 ]; then
+	check_answer after.conditional.example.org 127.0.0.1 192.0.2.10 || fail 'Lost conditional rule'
+	# A custom default can have a familiar filename with no shared instance.
+	# Flag the conflict in the overview without blocking stop or upgrade.
+	frag="$dir/dnsmasq-$app.conf"
+	printf 'server=127.0.0.3#53\nno-resolv\n' >"$frag"
+	saved=$(sha256sum "$frag")
+	/etc/init.d/dnsmasq restart
+	check_answer custom.conditional.example.org 127.0.0.1 192.0.2.10 || fail 'Missing custom resolver'
+	expect_overview pending
+	front=$(dns_supervisor)
+	"$coordinator" install_check && "$coordinator" reconcile &&
+		[ "$front" = "$(dns_supervisor)" ] || fail 'Interfered with a custom default'
+	"$coordinator" stop && check_answer custom.example.org 127.0.0.1 192.0.2.10 &&
+		"$coordinator" start && "$coordinator" install_check &&
+		[ "$saved" = "$(sha256sum "$frag")" ] || fail 'Could not stop and resume with custom DNS'
+	rm "$frag"
+	uci delete 'dhcp.@dnsmasq[0].serversfile'
+	uci commit dhcp
+	/etc/init.d/dnsmasq restart
+	check_answer ordinary.example.org 127.0.0.1 192.0.2.9 || fail 'Missing ordinary upstream'
+fi
 mv /tmp/uninstalled "/etc/init.d/$app"
 echo 'ok - normal DNS service restored after PassWall removal'
 

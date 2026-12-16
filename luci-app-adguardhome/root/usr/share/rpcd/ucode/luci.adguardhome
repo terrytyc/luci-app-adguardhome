@@ -2240,12 +2240,13 @@ function overview_key(snapshot, generation, config, status, content) {
 					'/tmp/dnsmasq.' + name + '.d/dnsmasq-' + app + '.conf');
 		}
 	}
-	let now = time();
+	let now = config.redirect == 'dnsmasq-upstream' ? time() : null;
 	for (let path in paths) {
 		let st = lstat(path);
 		// A same-length in-place edit can share the previous whole-second
 		// timestamp. Wait one clock tick before reusing this snapshot.
-		if (st?.type == 'file' && st.ctime == now)
+		if (now && st?.type == 'file' && st.ctime == now &&
+		    (index(path, '/tmp/dnsmasq.') == 0 || index(path, '/var/etc/dnsmasq.conf.') == 0))
 			return null;
 		push(inputs, st ? [ st.dev, st.inode, st.size, st.mtime, st.ctime ] : null);
 	}

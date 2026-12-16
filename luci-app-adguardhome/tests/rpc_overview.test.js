@@ -735,6 +735,12 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 		delete markers[file];
 		overview(1);
 	}
+	// A completed settings write already has a new generation. Don't
+	// make an immediate identical poll parse the entire service again.
+	markers['/etc/config/adguardhome'] = { ...metadata(), ctime: stamp };
+	overview(1);
+	overview(0);
+	delete markers['/etc/config/adguardhome'];
 	markers['/var/etc/dnsmasq.conf.instance'] = { ...metadata(), ctime: stamp };
 	overview(1);
 	overview(1);
