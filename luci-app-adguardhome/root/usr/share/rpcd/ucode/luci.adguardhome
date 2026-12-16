@@ -2243,11 +2243,20 @@ function overview_key(snapshot, generation, config, status, content) {
 	let now = config.redirect == 'dnsmasq-upstream' ? time() : null;
 	for (let path in paths) {
 		let st = lstat(path);
-		// A same-length in-place edit can share the previous whole-second
-		// timestamp. Wait one clock tick before reusing this snapshot.
-		if (now && st?.type == 'file' && st.ctime == now &&
-		    (index(path, '/tmp/dnsmasq.') == 0 || index(path, '/var/etc/dnsmasq.conf.') == 0))
-			return null;
+		// Small generated files may be rewritten in place within one
+		// timestamp tick. Compare their bytes without spawning a probe.
+		if (now && st?.type == 'file' &&
+		    (index(path, '/tmp/dnsmasq.') == 0 || index(path, '/var/etc/dnsmasq.conf.') == 0)) {
+			if (st.size <= 16384) {
+				let bytes = readfile(path, st.size + 1);
+				let digest = type(bytes) == 'string' && length(bytes) == st.size ? sha256(bytes) : null;
+				if (!digest)
+					return null;
+				push(inputs, digest);
+			}
+			else if (st.ctime == now)
+				return null;
+		}
 		push(inputs, st ? [ st.dev, st.inode, st.size, st.mtime, st.ctime ] : null);
 	}
 	return sha256(sprintf('%J', inputs));

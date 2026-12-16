@@ -741,13 +741,41 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	overview(1);
 	overview(0);
 	delete markers['/etc/config/adguardhome'];
-	markers['/var/etc/dnsmasq.conf.instance'] = { ...metadata(), ctime: stamp };
-	overview(1);
-	overview(1);
-	stamp++;
-	overview(1);
-	overview(0);
-	delete markers['/var/etc/dnsmasq.conf.instance'];
+	const previousRead = sandbox.readfile;
+	for (const path of [ '/var/etc/dnsmasq.conf.instance', '/tmp/dnsmasq.instance.d/dnsmasq-passwall2.conf' ]) {
+		let text = 'server=127.0.0.1#53335';
+		markers[path] = { ...metadata(), ctime: stamp, size: text.length };
+		sandbox.readfile = (file, limit) => {
+			if (file !== path) return previousRead(file, limit);
+			assert.equal(limit, markers[path].size + 1);
+			return text;
+		};
+		overview(1);
+		for (let i = 0; i < 5; i++) overview(0);
+		text = 'server=127.0.0.1#53336';
+		overview(1);
+		stamp++;
+		overview(0);
+		const savedHash = sandbox.sha256;
+		sandbox.sha256 = content => content === text ? null : savedHash(content);
+		overview(1);
+		overview(1);
+		sandbox.sha256 = savedHash;
+		text = 'truncated';
+		overview(1);
+		overview(1);
+		text = null;
+		overview(1);
+		markers[path].size = 16385;
+		markers[path].ctime = stamp;
+		overview(1);
+		overview(1);
+		stamp++;
+		overview(1);
+		overview(0);
+		delete markers[path];
+	}
+	sandbox.readfile = previousRead;
 	fixture.probeOutput = 'writer=140\nfrontend=141 fresh\nintegration=ready\nhttps=0\nhttp=1\n';
 	assert.equal(overview(1, false).dns_integration, 'ready');
 	assert.equal(sandbox.overview_cache, undefined);
