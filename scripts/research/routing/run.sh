@@ -41,7 +41,15 @@ elif [[ $fixture == core.py ]]; then
 fi
 if [[ -f $work/lan.sh || $fixture == core.py ]]; then
     cp -- "$1/adguardhome.apk" "$work/"
-    echo 'f4460bec8a90903465838a2297290dfe3b05b975240e0c336f2d6fa4158da6e2  adguardhome.apk' >>"$work/SHA256SUMS"
+    # Both 1.0.1-r2 rebuilds were checked against signed OpenWrt indexes.
+    # Retain the earlier pin for offline experiments using the original inputs.
+    digest=$(sha256sum "$work/adguardhome.apk")
+    case ${digest%% *} in
+        f4460bec8a90903465838a2297290dfe3b05b975240e0c336f2d6fa4158da6e2|\
+        f8e6d629a835f7d779b5834f49d30829fbc945f1cf2e365d13bd6a7c3eb2a78e) ;;
+        *) echo "unexpected test adguardhome.apk" >&2; exit 1 ;;
+    esac
+    printf '%s  adguardhome.apk\n' "${digest%% *}" >>"$work/SHA256SUMS"
 fi
 cd "$work"
 env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C \
