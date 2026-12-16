@@ -78,7 +78,7 @@ reset_settings_fixture() {
 	querylog_process_identity "$$"
 	printf '%s|verified\n' "$QUERYLOG_PROCESS" >"$NORMALIZER_RUNTIME_DIR/querylog-runtime"
 	STORED_ENABLED=1 STORED_WORK=/persistent STORED_VERBOSE=0 STORED_RAM=1
-	STORED_MODE=dnsmasq-upstream STORED_INTERVAL=60
+	STORED_MODE=dnsmasq-upstream STORED_INTERVAL=60 STORED_SYNC=1 PW_DNS_NEW=""
 	RAW_ENABLED=1 RAW_CONFIG=/persistent/AdGuardHome.yaml RAW_MEMORY=1 RAW_INTERVAL=60
 	BASELINE_OK=1 SOCKET_OK=1 INTEGRATION_OK=1 DNS_APPLY_OK=1 RAM_ACTIVE=1 MOUNT_OK=1 RAM_VISIBLE=1
 	DRIFT_AFTER_COMMIT=0 DRIFT_AFTER_REFRESH=0 DRIFT_AT_MATCH=0 PENDING_AT_CHECK=0
@@ -110,7 +110,7 @@ uci() {
 		*) return 1 ;;
 	esac
 }
-config_load() { [ "$1" = adguardhome ] && count config-load; }
+config_load() { CONFIG_luci_passwall_sync="$STORED_SYNC"; [ "$1" = adguardhome ] && count config-load; }
 validate_loaded_merged_sections() { return 0; }
 config_get() {
 	[ "$1" = current ] || return 1
@@ -121,7 +121,7 @@ load_settings() {
 	uci_guard_no_delta "$OFFICIAL_CONFIG" || return $?
 	service_enabled="$STORED_ENABLED" persistent_work_dir="$STORED_WORK"
 	work_dir="$STORED_WORK" verbose="$STORED_VERBOSE" memory_requested="$STORED_RAM"
-	redirect_mode="$STORED_MODE" memory_writeback_interval="$STORED_INTERVAL"
+	redirect_mode="$STORED_MODE" memory_writeback_interval="$STORED_INTERVAL" passwall_sync="$STORED_SYNC"
 	MEMORY_ACTIVE="$RAM_ACTIVE" MEMORY_BACKING_WORK_DIR=/persistent
 }
 uci_config_revision() { echo fixture; }
@@ -130,7 +130,7 @@ settings_commit_persistent() {
 	uci_guard_no_delta "$OFFICIAL_CONFIG" || return $?
 	count commit
 	STORED_ENABLED="$1" STORED_WORK="$2" STORED_VERBOSE="$3"
-	STORED_MODE="$4" STORED_RAM="$5" STORED_INTERVAL="$6"
+	STORED_MODE="$4" STORED_RAM="$5" STORED_INTERVAL="$6" STORED_SYNC="${7:-1}"
 	RAW_ENABLED="$1" RAW_CONFIG="$2/AdGuardHome.yaml" RAW_MEMORY="$5" RAW_INTERVAL="$6"
 	[ "$DRIFT_AFTER_COMMIT" = 0 ] || BASELINE_OK=0
 }
@@ -237,6 +237,41 @@ for change in unchanged forced disk redirect interval dns dns-repair-unchanged c
 		*) assert_count 1 owned-snapshot ;;
 	esac
 done
+
+# Toggling automatic DNS sync in either direction preserves a healthy core
+# and DNS route. Only re-enabling should enqueue a refresh for a stale peer.
+for pair in 10 01 00 11; do
+	reset_settings_fixture
+	STORED_SYNC="${pair%?}"
+	next_sync="${pair#?}"
+	revision="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 1 60 "$STORED_SYNC")"
+	candidate="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 1 60 "$next_sync")"
+	settings_update_job_locked 1 /persistent 0 dnsmasq-upstream 1 60 \
+		"$revision" "$token" "$candidate" 0 "$next_sync"
+	[ "$(tail -n 1 "$states")" = "success:${candidate}:0:${revision}:${candidate}" ]
+	[ "$STORED_SYNC" = "$next_sync" ] && [ "$(cat "$events")" = monitor ] || exit 1
+	case "$pair" in
+		01) [ "$PW_DNS_NEW" = 53335 ] ;;
+		*) [ -z "$PW_DNS_NEW" ] ;;
+	esac
+	case "$pair" in
+		01|10) assert_count 1 commit; [ "$revision" != "$candidate" ] ;;
+		*) assert_count 0 commit; [ "$revision" = "$candidate" ] ;;
+	esac
+done
+
+# A successful rollback must restore the disabled preference too.
+(
+	reset_settings_fixture
+	STORED_SYNC=0
+	revision="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 1 60 0)"
+	candidate="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 1 60)"
+	restart_wrapper_locked() { record full-restart-failed; return 1; }
+	if settings_update_job_locked 1 /persistent 0 dnsmasq-upstream 1 60 \
+	   "$revision" "$token" "$candidate" 1 1; then exit 1; fi
+	assert_count 2 commit
+	[ "$STORED_SYNC" = 0 ] && [ "$(tail -n 1 "$states")" = "failure:${revision}:${candidate}" ] || exit 1
+)
 
 # A failed forced restart must take the existing restore path and report
 # failure even if the previous runtime was successfully restored.

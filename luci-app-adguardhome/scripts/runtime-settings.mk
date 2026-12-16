@@ -18,6 +18,8 @@ load_settings() {
 	else
 		ensure_managed_config_present || return $$?
 	fi
+	# A legacy configuration has no preference. Ignore any previous scalar.
+	unset CONFIG_luci_passwall_sync
 	config_load "$$settings_package" || return 1
 	validate_loaded_merged_sections || {
 		log_error "Merged AdGuard Home UCI must contain exactly the named config and luci sections"
@@ -27,6 +29,10 @@ load_settings() {
 	config_get official_work "$$OFFICIAL_SECTION" work_dir ""
 	configured_work_dir="$${official_work:-$$DEFAULT_WORK_DIR}"
 	config_get redirect_mode "$$PLUGIN_SECTION" redirect "dnsmasq-upstream"
+	case "$${CONFIG_luci_passwall_sync-1}" in
+		1|on|true|yes|enabled) passwall_sync=1 ;;
+		*) passwall_sync=0 ;;
+	esac
 	config_get_bool verbose "$$OFFICIAL_SECTION" verbose 0
 	config_get_bool memory_requested "$$PLUGIN_SECTION" run_from_memory 0
 	config_get memory_writeback_interval "$$PLUGIN_SECTION" memory_writeback_interval \

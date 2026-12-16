@@ -197,15 +197,17 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 [ "$(grep -c '^runtime-settings$' "$events")" = 3 ]
 [ "$(grep -c '^socket$' "$events")" = 3 ]
 
-# Only an initial miss gets a short retry. A slow transition keeps the
-# original number of one-second waits, including when the timer is absent.
+# Only a slow first transition gets two early retries. Keep
+# the original number of one-second waits, including when the timer is absent.
 (
 	eval "$(function_body "$init_file" wait_for_core_stopped)"
 	eval "$(function_body "$init_file" wait_for_dnsmasq_frontend)"
-	early_core_retry() { record early; }
-	for path in fast slow never; do
-		case "$path" in fast) misses=1;; slow) misses=3;; never) misses=100;; esac
+	early_core_retry() { record "early:$1"; }
+	for path in fast second slow never; do
+		case "$path" in fast) misses=1;; second) misses=2;; slow) misses=3;; never) misses=100;; esac
 		: >"$events"
+		short=2
+		[ "$misses" != 1 ] || short=1
 		READY_TIMEOUT=6
 		probes=0
 		dns_port_listening() {
@@ -215,27 +217,29 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 		}
 		rc=0
 		wait_for_core_ready 53335 none /etc/AdGuardHome || rc=$?
-		[ "$(grep -c '^early$' "$events")" = 1 ]
+		[ "$(grep -c '^early:' "$events")" = "$short" ]
+		[ "$(grep '^early:' "$events" | tail -1)" = "early:$short" ]
 		if [ "$path" = never ]; then
-			[ "$rc" = 1 ] && [ "$probes" = 7 ] || exit 1
+			[ "$rc" = 1 ] && [ "$probes" = 8 ] || exit 1
 			[ "$(grep -c '^sleep:1$' "$events")" = 6 ]
 		else
 			[ "$rc" = 0 ]
 			[ "$(grep -c '^runtime-settings$' "$events")" = 3 ]
-			[ "$(grep -c '^sleep:1$' "$events")" = "$((misses + 1))" ]
+			[ "$(grep -c '^sleep:1$' "$events")" = "$((misses - short + 2))" ]
 		fi
 		probes=0
 		: >"$events"
 		dnsmasq_frontend_listening() { probes=$((probes + 1)); [ "$probes" -gt "$misses" ]; }
 		rc=0
 		wait_for_dnsmasq_frontend cfg1 || rc=$?
-		[ "$(grep -c '^early$' "$events")" = 1 ]
+		[ "$(grep -c '^early:' "$events")" = "$short" ]
+		[ "$(grep '^early:' "$events" | tail -1)" = "early:$short" ]
 		if [ "$path" = never ]; then
-			[ "$rc" = 1 ] && [ "$probes" = 7 ] || exit 1
+			[ "$rc" = 1 ] && [ "$probes" = 8 ] || exit 1
 			[ "$(grep -c '^sleep:1$' "$events")" = 5 ]
 		else
 			[ "$rc" = 0 ]
-			[ "$(grep -c '^sleep:1$' "$events" || :)" = "$((misses - 1))" ]
+			[ "$(grep -c '^sleep:1$' "$events" || :)" = "$((misses - short))" ]
 		fi
 		probes=0
 		: >"$events"
@@ -243,13 +247,14 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 		adguard_uid_process_exists() { return 1; }
 		rc=0
 		wait_for_core_stopped || rc=$?
-		[ "$(grep -c '^early$' "$events")" = 1 ]
+		[ "$(grep -c '^early:' "$events")" = "$short" ]
+		[ "$(grep '^early:' "$events" | tail -1)" = "early:$short" ]
 		if [ "$path" = never ]; then
-			[ "$rc" = 1 ] && [ "$probes" = 11 ] || exit 1
+			[ "$rc" = 1 ] && [ "$probes" = 12 ] || exit 1
 			[ "$(grep -c '^sleep:1$' "$events")" = 10 ]
 		else
 			[ "$rc" = 0 ]
-			[ "$(grep -c '^sleep:1$' "$events" || :)" = "$((misses - 1))" ]
+			[ "$(grep -c '^sleep:1$' "$events" || :)" = "$((misses - short))" ]
 		fi
 	done
 	# A PID-free procd response does not waive the UID check.
@@ -257,7 +262,7 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 	official_stopped() { return 0; }
 	adguard_uid_process_exists() { return 0; }
 	if wait_for_core_stopped; then exit 1; fi
-	[ "$(grep -c '^early$' "$events")" = 1 ]
+	[ "$(grep -c '^early:' "$events")" = 2 ]
 	[ "$(grep -c '^sleep:1$' "$events")" = 10 ]
 )
 

@@ -250,6 +250,7 @@ for name in luci-app-adguardhome luci-i18n-adguardhome-zh-cn; do
 		printf '# data block\n# payload-version: %s\n' "$version"
 		printf '# payload-conffile: /etc/AdGuardHome/AdGuardHome.yaml\n# payload-conffile: /root/.luci-app-adguardhome/\n'
 		printf '# payload-yaml-gutter: valid\n'
+		printf '# payload-layout: responsive\n'
 	} >"$out/$name-$version.apk"
 done
 [[ -z ${BAD_CORE_DEPENDENCY:-} ]] || sed -i 's/adguardhome>=0.107.76-r1/adguardhome/' "$out/luci-app-adguardhome-$version.apk"
@@ -275,6 +276,9 @@ case "$1" in
 				css='.adguardhome-view .adguardhome-editor{padding:.75rem}'
 				if grep -qx '# payload-yaml-gutter: valid' "$5"; then
 					css='.adguardhome-view .adguardhome-yaml-viewport{left:var(--adguardhome-yaml-gutter);width:calc(100% - var(--adguardhome-yaml-gutter))}.adguardhome-view .adguardhome-editor{width:100%;padding:.75rem}'
+				fi
+				if grep -qx '# payload-layout: responsive' "$5"; then
+					css="$css @container agh-overview (max-width: 40rem) {}"
 				fi
 				printf '%s\n' "$css" >"$4/www/luci-static/resources/adguardhome/style.css" ;;
 		esac ;;
@@ -366,6 +370,7 @@ check_apk_failure main 'conffile manifest is missing' '/^# payload-conffile:/d'
 check_apk_failure main 'does not preserve its active YAML' '\|^# payload-conffile: /etc/AdGuardHome/AdGuardHome.yaml$|d'
 check_apk_failure main 'does not preserve its private snapshot directory' '\|^# payload-conffile: /root/.luci-app-adguardhome/$|d'
 check_apk_failure main 'embedded version does not match' 's/^# payload-version: .*/# payload-version: 3.0.0-r1/'
+check_apk_failure main 'lost the responsive layout guard' '/^# payload-layout:/d'
 check_apk_failure main 'YAML caret and highlight gutter are misaligned' '/^# payload-yaml-gutter:/d'
 expect_failure 'APK filename does not match' sh "$repo/scripts/verify-apk.sh" "$apk" 3.0.0-r1 \
 	"$temporary/first/$main_name" "$temporary/first/$i18n_name"

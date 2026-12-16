@@ -53,10 +53,11 @@ stage=
 case "$1" in
 	settings_update)
 		kind=settings
-		[ "$#" = 12 ]
+		[ "$#" = 13 ]
 		expected=$8; token=$9; shift 9; candidate=$1; lock=$2
 		case "$3" in 0|1) ;; *) exit 1 ;; esac
 		printf '%s\n' "$3" >/tmp/worker-force
+		printf '%s\n' "$4" >/tmp/worker-sync
 		;;
 	yaml_update_job) kind=yaml; expected=$2; candidate=$3; stage=$4; descriptor=$5; lock=$6; token=$7
 		test -r "/proc/self/fd/$descriptor" ;;

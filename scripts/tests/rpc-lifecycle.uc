@@ -44,6 +44,7 @@ function wait(submit, method, handoff) {
 
 uloop.init();
 let settings = call('get_settings');
+check(settings.passwall_sync === true, 'Missing sync preference should default to on');
 let descriptors = length(lsdir('/proc/self/fd'));
 function read_batch(stall, large) {
 	let replies = 0;
@@ -120,6 +121,7 @@ for (let mode in ['success', 'failure', 'capacity', 'readonly', 'resumed', 'succ
 	}
 	let result = wait(submit, 'get_settings_update', mode == 'handoff');
 	check(readfile('/tmp/worker-force') == '0\n', 'Ordinary Apply did not send the default zero flag');
+	check(readfile('/tmp/worker-sync') == '1\n', 'Ordinary Apply did not preserve sync');
 	check(result.ok == (mode == 'success' || mode == 'handoff'), `${mode}: incorrect result`);
 	check(!!result.indeterminate == (mode == 'exit'), `${mode}: incorrect recovery`);
 	if (mode == 'capacity')
@@ -152,8 +154,11 @@ for (let force in [false, true]) {
 
 writefile('/tmp/worker-mode', 'success');
 settings.force_restart = true;
+settings.passwall_sync = false;
 check(wait(call('set_settings', settings), 'get_settings_update').ok, 'Forced settings submission failed');
 check(readfile('/tmp/worker-force') == '1\n', 'Forced Apply did not reach the worker');
+check(readfile('/tmp/worker-sync') == '0\n', 'Forced Apply lost the disabled preference');
+settings.passwall_sync = true;
 for (let flag in [null, 0, 1, '1', 'true', [], {}]) {
 	settings.force_restart = flag;
 	check(!!call('set_settings', settings).error, 'Nonboolean force flag was accepted');

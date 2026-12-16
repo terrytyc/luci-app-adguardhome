@@ -83,7 +83,13 @@ reject 53335 none 0
 exec 199<"$INTEGRATION_LOCK"
 /usr/bin/flock -x 199
 reject 53335 none 443 3000
-/usr/bin/flock -u 199
+# A monitor finishing a short check should not remove the management
+# link for the next poll interval. The previous request must still time out.
+( env sleep 0.05 && /usr/bin/flock -u 199 ) &
+writer=$!
+LIVE=1
+expect 'integration=none\nhttps=1\nhttp=0' 1 53335 none 443 3000
+wait "$writer"
 exec 199<&-
 INTEGRATION_LOCK="$test_tmp/missing"
 reject 53335 none 0 0

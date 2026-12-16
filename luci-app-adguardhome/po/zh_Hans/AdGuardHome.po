@@ -162,13 +162,19 @@ msgstr "启用"
 msgid "Listening port"
 msgstr "监听端口"
 
-msgid "DNS redirect mode"
-msgstr "DNS 重定向模式"
+msgid "DNS integration mode"
+msgstr "DNS 集成模式"
 
 msgid "None"
 msgstr "无"
 
-msgid "Use AdGuard Home as dnsmasq upstream"
+msgid "PassWall direct DNS sync"
+msgstr "Passwall直连DNS联动"
+
+msgid "Sync direct DNS only when set to Automatic in PassWall or PassWall2. Manual settings stay unchanged. With sync off, either service may still select AdGuard Home. If automatic DNS still points to a retired port, the plugin requests a fallback."
+msgstr "仅联动 PassWall / PassWall2 中设为「自动」的直连 DNS，手动设置不变。取消勾选后，两者仍可自行选用 AdGuard Home。若自动直连 DNS 指向已停用的旧端口，插件仍会通知分流服务回退。"
+
+msgid "Upstream for dnsmasq"
 msgstr "作为 dnsmasq 上游"
 
 msgid "Redirect port 53"

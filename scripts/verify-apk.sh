@@ -147,7 +147,12 @@ version_file=$main_root/usr/share/luci-app-adguardhome/version
 	[ "$(cat "$version_file")" = "$expected_version" ] ||
 	die 'main APK embedded version does not match package metadata'
 
-# Check the shipped CSS, since SDK compression can change valid source padding.
+# Check the actual package. The SDK csstidy can drop the @container guard
+# while leaving its mobile rules in the desktop stylesheet.
+css="$main_root/www/luci-static/resources/adguardhome/style.css"
+grep -Fq '@container agh-overview (max-width: 40rem) {' "$css" ||
+	die 'main APK lost the responsive layout guard'
+
 awk 'BEGIN { RS = "}" }
 	{ gsub(/[[:space:]]/, "") }
 	/^\.adguardhome-view\.adguardhome-yaml-viewport\{/ {
@@ -158,7 +163,7 @@ awk 'BEGIN { RS = "}" }
 		if (index($0, "width:100%") && !index($0, "--adguardhome-yaml-gutter")) editor = 1
 	}
 	END { exit !(viewport && editor) }
-' "$main_root/www/luci-static/resources/adguardhome/style.css" ||
+' "$css" ||
 	die 'main APK YAML caret and highlight gutter are misaligned'
 
 for hook in pre-install post-install pre-deinstall post-deinstall pre-upgrade post-upgrade; do

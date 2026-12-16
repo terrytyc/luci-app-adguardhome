@@ -185,15 +185,15 @@ assert.ok(!coreBlock.includes("'config_file'"),
 for (const option of [ 'redirect', 'run_from_memory', 'memory_writeback_interval' ])
 	assert.ok(coreBlock.includes(`'${option}'`),
 		`plugin option ${option} must share the visible settings section`);
-const pluginOptions = [ 'redirect', 'run_from_memory', 'memory_writeback_interval' ];
+const pluginOptions = [ 'redirect', 'passwall_sync', 'run_from_memory', 'memory_writeback_interval' ];
 for (let i = 0; i < pluginOptions.length; i++) {
 	const start = coreBlock.indexOf(`'${pluginOptions[i]}'`);
 	const end = coreBlock.indexOf(`'${pluginOptions[i + 1] ?? '_change_credentials'}'`, start + 1);
 	assert.match(coreBlock.slice(start, end), /option\.ucisection = LUCI_SECTION_NAME;/,
 		`plugin option ${pluginOptions[i]} must still read and write the luci data section`);
 }
-assert.equal((coreBlock.match(/option\.ucisection = LUCI_SECTION_NAME;/g) ?? []).length, 3,
-	'only the three plugin-owned options may be redirected to the luci data section');
+assert.equal((coreBlock.match(/option\.ucisection = LUCI_SECTION_NAME;/g) ?? []).length, pluginOptions.length,
+	'only the plugin-owned options may be redirected to the luci data section');
 assert.ok(coreBlock.indexOf("'_change_credentials'") >
 	coreBlock.indexOf("'memory_writeback_interval'"),
 	'the account action must be the final settings row');
@@ -221,7 +221,7 @@ const hiddenIntervalMap = {
 				'config.enabled': '1',
 				'config.work_dir': '/etc/AdGuardHome',
 				'config.verbose': '0',
-				'luci.redirect': 'dnsmasq-upstream',
+				'luci.redirect': 'none',
 				'luci.run_from_memory': '0',
 				'luci.memory_writeback_interval': null,
 			}[`${section}.${option}`];
@@ -232,9 +232,9 @@ vm.createContext(settingsSandbox);
 vm.runInContext(`${settingsFromMapSource}; this.settingsFromMap = settingsFromMap;`, settingsSandbox);
 const hiddenIntervalCandidate = settingsSandbox.settingsFromMap(
 	hiddenIntervalMap,
-	'a'.repeat(64),
-	60,
+	{ revision: 'a'.repeat(64), memoryWritebackInterval: 60, passwallSync: false },
 );
+assert.equal(hiddenIntervalCandidate.passwallSync, false, 'a hidden flag must retain its disabled value');
 assert.equal(hiddenIntervalCandidate.runFromMemory, false);
 assert.equal(hiddenIntervalCandidate.memoryWritebackInterval, 60,
 	'a RAM-off save must retain the loaded write-back interval');

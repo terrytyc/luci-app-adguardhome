@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/ram-paths.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.8.18
+PKG_VERSION:=3.8.19
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -16,6 +16,8 @@ PKG_LICENSE:=Apache-2.0 BSD-3-Clause
 
 LUCI_TITLE:=LuCI support for AdGuard Home
 LUCI_PKGARCH:=all
+# The SDK csstidy drops @container and leaks mobile rules onto wide screens.
+LUCI_MINIFY_CSS:=0
 LUCI_DEPENDS:=+luci-base +rpcd-mod-ucode +ucode-mod-digest +ucode-mod-uloop +flock +procd-ujail +dnsmasq +firewall4 +adguardhome +rsync
 LUCI_EXTRA_DEPENDS:=adguardhome (>=0.107.76-r1)
 LUCI_DESCRIPTION:=LuCI integration for the packaged AdGuard Home service

@@ -56,6 +56,7 @@ const callSetSettings = rpc.declare({
 		'memory_writeback_interval',
 		'revision',
 		'force_restart',
+		'passwall_sync',
 	],
 	expect: { '': {} },
 	reject: true,
@@ -385,6 +386,7 @@ function normalizeSettings(result) {
 	if (typeof result?.enabled !== 'boolean' ||
 	    typeof result?.verbose !== 'boolean' ||
 	    typeof result?.run_from_memory !== 'boolean' ||
+	    (result.passwall_sync !== undefined && typeof result.passwall_sync !== 'boolean') ||
 	    validateWorkDir(null, workDir, true) !== true ||
 	    ![ 'none', 'dnsmasq-upstream', 'redirect' ].includes(result?.redirect) ||
 	    !Number.isInteger(interval) || interval < 0 ||
@@ -398,6 +400,7 @@ function normalizeSettings(result) {
 		workDir,
 		verbose: result.verbose,
 		redirect: result.redirect,
+		passwallSync: result.passwall_sync ?? true,
 		runFromMemory: result.run_from_memory,
 		memoryWritebackInterval: interval,
 		revision: result.revision,
@@ -418,17 +421,19 @@ function settingsMapData(settings) {
 		},
 		luci: {
 			redirect: settings.redirect,
+			passwall_sync: settings.passwallSync ? '1' : '0',
 			run_from_memory: settings.runFromMemory ? '1' : '0',
 			memory_writeback_interval: String(settings.memoryWritebackInterval),
 		},
 	};
 }
 
-function settingsFromMap(map, revision, fallbackInterval) {
+function settingsFromMap(map, committed) {
 	const get = (section, option) => map.data.get('json', section, option);
 	const workDir = String(get(CORE_SECTION_NAME, 'work_dir') ?? '');
 	const intervalValue = get(LUCI_SECTION_NAME, 'memory_writeback_interval');
-	const interval = Number(intervalValue == null ? fallbackInterval : intervalValue);
+	const interval = Number(intervalValue ?? committed.memoryWritebackInterval);
+	const sync = get(LUCI_SECTION_NAME, 'passwall_sync');
 	if (!Number.isInteger(interval) || interval < 0 ||
 	    interval > MAX_MEMORY_WRITEBACK_INTERVAL)
 		throw new Error(_('The memory write-back interval is invalid.'));
@@ -438,9 +443,10 @@ function settingsFromMap(map, revision, fallbackInterval) {
 		workDir,
 		verbose: get(CORE_SECTION_NAME, 'verbose') === '1',
 		redirect: String(get(LUCI_SECTION_NAME, 'redirect') ?? ''),
+		passwallSync: sync == null ? committed.passwallSync : sync === '1',
 		runFromMemory: get(LUCI_SECTION_NAME, 'run_from_memory') === '1',
 		memoryWritebackInterval: interval,
-		revision,
+		revision: committed.revision,
 	};
 }
 
@@ -702,15 +708,27 @@ return view.extend({
 		option = coreSection.option(
 			form.ListValue,
 			'redirect',
-			_('DNS redirect mode'),
+			_('DNS integration mode'),
 			_('The listening port is read from YAML. For PassWall or PassWall2, use AdGuard Home as dnsmasq upstream. Redirecting port 53 may bypass either DNS routing or AdGuard Home, depending on rule order.'),
 		);
 		option.ucisection = LUCI_SECTION_NAME;
 		option.value('none', _('None'));
-		option.value('dnsmasq-upstream', _('Use AdGuard Home as dnsmasq upstream'));
+		option.value('dnsmasq-upstream', _('Upstream for dnsmasq'));
 		option.value('redirect', _('Redirect port 53'));
 		option.default = 'dnsmasq-upstream';
 		option.rmempty = false;
+
+		option = coreSection.option(
+			form.Flag,
+			'passwall_sync',
+			_('PassWall direct DNS sync'),
+			_('Sync direct DNS only when set to Automatic in PassWall or PassWall2. Manual settings stay unchanged. With sync off, either service may still select AdGuard Home. If automatic DNS still points to a retired port, the plugin requests a fallback.'),
+		);
+		option.ucisection = LUCI_SECTION_NAME;
+		option.default = '1';
+		option.rmempty = false;
+		option.retain = true;
+		option.depends(`${map.config}.${CORE_SECTION_NAME}.redirect`, 'dnsmasq-upstream');
 
 		option = coreSection.option(
 			form.ListValue,
@@ -1067,11 +1085,13 @@ return view.extend({
 		}
 	},
 
+	// Only local rejections return false. Once a write may have reached
+	// rpcd, refresh the service state even if its reply was lost.
 	async submitSettings(forceRestart = false) {
 		const scope = this.pageScope;
 		const map = this.settingsMap;
 		if (!map || !operation.isPageActive(scope) || !L.hasViewPermission())
-			return;
+			return false;
 		const revision = this.committedSettings?.revision;
 		if (typeof revision !== 'string' || !/^[0-9a-f]{64}$/.test(revision)) {
 			const operationTicket = operation.start();
@@ -1079,9 +1099,10 @@ return view.extend({
 				_('The current settings state is unknown. Reload this page before applying settings again.'),
 				operationTicket,
 			);
-			return;
+			return false;
 		}
 
+		let candidate;
 		try {
 			// Value and ListValue write only changes relative to their loaded
 			// cfgvalue. Discard any partial parse from an earlier failed attempt
@@ -1089,23 +1110,19 @@ return view.extend({
 			updateSettingsMap(map, this.committedSettings);
 			map.checkDepends();
 			await map.parse();
+			candidate = settingsFromMap(map, this.committedSettings);
 		} catch (error) {
 			// JSONMap.parse(), unlike map.save(), does not display its rejected
 			// promise. Surface validation errors even when the field is offscreen.
 			if (operation.isPageActive(scope))
 				operation.failure(_('Unable to apply settings: %s').format(errorMessage(error)));
-			return;
+			return false;
 		}
 		if (!operation.isPageActive(scope))
-			return;
+			return false;
 
 		const operationTicket = operation.start();
 		try {
-			const candidate = settingsFromMap(
-				map,
-				revision,
-				this.committedSettings?.memoryWritebackInterval,
-			);
 			let response = null;
 			try {
 				response = await operation.requestActive(() => callSetSettings(
@@ -1117,6 +1134,7 @@ return view.extend({
 					candidate.memoryWritebackInterval,
 					candidate.revision,
 					forceRestart,
+					candidate.passwallSync,
 				), scope);
 			} catch (error) {
 				if (operation.isPageInactiveError(error) || !operation.isPageActive(scope))
@@ -1208,7 +1226,7 @@ return view.extend({
 		return this.trackSettingsAction(this.submitSettings(mode === '1'), true);
 	},
 
-	trackSettingsAction(submission, refresh) {
+	async trackSettingsAction(submission, refresh) {
 		const scope = this.pageScope;
 		// The LuCI modal does not trap keyboard focus. Keep fields out of
 		// the tab order until the map has finished replacing its controls.
@@ -1217,18 +1235,23 @@ return view.extend({
 			root.inert = true;
 		this.settingsSubmission = submission;
 		this.updateMemoryWritebackButton();
-		return submission.finally(() => {
-			if (this.settingsSubmission !== submission)
-				return;
-			this.settingsSubmission = null;
-			if (root)
-				root.inert = false;
-			if (!operation.isPageActive(scope))
-				return;
-			this.updateMemoryWritebackButton();
-			if (refresh)
-				this.refreshOverviewStatus(scope);
-		});
+		try {
+			const result = await submission;
+			if (result === false)
+				refresh = false;
+			return result;
+		} finally {
+			if (this.settingsSubmission === submission) {
+				this.settingsSubmission = null;
+				if (root)
+					root.inert = false;
+				if (operation.isPageActive(scope)) {
+					this.updateMemoryWritebackButton();
+					if (refresh)
+						this.refreshOverviewStatus(scope);
+				}
+			}
+		}
 	},
 
 	handleReset() {

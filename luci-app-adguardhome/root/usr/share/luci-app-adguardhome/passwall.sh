@@ -43,7 +43,7 @@ stale_direct() {
 # 5 = PassWall would select an empty automatic resolver.
 # Never start a disabled, stopped, ACL-only or manually pinned service.
 needs_refresh() {
-	local mode transaction result=0
+	local mode transaction result=0 config=/etc/config/adguardhome
 	target="$new"
 	[ -x "$service" ] || return 1
 	# PassWall removes its cache while restarting. Probe its lock without
@@ -63,10 +63,12 @@ needs_refresh() {
 	   [ "$mode" = restore ]; then
 		case "$transaction" in ''|*[!0-9]*) ;; *) [ ! -d "/proc/$transaction" ] || return 2 ;; esac
 	fi
-	# A UCI commit replaces the file. Pin both inodes across the reads so
+	# A UCI commit replaces the file. Pin the inodes across the reads so
 	# a late commit (including an equal-size edit) invalidates the decision.
 	# These are read-only descriptors, not locks. Close them before restart.
 	[ -f "/etc/config/$pw" ] && [ -f /etc/config/dhcp ] || return 2
+	# Retirement after removal does not require a surviving plugin config.
+	[ -f "$config" ] || config=/dev/null
 	{
 		config_allows_refresh || result=$?
 		[ "$result" != 4 ] || return 4
@@ -77,13 +79,14 @@ needs_refresh() {
 		fi
 		[ "/etc/config/$pw" -ef /proc/self/fd/5 ] &&
 			[ /etc/config/dhcp -ef /proc/self/fd/6 ] &&
+			[ "$config" -ef /proc/self/fd/9 ] &&
 			! edits_pending || return 2
-	} 5<"/etc/config/$pw" 6</etc/config/dhcp || return 2
+	} 5<"/etc/config/$pw" 6</etc/config/dhcp 9<"$config" || return 2
 	return "$result"
 }
 
 config_allows_refresh() {
-	local allowed owner committed changes package port first smartdns=0
+	local allowed owner committed changes package port first sync smartdns=0
 	# The helper can commit both packages while regenerating the resolver.
 	# Leave edits in other, unrelated UCI packages alone.
 	for package in "$pw" dhcp; do
@@ -120,6 +123,13 @@ config_allows_refresh() {
 		if (!nodes && mode !== null && mode !== "" && mode !== "auto") exit(0);
 		let owner = u.get("dhcp", "@dnsmasq[0]", "luci_adguardhome_owner") ?? "";
 		if (type(owner) != "string") exit(2);
+		// Recheck committed settings after waits, including joined events.
+		let sync = true;
+		if (length(owner)) {
+			if (!u.load("/etc/config/adguardhome")) exit(2);
+			let value = u.get("adguardhome", "luci", "passwall_sync") ?? "1";
+			sync = index(["1", "on", "true", "yes", "enabled"], value) >= 0;
+		}
 		// Both apps use the first server without a domain selector.
 		// A DHCP edit can change that server without clearing our marker.
 		function first_server(servers) {
@@ -145,11 +155,11 @@ config_allows_refresh() {
 		}
 		let local = match(first ?? "", /^127\.0\.0\.1(#([0-9]+))?(,|$)/);
 		let port = local ? (local[2] ?? "53") : "";
-		print(nodes ? "nodes:" : "auto:", port, ":", owner);
+		print(nodes ? "nodes:" : "auto:", sync ? "1:" : "0:", port, ":", owner);
 	' "$pw" "$option" "$smartdns")" || return 2
 	case "$allowed" in
-		auto:*:*) ;;
-		nodes:*:*)
+		auto:[01]:*:*) ;;
+		nodes:[01]:*:*)
 			# PW2 pins the core to TCP but resolves node names using AUTO_DNS.
 			# Refresh only when the generated node list uses this endpoint.
 			local file=/tmp/etc/passwall2/acl/acl_default_dnsmasq.d/001-server.conf line match=0
@@ -163,23 +173,25 @@ config_allows_refresh() {
 		*) return 1 ;;
 	esac
 	allowed="${allowed#*:}"
+	sync="${allowed%%:*}"
+	allowed="${allowed#*:}"
 	first="${allowed%%:*}"
 	owner="${allowed#*:}"
 	if [ -n "$owner" ]; then
 		# Absolute tuples see committed state even if LuCI is editing AGH.
-		[ "$deferred" = 1 ] || [ -n "$new" ] || return 1
 		committed="$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_owner)" || return 2
 		[ "$owner" = "$committed" ] || return 1
 		port="$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_upstream)" || return 2
 		case "$port" in ''|*[!0-9]*) return 2 ;; esac
 		# Several changes may have joined a wait. Use the current port
 		# only after verifying that the committed owner is still ours.
-		[ "$deferred" = 0 ] || target="$port"
-		[ "$target" = "$port" ] || return 1
-		[ "$first" != "$target" ] || return 0
+		if [ "$sync" = 1 ]; then
+			[ "$deferred" = 0 ] || target="$port"
+			if [ "$target" = "$port" ] && [ "$first" = "$port" ]; then return 0; fi
+		fi
 	fi
-	# A new default takes precedence over a leftover owner. Only retire
-	# our old endpoint, and leave it alone if the user selected it again.
+	# PassWall can pick up our port on its own. Even with sync off or a
+	# newer owner, retire only that exact old port if no longer selected.
 	target=""
 	[ "$first" != "$old" ] && stale_direct
 }

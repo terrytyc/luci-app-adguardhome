@@ -112,8 +112,9 @@ apply_luci_settings() {
 		let s = json(require("fs").stdin.read("all"));
 		if (!s.enabled || !s.revision) exit(1);
 		s.force_restart = ARGV[0] == "true";
+		if (length(ARGV[1])) s.passwall_sync = ARGV[1] == "true";
 		printf("%J", s);
-	' "$1") || fail 'Settings snapshot unavailable'
+	' "$1" "${2:-}") || fail 'Settings snapshot unavailable'
 	token=$(ubus -S call luci.adguardhome set_settings "$settings" | jsonfilter -e '@.token') ||
 		fail 'settings job not accepted'
 	for attempt in $(seq 1 60); do

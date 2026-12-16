@@ -106,7 +106,7 @@ load_settings() {
 }
 # The injected commit failure occurs after writing the requested values.
 settings_persistent_matches() {
-	[ "$*" = '1 /etc/AdGuardHome 1 dnsmasq-upstream 1 120' ] && [ "$COMMIT_CALLS" = 1 ]
+	[ "$*" = '1 /etc/AdGuardHome 1 dnsmasq-upstream 1 120 1' ] && [ "$COMMIT_CALLS" = 1 ]
 }
 settings_current_revision() { printf '%s\n' "$revision"; }
 OFFICIAL_CONFIG=adguardhome

@@ -193,6 +193,7 @@ async function runSettingsSubmissionScenario(kind, mode) {
 		[ 'config.work_dir', '/mnt/storage/AdGuardHome' ],
 		[ 'config.verbose', '1' ],
 		[ 'luci.redirect', 'redirect' ],
+		[ 'luci.passwall_sync', '0' ],
 		[ 'luci.run_from_memory', '1' ],
 		[ 'luci.memory_writeback_interval', '77' ],
 	]);
@@ -1685,11 +1686,12 @@ async function main() {
 		77,
 		'a'.repeat(64),
 		false,
+		false,
 	], 'the frontend settings update must not submit the derived config_file');
 	for (const mode of [ '0', '1' ]) {
 		const result = await runSettingsSubmissionScenario('success', mode);
 		assert.deepEqual(result.setArguments, [
-			...successfulSettings.setArguments.slice(0, -1), mode === '1',
+			...successfulSettings.setArguments.slice(0, -2), mode === '1', false,
 		], `Apply mode ${mode} must propagate its restart choice to the settings RPC`);
 		assert.equal(result.setCalls, 1, 'each Apply action must submit exactly one transaction');
 		assert.deepEqual(result.timerDelays, mode === '1' ? [ 1000 ] : [ 200 ],

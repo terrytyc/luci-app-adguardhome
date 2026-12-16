@@ -14,6 +14,11 @@ mkdir -p "$box/etc/init.d" "$box/var/lock" "$box/etc/config" "$box/tmp/.uci"
 cat >"$box/worker" <<'MOCK'
 flock() {
 	if [ "$1" = -x ]; then echo waiting >>"$box/contenders"; fi
+	# Commit the off switch and clear the pending edit at lease handoff.
+	if [ "$scenario:$1:$2" = deferred_off:-x:-n ]; then
+		printf '0\n' >"$box/etc/config/adguardhome"
+		rm "$box/tmp/.uci/$app"
+	fi
 	/usr/bin/flock "$@"
 }
 logger() { printf '%s\n' "$*" >>"$box/log"; }
@@ -23,6 +28,7 @@ sleep() {
 		late_cache:5) cp "$box/fresh" "$box/tmp/etc/$app/var" ;;
 		stale_cache:5) cp "$box/stale" "$box/tmp/etc/$app/var" ;;
 		stopped:5) rm -f "$box/tmp/etc/$app/var" ;;
+		upgrade_off:5|retry_off:5) printf '0\n' >"$box/etc/config/adguardhome" ;;
 	esac
 	if [ -f "$box/busy" ] && [ "$1" -gt 0 ]; then mv "$box/busy" "$box/retried"; fi
 	if [ "$1" = 5 ]; then rm -f "$box/removing"; fi
@@ -33,16 +39,21 @@ late_edit() {
 	case "$scenario" in
 		late_disable|late_manual|late_commit) package="$app" ;;
 		late_dhcp) package=dhcp ;;
+		late_off) package=adguardhome ;;
 		late_pending) echo staged >"$box/tmp/.uci/$app"; return 0 ;;
 		late_dhcp_pending) echo staged >"$box/tmp/.uci/dhcp"; return 0 ;;
 		*) return 0 ;;
 	esac
-	printf x >"$box/replacement"
+	printf '0\n' >"$box/replacement"
 	mv "$box/replacement" "$box/etc/config/$package"
 	: >"$box/edited"
 }
 # The installed-package scenario exercises the real ucode decision.
 ucode() {
+	local sync=1
+	if [ -n "$target_port" ]; then
+		IFS= read -r sync <"$box/etc/config/adguardhome" || return 2
+	fi
 	case "$3:$4" in
 		passwall:direct_dns_mode|passwall2:direct_dns_protocol) ;;
 		*) return 2 ;;
@@ -52,16 +63,16 @@ ucode() {
 		disabled|manual|smartdns) return 0 ;;
 		disable) [ ! -s "$box/events" ] || return 0 ;;
 		late_disable|late_manual) [ ! -f "$box/edited" ] || return 0 ;;
-		read_failed) echo auto::; return 2 ;;
+		read_failed) echo auto:1::; return 2 ;;
 		stop_during_check) rm -f "$box/tmp/etc/$app/var" ;;
-		superseded) if [ -s "$box/events" ]; then echo auto::other; return; fi ;;
-		replaced) echo auto::other; return ;;
-		user_default) echo auto::token; return ;;
+		superseded) if [ -s "$box/events" ]; then echo auto:1::other; return; fi ;;
+		replaced) echo auto:1::other; return ;;
+		user_default) echo auto:1::token; return ;;
 		empty_field) echo empty; return ;;
-		retained) echo "auto:53335:${target_port:+token}"; return ;;
+		retained) echo "auto:1:53335:${target_port:+token}"; return ;;
 	esac
 	late_edit
-	echo "auto:$target_port:${target_port:+token}"
+	echo "auto:$sync:$target_port:${target_port:+token}"
 }
 # Both PassWall variants use sed -i even for unrelated runtime fields.
 # Change the file while the worker has the previous inode open.
@@ -85,10 +96,11 @@ uci() {
 	case "$1:${2:-}" in
 		changes:*)
 			if [ "$scenario" = edit ] && [ -s "$box/events" ]; then echo "$2.pending=1"; fi
+			if [ "$scenario" = deferred_off ] && [ -s "$box/tmp/.uci/$2" ]; then echo "$2.pending=1"; fi
 			case "$scenario:$2" in
 				pending:dhcp|pending_pw:passwall|pending_pw:passwall2) echo "$2.pending=1" ;;
 			esac ;;
-		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_owner) [ -n "$target_port" ] && echo token ;;
+		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_owner) echo token ;;
 		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_upstream) [ -n "$target_port" ] && echo "$target_port" ;;
 		*) return 1 ;;
 	esac
@@ -119,12 +131,13 @@ fi
 if [ /proc/self/fd/5 -ef "$box/etc/config/${0##*/}" ] ||
    [ /proc/self/fd/6 -ef "$box/etc/config/dhcp" ] ||
    [ /proc/self/fd/7 -ef "$box/var/lock/AdGuardHome-passwall.lock" ] ||
-   [ /proc/self/fd/8 -ef "$box/var/lock/AdGuardHome-integration.lock" ]; then
+   [ /proc/self/fd/8 -ef "$box/var/lock/AdGuardHome-integration.lock" ] ||
+   [ /proc/self/fd/9 -ef "$box/etc/config/adguardhome" ]; then
 	echo inherited >>"$box/events"
 fi
 echo "${0##*/} $1" >>"$box/events"
 case "$scenario" in
-	failed|edit|disable|stopped|superseded) exit 1 ;;
+	failed|edit|disable|stopped|superseded|retry_off) exit 1 ;;
 	noop) exit 0 ;;
 	mixed) [ "$(wc -l <"$box/events")" = 2 ] && exit 0; exit 1 ;;
 	transient|concurrent_failure|late_cache|stale_cache)
@@ -151,8 +164,15 @@ cache() {
 check() {
 	export app scenario="$1" target_port="$3"
 	rm -f "$box/edited" "$box/final_read" "$box/tmp/.uci/$app" "$box/tmp/.uci/dhcp"
-	printf y >"$box/etc/config/$app"
-	printf y >"$box/etc/config/dhcp"
+	printf '1\n' >"$box/etc/config/$app"
+	printf '1\n' >"$box/etc/config/dhcp"
+	printf '1\n' >"$box/etc/config/adguardhome"
+	case "$scenario" in
+		off|off_new_owner) printf '0\n' >"$box/etc/config/adguardhome" ;;
+		deferred_off) echo staged >"$box/tmp/.uci/$app" ;;
+		uninstalled) rm "$box/etc/config/adguardhome" ;;
+	esac
+	case "$scenario" in off_new_owner|new_owner) target_port=53336 ;; esac
 	: >"$box/delays"
 	: >"$box/contenders"
 	if [ "$scenario" = immediate_stop ]; then target_port=""; fi
@@ -182,7 +202,8 @@ check() {
 			[ -f "$box/edited" ] && [ "$(cat "$box/delays")" = "$(printf '1\n5')" ] || exit 1 ;;
 		failed|noop|mixed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15')" ] ;;
 		locked|pending|pending_pw|edit|late_pending|late_dhcp_pending|read_failed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15\n30\n60\n120\n240')" ] ;;
-		transient|late_cache|stale_cache|missing|disable|stopped|superseded|late_disable|late_manual|late_commit|late_dhcp)
+		deferred_off) [ ! -e "$box/tmp/.uci/$app" ] || exit 1 ;;
+		transient|late_cache|stale_cache|missing|disable|stopped|superseded|late_disable|late_manual|late_commit|late_dhcp|late_off|upgrade_off|retry_off)
 			[ "$(cat "$box/delays")" = "$(printf '1\n5')" ] ;;
 		empty_field) [ "$(grep -c 'empty automatic DNS address' "$box/log")" = 1 ] &&
 			[ "$(cat "$box/delays")" = 1 ] || exit 1 ;;
@@ -201,6 +222,22 @@ for app in passwall passwall2; do
 	ln -s "$box/service" "$box/etc/init.d/$app"
 	check start '' 53335 "$isp" restart
 	check stop 53335 '' "$agh" restart
+	check off '' 53335 "$isp"
+	check off 53335 53335 "$isp"
+	check off 53335 53336 "$isp"
+	check off 53335 53336 "$agh" restart
+	check off 53335 '' "$agh" restart
+	check uninstalled 53335 '' "$agh" restart
+	check late_off '' 53335 "$isp"
+	check retry_off '' 53335 "$isp" restart
+	check deferred_off '' 53335 "$isp"
+	check deferred_off 53335 53336 "$agh" restart
+	# A delayed withdrawal may find a newer upstream already installed.
+	check new_owner 53335 '' "$agh" restart
+	check off_new_owner 53335 '' "$agh" restart
+	check off_new_owner 53335 53337 "$agh" restart
+	check off_new_owner 53335 53337 "$isp"
+	check off_new_owner 53336 '' 127.0.0.1#53336
 	check port_change 53335 53336 "$agh" restart
 	check user_default 53335 53336 "$agh" restart
 	check user_default 53335 53336 "$isp"
@@ -252,6 +289,8 @@ for app in passwall passwall2; do
 	check concurrent '' 53335 "$isp" restart
 	check concurrent_failure '' 53335 "$isp" 2
 	if [ "$app" = passwall ]; then check smartdns '' 53335 "$isp"; fi
+	: >"$box/removing"
+	check upgrade_off '' 53335 "$isp"
 	: >"$box/removing"
 	check upgrading '' 53335 "$isp" restart
 	[ ! -e "$box/removing" ]

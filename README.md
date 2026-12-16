@@ -49,7 +49,7 @@ apk add --upgrade luci-app-adguardhome@terrytyc luci-i18n-adguardhome-zh-cn@terr
 
 APK 前置钩子看不到完整的依赖求解结果。隐式依赖、改名的本地 APK 或其他前端可能无法提前识别。此时若将替换核心，请先运行 `/etc/init.d/AdGuardHome stop`，确认成功并且 RAM 数据已写回后再操作。完成后请同时核实安装检查、实际运行目录和 DNS。即使 APK 返回成功，仍应检查钩子报错。
 
-## 🧭 DNS 模式
+## 🧭 DNS 集成模式
 
 | 模式 | 工作方式 |
 | --- | --- |
@@ -76,6 +76,10 @@ APK 前置钩子看不到完整的依赖求解结果。隐式依赖、改名的�
 ### 与 PassWall 或 PassWall2 一起使用
 
 AdGuard Home 选“作为 dnsmasq 上游”，PassWall 或 PassWall2 保持直连 DNS 自动。PassWall 支持 dnsmasq 和 ChinaDNS-NG，也支持已安装 SmartDNS 且直连列表留空的情况。一次只启用一个分流插件。按实际生成的配置识别入口，无需在 AdGuard Home 复制分流规则。
+
+**Passwall直连DNS联动** 仅适用于 PassWall / PassWall2 中设为「自动」的直连 DNS，手动设置不变。选「作为 dnsmasq 上游」时显示，默认勾选。单独改这个开关不会重启运行正常、启动配置未变的核心。切换 DNS 集成模式会保留上次保存的勾选状态。
+
+取消勾选后，插件不再主动刷新分流服务来选用 AdGuard Home。dnsmasq 上游保持不变，PassWall 或 PassWall2 自行启动时仍可能选用它。若停机或换端口后自动直连仍指向失效的旧端口，插件仍会通知分流服务回退。已经发出的刷新请求无法撤回。该开关对应 `adguardhome.luci.passwall_sync`，可设为 `1` 或 `0`。
 
 | PassWall 的 DNS 劫持 | 解析路径 |
 | --- | --- |

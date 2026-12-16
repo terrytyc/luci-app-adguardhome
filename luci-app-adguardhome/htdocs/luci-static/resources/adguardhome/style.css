@@ -6,29 +6,89 @@
 	margin-inline: 0;
 }
 
-.adguardhome-view .adguardhome-status-grid {
+.adguardhome-view #cbi-json {
+	container: agh-overview / inline-size;
+}
+
+/* Keep the status list and LuCI form on the same columns across themes. */
+.adguardhome-view .adguardhome-status-grid,
+.adguardhome-view #cbi-json-config {
 	display: grid;
-	gap: 1rem;
-	margin: 0 1rem 1rem;
+	gap: .875rem;
+	grid-template-columns: minmax(0, 1fr);
+	box-sizing: border-box;
+	margin: 0;
+	padding: 0 var(--section-inset, 1rem) 1.25rem;
+}
+
+.adguardhome-view .adguardhome-status-grid > div,
+.adguardhome-view #cbi-json-config > .cbi-value:where(:not(.hidden):not([hidden])) {
+	display: grid;
+	align-items: start;
+	grid-template-columns: min(12.5rem, 34%) minmax(0, 1fr);
+	column-gap: 1rem;
+	min-width: 0;
+	margin: 0;
+	padding: 0;
+	border: 0;
+	line-height: 1.5;
+}
+
+.adguardhome-view .adguardhome-status-grid {
+	row-gap: .625rem;
 }
 
 .adguardhome-view .adguardhome-status-grid > div {
-	display: grid;
-	grid-template-columns: 12.5rem minmax(0, 1fr);
-	align-items: center;
-	column-gap: 1rem;
-	min-width: 0;
+	align-items: baseline;
 }
 
-.adguardhome-view .adguardhome-status-grid dt {
+.adguardhome-view .adguardhome-status-grid dt,
+.adguardhome-view #cbi-json-config .cbi-value-title {
+	width: auto;
+	padding: 0;
+	margin: 0;
 	font-weight: normal;
-	text-align: right;
+	text-align: end;
+	overflow-wrap: anywhere;
 }
 
-.adguardhome-view .adguardhome-status-grid dd {
+.adguardhome-view .adguardhome-status-grid dd,
+.adguardhome-view #cbi-json-config .cbi-value-field {
 	min-width: 0;
 	margin: 0;
 	overflow-wrap: anywhere;
+}
+
+.adguardhome-view #cbi-json-config .cbi-value-title,
+.adguardhome-view #cbi-json-config .cbi-checkbox {
+	display: flex;
+	align-items: center;
+	min-height: 40px;
+	line-height: 1.5;
+}
+
+.adguardhome-view #cbi-json-config .cbi-value-title {
+	justify-content: end;
+}
+
+.adguardhome-view #cbi-json-config .cbi-input-text,
+.adguardhome-view #cbi-json-config .cbi-input-select {
+	box-sizing: border-box;
+	width: min(100%, 22rem);
+	min-width: 0;
+	min-height: 40px;
+}
+
+.adguardhome-view #cbi-json-config .cbi-value-description {
+	max-width: 52rem;
+	padding: .375rem 0 0;
+	margin: 0;
+	color: var(--muted-text, inherit);
+	overflow-wrap: anywhere;
+}
+
+.adguardhome-view #cbi-json-config .cbi-value-description::before {
+	display: none;
 }
 
 .adguardhome-view .adguardhome-primary-value {
@@ -68,6 +128,8 @@
 
 .adguardhome-view .adguardhome-management {
 	display: inline-flex;
+	min-width: min(150px, 100%);
+	max-width: 100%;
 }
 
 .adguardhome-view .adguardhome-action-button {
@@ -75,31 +137,15 @@
 	align-items: center;
 	justify-content: center;
 	box-sizing: border-box;
-	width: 150px;
-	min-width: 150px;
+	width: auto;
+	min-width: min(150px, 100%);
 	min-height: 40px;
+	height: auto;
 	max-width: 100%;
-	padding-block: 0;
+	padding-block: .375rem;
 	line-height: 1.5;
-}
-
-.adguardhome-view #cbi-json-config-_change_credentials .cbi-value-title {
-	min-height: 40px;
-}
-
-.adguardhome-view [data-section-id="config"].cbi-section-node {
-	padding-bottom: 1rem;
-}
-
-.adguardhome-view [data-section-id="config"] .cbi-value-title {
-	box-sizing: border-box;
-	width: 13.5rem;
-	padding-right: 1rem;
-}
-
-.adguardhome-view [data-widget="CBI.FlagValue"] > .cbi-value-title {
-	min-height: 40px;
-	line-height: 40px;
+	white-space: normal;
+	overflow-wrap: anywhere;
 }
 
 .adguardhome-view .adguardhome-yaml-heading {
@@ -379,29 +425,50 @@
 	padding-inline: 1rem;
 }
 
-@media (max-width: 700px) {
-	.adguardhome-view .adguardhome-status-grid > div {
-		grid-template-columns: 1fr;
-		gap: .25rem;
+@container agh-overview (max-width: 40rem) {
+	.adguardhome-view .adguardhome-status-grid > div,
+	.adguardhome-view #cbi-json-config > .cbi-value:where(:not(.hidden):not([hidden])) {
+		grid-template-columns: min(9.5rem, 53%) minmax(0, 1fr);
+		gap: .375rem .75rem;
 	}
 
-	.adguardhome-view .adguardhome-status-grid dt {
-		text-align: left;
+	.adguardhome-view .adguardhome-status-grid dt,
+	.adguardhome-view #cbi-json-config .cbi-value-title {
+		text-align: start;
+		justify-content: start;
 	}
 
-	.adguardhome-view .adguardhome-status-grid dt:empty {
+	.adguardhome-view #cbi-json-config > .cbi-value:not([data-widget="CBI.FlagValue"]) {
+		grid-template-columns: minmax(0, 1fr);
+	}
+
+	.adguardhome-view #cbi-json-config .cbi-value-title {
+		min-height: 0;
+	}
+
+	.adguardhome-view #cbi-json-config [data-widget="CBI.FlagValue"] .cbi-value-title,
+	.adguardhome-view #cbi-json-config [data-widget="CBI.FlagValue"] .cbi-checkbox {
+		align-self: center;
+	}
+
+	/* Keep the checkbox next to its label and use the full row for the hint. */
+	.adguardhome-view #cbi-json-config [data-name="passwall_sync"] .cbi-value-field {
+		display: contents;
+	}
+
+	.adguardhome-view #cbi-json-config [data-name="passwall_sync"] .cbi-value-description {
+		grid-column: 1 / -1;
+		padding-top: 0;
+	}
+
+	.adguardhome-view #cbi-json-config [data-widget="CBI.DummyValue"] .cbi-value-title {
 		display: none;
 	}
 
-	.adguardhome-view [data-section-id="config"].cbi-section-node .cbi-value-title {
-		width: auto;
-		padding-right: 0;
+	.adguardhome-view #cbi-json-config .cbi-input-text,
+	.adguardhome-view #cbi-json-config .cbi-input-select {
+		width: 100%;
 	}
-
-	.adguardhome-view #cbi-json-config-_change_credentials .cbi-value-title {
-		display: none;
-	}
-
 }
 
 @media (forced-colors: active) {

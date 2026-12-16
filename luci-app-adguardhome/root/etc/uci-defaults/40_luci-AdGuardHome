@@ -217,6 +217,7 @@ initialize_clean_options() {
 		set_official_option config_file "$TARGET_CONFIG_FILE" &&
 		set_official_option work_dir "$TARGET_WORK_DIR" &&
 		set_luci_option redirect "$redirect" &&
+		set_luci_option passwall_sync 1 &&
 		set_luci_option run_from_memory 0 &&
 		set_luci_option memory_writeback_interval 60
 }

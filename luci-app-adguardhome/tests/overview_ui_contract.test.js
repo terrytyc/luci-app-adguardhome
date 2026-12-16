@@ -96,7 +96,7 @@ assert.equal(boundedInputStyles.length, 3,
 
 for (const match of css.replace(/\/\*[\s\S]*?\*\//g, '').matchAll(/([^{}]+)\{/g)) {
 	const selectors = match[1].trim();
-	if (selectors.startsWith('@media'))
+	if (selectors.startsWith('@media') || selectors.startsWith('@container agh-overview '))
 		continue;
 	for (const selector of selectors.split(','))
 		assert.ok(selector.trim() === '.adguardhome-view' ||
@@ -108,24 +108,21 @@ assert.match(css, /\.adguardhome-view\s*\{[^}]*width:\s*100%;[^}]*margin-inline:
 	'the page content must align with the full-width tab bar');
 assert.doesNotMatch(css, /\.adguardhome-view\s*\{[^}]*max-width:/,
 	'the page must not retain a fixed desktop width cap');
-assert.match(css, /\.adguardhome-status-grid\s*> div\s*\{[^}]*grid-template-columns:\s*12\.5rem minmax\(0, 1fr\)/,
-	'overview rows must use one aligned label/value pair');
-assert.match(css, /\.adguardhome-status-grid dt\s*\{[^}]*text-align:\s*right/);
-assert.match(css, /\.adguardhome-status-grid\s*\{[^}]*margin:\s*0 1rem 1rem/);
+assert.match(css, /\.adguardhome-status-grid,\s*\.adguardhome-view #cbi-json-config\s*\{[^}]*padding: 0 var\(--section-inset, 1rem\)/,
+	'both sections need the same inset, including when a theme has its own row padding');
+assert.match(css, /\.adguardhome-status-grid > div,\s*\.adguardhome-view #cbi-json-config > \.cbi-value[^{]*\{[^}]*display: grid;[^}]*grid-template-columns: min\(12\.5rem, 34%\) minmax\(0, 1fr\)/,
+	'status and settings must share a column rule independent of the theme flex-basis');
+assert.match(css, /\.adguardhome-status-grid dt,[^{]+\{[^}]*text-align: end/);
 assert.match(css, /\.adguardhome-version\s*\{[^}]*margin:\s*1rem 1\.25rem;[^}]*padding:\s*0/,
 	'the core version must sit outside the settings card at the same page inset');
-assert.match(css, /@media\s*\(max-width:\s*700px\)[\s\S]*\.adguardhome-status-grid > div\s*\{[^}]*grid-template-columns:\s*1fr/);
-assert.match(css, /\.adguardhome-action-button\s*\{[^}]*width:\s*150px;[^}]*min-width:\s*150px;[^}]*min-height:\s*40px/);
-assert.match(css, /\.adguardhome-action-button\s*\{[^}]*padding-block:\s*0;[^}]*line-height:\s*1\.5/,
-	'the two actions must share the same compact dimensions');
-assert.match(css, /#cbi-json-config-_change_credentials \.cbi-value-title\s*\{[^}]*min-height:\s*40px/,
-	'the empty credential label must keep the theme value column aligned');
-assert.match(css, /@media\s*\(max-width:\s*700px\)[\s\S]*#cbi-json-config-_change_credentials \.cbi-value-title\s*\{[^}]*display:\s*none/,
-	'the empty credential label must disappear with the mobile label column');
-assert.match(css, /\[data-section-id="config"\] \.cbi-value-title\s*\{[^}]*width:\s*13\.5rem/,
-	'the settings values must align with the overview values');
-assert.match(css, /\[data-widget="CBI\.FlagValue"\] > \.cbi-value-title\s*\{[^}]*min-height:\s*40px;[^}]*line-height:\s*40px/,
-	'checkbox labels must share the checkbox row centerline');
+assert.match(css, /\.adguardhome-action-button\s*\{[^}]*min-width: min\(150px, 100%\);[^}]*min-height: 40px;[^}]*white-space: normal/);
+assert.match(css, /#cbi-json-config \.cbi-value-title,\s*\.adguardhome-view #cbi-json-config \.cbi-checkbox\s*\{[^}]*align-items: center;[^}]*min-height: 40px;/,
+	'checkboxes and labels must share the control centerline');
+assert.match(css, /#cbi-json\s*\{[^}]*container: agh-overview \/ inline-size/);
+assert.match(css, /@container agh-overview [^{]+\{[\s\S]*?\.cbi-value:not\(\[data-widget="CBI\.FlagValue"\]\)\s*\{[^}]*grid-template-columns: minmax\(0, 1fr\)/,
+	'narrow settings stack while checkboxes stay beside their labels');
+assert.match(css, /@container agh-overview [^{]+\{[\s\S]*?\[data-widget="CBI\.DummyValue"\] \.cbi-value-title\s*\{[^}]*display: none/,
+	'remove both empty button labels on narrow screens');
 assert.match(css, /\.adguardhome-log-output\s*\{[^}]*font-size:\s*14px;[^}]*line-height:\s*1\.5/);
 assert.match(css, /\.adguardhome-log-output\s*\{[^}]*min-height:\s*0/,
 	'empty logs must remain compact');
@@ -168,7 +165,7 @@ assert.doesNotMatch(yamlSource, /cbi-input-textarea/,
 	'theme textarea backgrounds must not cover the YAML presentation layer');
 assert.match(yamlSource, /this\.pathValue = E\('span'/,
 	'the YAML path must not inherit the theme code-token background');
-assert.match(css, /\[data-section-id="config"\]\.cbi-section-node\s*\{[^}]*padding-bottom:\s*1rem/,
+assert.match(css, /#cbi-json-config\s*\{[^}]*padding: 0 var\(--section-inset, 1rem\) 1\.25rem/,
 	'the account action needs space from the bottom of the settings card');
 assert.match(css, /\.adguardhome-yaml-path\s*\{[^}]*margin:\s*0;[^}]*padding:\s*0 1rem 1rem/,
 	'the theme paragraph padding must not double-indent the YAML path');
@@ -189,7 +186,7 @@ assert.match(css, /\.cbi-value-description\s*\{[^}]*font-size:\s*13px;[^}]*line-
 	'help must remain readable without overriding light or dark theme text colors');
 assert.match(source, /Local mode uses the persistent directory directly\. Memory mode copies data to a separate working directory in RAM/);
 assert.match(source, /form\.ListValue,\s*'run_from_memory',[\s\S]*?option\.value\('0', _\('Local storage'\)\);\s*option\.value\('1', _\('Memory'\)\);/);
-assert.match(css, /\.adguardhome-status-grid dd\s*\{[^}]*overflow-wrap: anywhere/);
+assert.match(css, /\.adguardhome-status-grid dd,[^{]+\{[^}]*overflow-wrap: anywhere/);
 assert.equal((source.match(/power loss/g) ?? []).length, 1,
 	'the RAM consistency warning should be explained once, not repeated for the interval');
 assert.match(source, /0 disables scheduled write-back\. A normal stop or restart still writes data back/);
@@ -199,8 +196,10 @@ assert.equal((source.match(/adguardhome-action-button/g) ?? []).length, 4,
 	'the management link, disabled management button, write-back and credential actions must share one compact size');
 assert.doesNotMatch(source, /adguardhome-management-url|_\('Management interface'\)/,
 	'the overview must not show a management label or target URL');
-for (const label of [ 'None', 'Use AdGuard Home as dnsmasq upstream', 'Redirect port 53' ])
+for (const label of [ 'None', 'Upstream for dnsmasq', 'Redirect port 53' ])
 	assert.match(source, new RegExp(`option\\.value\\([^\\n]+_\\('${label}'\\)\\)`));
+assert.match(source, /'passwall_sync',\s*_\('PassWall direct DNS sync'\),\s*_\('Sync direct DNS only when set to Automatic in PassWall or PassWall2\./,
+	'the option must explain that it only syncs automatic direct DNS');
 assert.match(source, /ui\.showModal\(_\('Change AdGuard Home Account'\)/);
 
 console.log('scoped responsive overview, readable shared styles and credential modal contracts passed');

@@ -221,6 +221,7 @@ exercise_defaults() (
 	set_luci_option() {
 		case "$1" in
 			redirect) result_redirect="$2" ;;
+			passwall_sync) result_sync="$2" ;;
 			run_from_memory) result_memory="$2" ;;
 			memory_writeback_interval) result_interval="$2" ;;
 			*) return 1 ;;
@@ -228,7 +229,7 @@ exercise_defaults() (
 	}
 	initialize_clean_options
 	actual="$result_enabled:$result_verbose:$result_redirect:$result_memory:$result_interval"
-	[ "$actual" = "$expected" ]
+	[ "$actual" = "$expected" ] && [ "$result_sync" = 1 ]
 )
 
 for defaults_mode in template template-enabled missing-enabled existing existing-disabled; do

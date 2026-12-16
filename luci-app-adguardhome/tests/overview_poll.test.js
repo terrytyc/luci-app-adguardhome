@@ -175,6 +175,7 @@ async function testSettingsAvailability() {
 	assert.notEqual(checked, true);
 
 	for (const invalid of [ () => ({ error: 'Missing settings' }), () => { throw new Error('Unavailable'); },
+		...[ null, 0, '0', '1', [] ].map(passwall_sync => () => ({ ...original(), passwall_sync })),
 		...[ null, '', false, [] ].map(memory_writeback_interval => () => ({ ...original(), memory_writeback_interval })) ]) {
 		const state = loadOverview();
 		state.handlers.get_settings = invalid;
@@ -352,6 +353,13 @@ async function testDnsAndWritebackAvailability() {
 	assert.equal(button.child, 'Write back now');
 	assert.equal(button.disabled, true, 'persistent storage cannot be manually written back');
 	const options = state.view.settingsMap.sections[1].options;
+	const sync = options.find(o => o.name === 'passwall_sync');
+	assert.deepEqual(Array.from(sync.dependency), [ 'json.config.redirect', 'dnsmasq-upstream' ]);
+	assert.equal(sync.ucisection, 'luci');
+	assert.equal(sync.retain, true);
+	assert.equal(sync.rmempty, false);
+	assert.equal(sync.default, '1');
+	assert.equal(state.view.settingsMap.initialData.luci.passwall_sync, '1', 'legacy settings default to automatic sync');
 	const option = options.find(option => option.name === '_memory_writeback');
 	assert.deepEqual(Array.from(option.dependency), [ 'json.config.run_from_memory', '1' ]);
 	assert.equal(options.indexOf(option), options.findIndex(option => option.name === 'memory_writeback_interval') + 1);
@@ -700,7 +708,7 @@ async function testSettingsResultReuse() {
 		const data = map.initialData;
 		if (changed) {
 			Object.assign(data.config, { enabled: '0', work_dir: '/mnt/storage/agh', verbose: '1' });
-			Object.assign(data.luci, { redirect: 'none', run_from_memory: '1', memory_writeback_interval: '0' });
+			Object.assign(data.luci, { redirect: 'none', passwall_sync: '0', run_from_memory: '1', memory_writeback_interval: '0' });
 		}
 		const committedData = JSON.parse(JSON.stringify(data));
 		let cachedValues, renderedValues = JSON.parse(JSON.stringify(data));
@@ -721,6 +729,7 @@ async function testSettingsResultReuse() {
 		const submittedRevisions = [];
 		state.handlers.set_settings = (...args) => {
 			submittedRevisions.push(args[6]);
+			assert.equal(args[8], !changed, 'the stored sync preference must survive a hidden control and Reset');
 			assert.equal(args[7], false, 'direct settings submissions must default to ordinary Apply');
 			assert.deepEqual(args.slice(0, 6), [ data.config.enabled === '1', data.config.work_dir,
 				data.config.verbose === '1', data.luci.redirect, data.luci.run_from_memory === '1',
@@ -739,11 +748,13 @@ async function testSettingsResultReuse() {
 		state.handlers.get_settings = () => ({
 			enabled: committedData.config.enabled === '1', work_dir: committedData.config.work_dir,
 			verbose: committedData.config.verbose === '1', redirect: committedData.luci.redirect,
+			passwall_sync: committedData.luci.passwall_sync === '1',
 			run_from_memory: committedData.luci.run_from_memory === '1',
 			memory_writeback_interval: Number(committedData.luci.memory_writeback_interval), revision,
 		});
 		data.config.work_dir = '/etc/unsaved-draft';
 		data.luci.memory_writeback_interval = '123';
+		data.luci.passwall_sync = changed ? '1' : '0';
 		await state.view.handleReset();
 		assert.deepEqual(JSON.parse(JSON.stringify(data)), committedData);
 		assert.deepEqual(renderedValues, committedData, 'Reset must reload the newly committed form baseline');
@@ -754,7 +765,7 @@ async function testSettingsResultReuse() {
 }
 
 async function testRejectedSettingsRetry() {
-	for (const failure of [ 'validation', 'busy' ]) {
+	for (const failure of [ 'validation', 'interval', 'busy' ]) {
 		const state = loadOverview();
 		await state.view.render(await state.view.load());
 		const map = state.view.settingsMap;
@@ -778,6 +789,8 @@ async function testRejectedSettingsRetry() {
 							data[section][option] = value;
 				if (attempt === 1 && failure === 'validation')
 					throw new Error('invalid second field');
+				if (attempt === 1 && failure === 'interval')
+					data.luci.memory_writeback_interval = '-1';
 			},
 		});
 		const submitted = [];
@@ -789,9 +802,15 @@ async function testRejectedSettingsRetry() {
 		Object.assign(state.operation, { start() {}, failure(message) { failures.push(message); } });
 		widgets.config.work_dir = '/mnt/wrong';
 		widgets.luci.redirect = 'redirect';
-		await state.view.submitSettings();
-		assert.equal(submitted.length, failure === 'validation' ? 0 : 1);
-		assert.match(failures[0], failure === 'validation' ? /invalid second field/ : /already in progress/);
+		state.calls.length = 0;
+		await state.view.handleSaveApply(null, failure === 'interval' ? '1' : '0');
+		assert.equal(submitted.length, failure === 'busy' ? 1 : 0);
+		assert.deepEqual(state.calls, failure === 'busy' ? [ 'set_settings', 'get_overview' ] : [],
+			'only a submission sent to the router needs a status refresh');
+		assert.equal(state.view.settingsSubmission, null);
+		assert.equal(map.root.inert, false);
+		assert.match(failures[0], failure === 'validation' ? /invalid second field/ :
+			failure === 'interval' ? /interval is invalid/ : /already in progress/);
 		assert.equal(widgets.config.work_dir, '/mnt/wrong', 'a rejected draft must remain editable');
 		widgets.config.work_dir = baseline.config.work_dir;
 		widgets.luci.redirect = baseline.luci.redirect;

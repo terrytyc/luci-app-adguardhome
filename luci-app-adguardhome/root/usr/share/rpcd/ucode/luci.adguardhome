@@ -152,6 +152,7 @@ function settings_revision(settings) {
 	if (!settings)
 		return null;
 
+	// The default keeps the original revision for older pages and jobs.
 	return sha256(
 		`enabled=${settings.enabled ? 1 : 0}\n` +
 		`config_file=${settings.work_dir}/${CONFIG_FILENAME}\n` +
@@ -159,7 +160,8 @@ function settings_revision(settings) {
 		`verbose=${settings.verbose ? 1 : 0}\n` +
 		`redirect=${settings.redirect}\n` +
 		`run_from_memory=${settings.run_from_memory ? 1 : 0}\n` +
-		`memory_writeback_interval=${settings.memory_writeback_interval}\n`
+		`memory_writeback_interval=${settings.memory_writeback_interval}\n` +
+		(settings.passwall_sync === false ? 'passwall_sync=0\n' : '')
 	);
 }
 
@@ -193,6 +195,8 @@ function settings_snapshot(local_dir) {
 			uci.get(CONFIG_NAME, LUCI_SECTION, 'run_from_memory'));
 		let interval = configured_interval(
 			uci.get(CONFIG_NAME, LUCI_SECTION, 'memory_writeback_interval'));
+		let passwall_sync = configured_boolean(
+			uci.get(CONFIG_NAME, LUCI_SECTION, 'passwall_sync') ?? '1');
 
 		if (enabled != null && valid_work_dir(work_dir, false) &&
 		    configured_file == `${work_dir}/${CONFIG_FILENAME}` && verbose != null &&
@@ -205,6 +209,7 @@ function settings_snapshot(local_dir) {
 				redirect,
 				run_from_memory,
 				memory_writeback_interval: interval,
+				passwall_sync,
 			};
 			settings.revision = settings_revision(settings);
 			// Local startup must be able to write data. Only the coordinator's
@@ -232,11 +237,12 @@ function settings_snapshot(local_dir) {
 }
 
 function settings_candidate(enabled, work_dir, verbose, redirect,
-						run_from_memory, interval, current_work_dir) {
+						run_from_memory, interval, passwall_sync, current_work_dir) {
 	// A legacy installation may still be stopped at its existing location.
 	// Never enable it there or select another restricted directory.
 	if (type(enabled) != 'bool' || type(verbose) != 'bool' ||
-	    type(run_from_memory) != 'bool' || !valid_work_dir(work_dir, enabled) ||
+	    type(run_from_memory) != 'bool' || type(passwall_sync) != 'bool' ||
+	    !valid_work_dir(work_dir, enabled) ||
 	    ((enabled || work_dir != current_work_dir) &&
 	     match(work_dir, /^\/(bin|boot|dev|lib|lib64|overlay|proc|rom|sbin|sys|usr|etc\/(config|init\.d|rc\.d|uci-defaults|ssl|acme|apk|hotplug\.d)|root\/\.luci-app-adguardhome)(\/|$)/)) ||
 	    (redirect != 'none' && redirect != 'dnsmasq-upstream' &&
@@ -251,6 +257,7 @@ function settings_candidate(enabled, work_dir, verbose, redirect,
 		redirect,
 		run_from_memory,
 		memory_writeback_interval: interval,
+		passwall_sync,
 	};
 	settings.revision = settings_revision(settings);
 	return settings.revision ? settings : null;
@@ -1294,7 +1301,7 @@ function start_settings_process(job, expected_hash, candidate_hash, args) {
 }
 
 function update_settings(enabled, work_dir, verbose, redirect,
-					 run_from_memory, interval, expected_revision, force_restart) {
+					 run_from_memory, interval, expected_revision, force_restart, passwall_sync) {
 	if (type(force_restart) != 'bool')
 		return { error: 'Invalid force restart flag' };
 	if (type(expected_revision) != 'string' ||
@@ -1308,9 +1315,11 @@ function update_settings(enabled, work_dir, verbose, redirect,
 		return { error: 'Apply or revert pending AdGuard Home UCI changes before saving settings.' };
 	if (current.revision != expected_revision)
 		return { error: 'Settings changed since the page was loaded' };
+	// Old callers omit the preference. Keep the revision-checked value,
+	// including an explicit opt-out, even when the DNS mode changes.
 	let candidate = settings_candidate(
 		enabled, work_dir, verbose, redirect,
-		run_from_memory, interval, current.work_dir
+		run_from_memory, interval, passwall_sync ?? current.passwall_sync, current.work_dir
 	);
 	if (!candidate)
 		return { error: 'Invalid settings' };
@@ -1342,6 +1351,7 @@ function update_settings(enabled, work_dir, verbose, redirect,
 			candidate.revision,
 			`${job.lock_descriptor}`,
 			force_restart ? '1' : '0',
+			candidate.passwall_sync ? '1' : '0',
 	]);
 }
 
@@ -2821,8 +2831,11 @@ const methods = {
 			memory_writeback_interval: -1,
 			revision: '',
 			force_restart: false,
+			passwall_sync: true,
 		},
 		call: function(request) {
+			if ('passwall_sync' in request.args && type(request.args.passwall_sync) != 'bool')
+				return { error: 'Invalid settings' };
 			return update_settings(
 				request.args.enabled,
 				request.args.work_dir,
@@ -2831,7 +2844,8 @@ const methods = {
 				request.args.run_from_memory,
 				request.args.memory_writeback_interval,
 				request.args.revision,
-				'force_restart' in request.args ? request.args.force_restart : false
+				'force_restart' in request.args ? request.args.force_restart : false,
+				request.args.passwall_sync
 			);
 		},
 	},

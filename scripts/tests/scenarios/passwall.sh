@@ -260,7 +260,34 @@ check_core_loss
 
 "$coordinator" stop || fail 'AGH stop'
 check_route stopped "$isp"
+# An opt-out leaves a running resolver on its native path even though AGH
+# is again published as the system upstream. Opting back in must refresh it
+# without replacing a healthy writer. Never strand a retired port on stop.
+uci set adguardhome.luci.passwall_sync=0
+uci commit adguardhome
 "$coordinator" start || fail 'AGH start'
+core=$(core_pid)
+[ -n "$core" ] && [ "$(uci get 'dhcp.@dnsmasq[0].server')" = "$direct" ] ||
+	fail 'Opting out changed the system upstream'
+check_route sync-off "$isp"
+for state in true false true; do
+	apply_luci_settings false "$state"
+	[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
+		[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = false ] &&
+		[ "$core" = "$(core_pid)" ] || fail "Unnecessary restart changing sync to $state"
+	case "$state" in true) saved=1 ;; false) saved=0 ;; esac
+	[ "$(uci get adguardhome.luci.passwall_sync)" = "$saved" ] || fail 'Sync preference not saved'
+	if [ "$state" = false ]; then
+		check_route sync-retained "$direct"
+		"$coordinator" stop || fail 'AGH stop with sync off'
+		check_route sync-withdrawn "$isp"
+		"$coordinator" start || fail 'AGH start with sync off'
+		core=$(core_pid)
+		check_route sync-restart "$isp"
+	else
+		check_route "sync-enabled-$core" "$direct"
+	fi
+done
 check_route resumed "$direct"
 "$coordinator" install_check || fail 'Health check after PassWall handoff'
 

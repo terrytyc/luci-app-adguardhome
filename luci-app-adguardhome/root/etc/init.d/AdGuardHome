@@ -87,7 +87,7 @@ EXTRA_HELP="\tdo_redirect [0|1]\tApply or remove DNS integration
 \tcheck_work_dir <path>\tCheck a persistent work directory
 \tcheck_config <yaml> <workdir>\tValidate one YAML as uid 853
 \tnormalize_config <yaml> <workdir>\tValidate and normalize one installer YAML
-\tsettings_update <enabled> <workdir> <verbose> <mode> <ram> <minutes> <revision> <token> <candidate> <lock-fd> <force-restart>\tApply an authenticated asynchronous settings job
+\tsettings_update <enabled> <workdir> <verbose> <mode> <ram> <minutes> <revision> <token> <candidate> <lock-fd> <force-restart> <passwall-sync>\tApply an authenticated asynchronous settings job
 \tyaml_update <old-hash> <new-hash> <stage> <fd>\tCommit a validated LuCI YAML edit
 \tyaml_update_job <old-hash> <new-hash> <stage> <stage-fd> <lock-fd> <token>\tRun an asynchronous LuCI YAML edit
 \ttls_prepare\t\tPrepare current YAML TLS access before core start
@@ -3813,7 +3813,7 @@ managed_fields_match() (
 	# from a previous read in this shell. Never let those mask a deletion.
 	unset CONFIG_config_enabled CONFIG_config_work_dir CONFIG_config_config_file \
 		CONFIG_config_verbose CONFIG_config_config CONFIG_config_workdir \
-		CONFIG_luci_redirect CONFIG_luci_run_from_memory CONFIG_luci_memory_writeback_interval
+		CONFIG_luci_passwall_sync CONFIG_luci_redirect CONFIG_luci_run_from_memory CONFIG_luci_memory_writeback_interval
 	config_load "$OFFICIAL_CONFIG" && validate_loaded_merged_sections || exit 1
 	config_get current "$OFFICIAL_SECTION" enabled
 	[ "$current" = "$1" ] || exit 1
@@ -3829,6 +3829,7 @@ managed_fields_match() (
 	[ "$current" = "$5" ] || exit 1
 	config_get current "$PLUGIN_SECTION" memory_writeback_interval
 	[ "$current" = "$6" ] || exit 1
+	[ "${CONFIG_luci_passwall_sync-1}" = "${8:-${passwall_sync:-1}}" ] || exit 1
 	[ "${7:-}" != canonical ] ||
 		[ -z "${CONFIG_config_config+x}${CONFIG_config_workdir+x}" ]
 )
@@ -3878,19 +3879,21 @@ sync_official_uci_persistent() {
 	sync_official_jail
 }
 
-# A slow core check or startup may overlap a direct UCI commit. Only
-# redirect and the timer are independent of the inputs already checked.
-# Accept a new pair only with a complete matching snapshot and no overlay.
+# A slow core check may overlap a UCI commit. Only refresh options
+# independent of the running core, from a matching snapshot without deltas.
 settings_refresh_options() {
-	local mode interval
+	local mode interval sync
 	[ "${SETTINGS_APPLY_ACTIVE:-0}" = 1 ] || return 1
 	mode="$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.redirect")" &&
 		interval="$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.memory_writeback_interval")" || return 1
 	case "$mode" in none|redirect|dnsmasq-upstream) ;; *) return 1 ;; esac
-	[ "$mode:$interval" != "$redirect_mode:$memory_writeback_interval" ] &&
+	sync="$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.passwall_sync")" || sync=1
+	case "$sync" in 0|1) ;; *) return 1 ;; esac
+	[ "$mode:$interval:$sync" != "$redirect_mode:$memory_writeback_interval:${passwall_sync:-1}" ] &&
 		[ "$(normalize_memory_writeback_interval "$interval")" = "$interval" ] &&
 		settings_persistent_matches "$service_enabled" "$persistent_work_dir" "$verbose" \
-			"$mode" "$memory_requested" "$interval" || return 1
+			"$mode" "$memory_requested" "$interval" "$sync" || return 1
+	passwall_sync="$sync"
 	redirect_mode="$mode"
 	memory_writeback_interval="$interval"
 }
@@ -3909,11 +3912,11 @@ sync_official_uci() {
 
 settings_persistent_matches() {
 	uci_guard_no_delta "$OFFICIAL_CONFIG" || return 1
-	managed_fields_match "$1" "${2%/}" "$3" "$4" "$5" "$6" || return 1
+	managed_fields_match "$1" "${2%/}" "$3" "$4" "$5" "$6" "" "${7:-${passwall_sync:-1}}" || return 1
 	uci_guard_no_delta "$OFFICIAL_CONFIG"
 }
 
-# Absolute UCI paths keep all seven edits in our private copy. A command
+# Absolute UCI paths keep all edits in our private copy. A command
 # line edit must never enter this transaction or be cleared on abort.
 settings_write_values() {
 	local core="$OFFICIAL_CONFIG.$OFFICIAL_SECTION" ui="$PLUGIN_CONFIG.$PLUGIN_SECTION"
@@ -3926,15 +3929,16 @@ settings_write_values() {
 		uci_private set "$ui.redirect=$4" &&
 		uci_private set "$ui.run_from_memory=$5" &&
 		uci_private set "$ui.memory_writeback_interval=$6" &&
+		uci_private set "$ui.passwall_sync=$7" &&
 		uci_guard_config_file_valid "$uci_private_dir/$OFFICIAL_CONFIG"
 }
 
 settings_commit_persistent() {
 	local requested_enabled="$1" requested_work_dir="${2%/}" requested_verbose="$3"
 	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
-	local normalized_interval published
-	case "$requested_enabled:$requested_verbose:$requested_memory" in
-		[01]:[01]:[01]) ;;
+	local normalized_interval published requested_sync="${7:-1}"
+	case "$requested_enabled:$requested_verbose:$requested_memory:$requested_sync" in
+		[01]:[01]:[01]:[01]) ;;
 		*) return 1 ;;
 	esac
 	case "$requested_redirect" in none|redirect|dnsmasq-upstream) ;;
@@ -3949,7 +3953,7 @@ settings_commit_persistent() {
 	uci_guard_config_file_valid "$UCI_CONFIG_DIRECTORY/$OFFICIAL_CONFIG" || return 1
 	published="$(uci_publish_config "$OFFICIAL_CONFIG" "$SETTINGS_FILE_REVISION" \
 		settings_write_values "$requested_enabled" "$requested_work_dir" "$requested_verbose" \
-		"$requested_redirect" "$requested_memory" "$requested_interval")" || {
+		"$requested_redirect" "$requested_memory" "$requested_interval" "$requested_sync")" || {
 		# Nothing was published. A compensating write could itself undo
 		# the edit which caused the comparison to fail.
 		SETTINGS_CONFLICT=1
@@ -3958,18 +3962,20 @@ settings_commit_persistent() {
 	SETTINGS_FILE_REVISION="$published"
 	memory_durability_barrier || return 1
 	settings_persistent_matches "$requested_enabled" "$requested_work_dir" "$requested_verbose" \
-		"$requested_redirect" "$requested_memory" "$requested_interval"
+		"$requested_redirect" "$requested_memory" "$requested_interval" "$requested_sync"
 }
 
-# Hash the same seven-line canonical settings record as the ucode RPC.
+# Keep the historical revision for default-on settings, just as rpcd does.
 settings_values_revision() {
 	local value_enabled="$1" value_work_dir="${2%/}" value_verbose="$3"
 	local value_redirect="$4" value_memory="$5" value_interval="$6"
 	local output revision marker extra
-	output="$(printf 'enabled=%s\nconfig_file=%s\nwork_dir=%s\nverbose=%s\nredirect=%s\nrun_from_memory=%s\nmemory_writeback_interval=%s\n' \
-		"$value_enabled" "${value_work_dir}/AdGuardHome.yaml" "$value_work_dir" \
-		"$value_verbose" "$value_redirect" "$value_memory" \
-		"$value_interval" | sha256sum)" || return 1
+	output="$({
+		printf 'enabled=%s\nconfig_file=%s\nwork_dir=%s\nverbose=%s\nredirect=%s\nrun_from_memory=%s\nmemory_writeback_interval=%s\n' \
+			"$value_enabled" "${value_work_dir}/AdGuardHome.yaml" "$value_work_dir" \
+			"$value_verbose" "$value_redirect" "$value_memory" "$value_interval"
+		[ "${7:-1}" = 1 ] || printf 'passwall_sync=0\n'
+	} | sha256sum)" || return 1
 	read -r revision marker extra <<-EOF
 	$output
 	EOF
@@ -3983,7 +3989,7 @@ settings_values_revision() {
 settings_current_revision() {
 	settings_values_revision "$service_enabled" "$persistent_work_dir" \
 		"$verbose" "$redirect_mode" "$memory_requested" \
-		"$memory_writeback_interval"
+		"$memory_writeback_interval" "${passwall_sync:-1}"
 }
 
 # PassWall briefly hides ordinary servers in UCI while it rebuilds dnsmasq.
@@ -4113,6 +4119,8 @@ restart_shared_dnsmasq() (
 # Coalesce withdrawal and reapplication under one lock. Check the cached
 # endpoint even after a same-port restart to heal previously missed updates.
 notify_passwall() {
+	# A stale automatic target still needs withdrawal when sync is off.
+	[ -n "$PW_DNS_OLD" ] || [ "${passwall_sync:-1}" = 1 ] || return 0
 	[ "${WRAPPER_BOOT:-0}:${WRAPPER_SHUTDOWN:-0}" = 0:0 ] || return 0
 	[ -s /tmp/etc/passwall/var ] || [ -s /tmp/etc/passwall2/var ] || return 0
 	# Close inherited procd, integration and RPC locks in a fresh shell.
@@ -4415,7 +4423,7 @@ dnsmasq_takeover_is_safe() {
 # procd accepts a restart before dnsmasq has bound its sockets. Only a
 # socket pair owned by this configured instance completes a DNS handoff.
 wait_for_dnsmasq_frontend() {
-	local DNSMASQ_SECTION="${1:-${DNSMASQ_SECTION:-}}" attempts=5 early=1
+	local DNSMASQ_SECTION="${1:-${DNSMASQ_SECTION:-}}" attempts=5 early=0
 	[ "${RELOAD_SERVICES:-1}" != 0 ] || return 0
 	while ! dnsmasq_frontend_listening; do
 		[ "$attempts" -gt 0 ] || {
@@ -4424,9 +4432,9 @@ wait_for_dnsmasq_frontend() {
 		}
 		# procd can return just ahead of dnsmasq binding its sockets.
 		# Keep the full slow restart allowance and the same ownership check.
-		if [ "$early" = 1 ]; then
-			early=0
-			early_core_retry && continue
+		if [ "$early" -lt 2 ]; then
+			early=$((early + 1))
+			early_core_retry "$early" && continue
 		fi
 		sleep 1 || return 1
 		attempts=$((attempts - 1))
@@ -5052,7 +5060,7 @@ integration_matches_desired() {
 }
 
 open_integration_read_lock() {
-	# Status returns busy immediately; installation can explicitly wait.
+	# Nonblocking by default. Callers may specify a bounded wait.
 	[ -f "$INTEGRATION_LOCK" ] && [ ! -L "$INTEGRATION_LOCK" ] || return 2
 	exec 198<"$INTEGRATION_LOCK" || return 2
 	[ "$#" -gt 0 ] || set -- -n
@@ -5190,7 +5198,9 @@ overview_status() {
 		is_valid_port "$port" || return 2
 		case "$port" in 0*) return 2 ;; esac
 	done
-	open_integration_read_lock || { exec 198<&-; return 2; }
+	# A monitor tick can hold the lock briefly. Wait inside the existing
+	# worker budget so one tick does not hide the link for a full poll.
+	open_integration_read_lock -w 0.2 || { exec 198<&-; return 2; }
 	if [ "$https_port" != 0 ] || [ "$http_port" != 0 ] ||
 	   { [ "$dns_port" != 0 ] && [ "$redirect_mode" != none ] &&
 	     [ "$redirect_mode" != unknown ]; }; then
@@ -5516,15 +5526,15 @@ web_listening() {
 }
 
 # procd often returns just before the process actually exits or binds.
-# BusyBox sleep and ash read -t may only accept integer seconds. Try one
-# early recheck, then retain the entire normal slow-start/stop allowance.
+# BusyBox sleep and ash read -t may only accept integer seconds. Recheck
+# fast transitions once at 75 ms, then retain the 180 ms and slow paths.
 early_core_retry() {
-	/usr/bin/ucode -e 'sleep(180);' >/dev/null 2>&1
+	/usr/bin/ucode -e 'sleep(ARGV[0] == "1" ? 75 : 180);' "${1:-}" >/dev/null 2>&1
 }
 
 wait_for_core_ready() {
 	local expected_port="$1" expected_mode="$2" expected_work_dir="$3"
-	local elapsed=0 stable=0 early=1
+	local elapsed=0 stable=0 early=0
 	dns_port="$expected_port"
 	redirect_mode="$expected_mode"
 	work_dir="$expected_work_dir"
@@ -5547,9 +5557,9 @@ wait_for_core_ready() {
 		else
 			stable=0
 			# Never shorten the spacing of successful listener checks.
-			if [ "$elapsed:$early" = 0:1 ]; then
-				early=0
-				early_core_retry && continue
+			if [ "$elapsed" = 0 ] && [ "$early" -lt 2 ]; then
+				early=$((early + 1))
+				early_core_retry "$early" && continue
 			fi
 		fi
 		sleep 1
@@ -5560,14 +5570,14 @@ wait_for_core_ready() {
 }
 
 wait_for_core_stopped() {
-	local elapsed=0 early=1
+	local elapsed=0 early=0
 	while [ "$elapsed" -lt 10 ]; do
 		if official_stopped && ! adguard_uid_process_exists; then
 			return 0
 		fi
-		if [ "$elapsed:$early" = 0:1 ]; then
-			early=0
-			early_core_retry && continue
+		if [ "$elapsed" = 0 ] && [ "$early" -lt 2 ]; then
+			early=$((early + 1))
+			early_core_retry "$early" && continue
 		fi
 		sleep 1
 		elapsed=$((elapsed + 1))
@@ -7181,16 +7191,16 @@ settings_restore_config() {
 		return 1
 	}
 	if ! settings_persistent_matches "$old_enabled" "$old_work_dir" "$old_verbose" \
-		"$old_redirect" "$old_memory" "$old_interval"; then
+		"$old_redirect" "$old_memory" "$old_interval" "$old_sync"; then
 		settings_persistent_matches "$requested_enabled" "$requested_work_dir" "$requested_verbose" \
-			"$requested_redirect" "$requested_memory" "$requested_interval" || {
+			"$requested_redirect" "$requested_memory" "$requested_interval" "$requested_sync" || {
 			SETTINGS_CONFLICT=1
 			log_error "Settings changed during apply; leaving the new configuration intact"
 			return 1
 		}
 		settings_commit_persistent \
 			"$old_enabled" "$old_work_dir" "$old_verbose" \
-			"$old_redirect" "$old_memory" "$old_interval" || return 1
+			"$old_redirect" "$old_memory" "$old_interval" "$old_sync" || return 1
 	fi
 	refresh_managed_config_snapshot &&
 		[ "$(uci_config_revision "$OFFICIAL_CONFIG")" = "$SETTINGS_FILE_REVISION" ] || {
@@ -7203,6 +7213,7 @@ settings_update_locked() {
 	local requested_enabled="$1" requested_work_dir="${2%/}" requested_verbose="$3"
 	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
 	local expected_revision="$7" force_restart="${8:-0}" current_revision
+	local requested_sync="${9:-1}" old_sync
 	local old_enabled old_work_dir old_verbose old_redirect old_memory old_interval fast_apply=0
 	local settings_unchanged=0 OFFICIAL_SOCKET_SNAPSHOT_READY=0 SETTINGS_FILE_REVISION
 	local apply_action=orchestrate_core_locked MEMORY_STOP_REJECTED=0
@@ -7241,6 +7252,7 @@ settings_update_locked() {
 	old_redirect="$redirect_mode"
 	old_memory="$memory_requested"
 	old_interval="$memory_writeback_interval"
+	old_sync="${passwall_sync:-1}"
 	# Every Apply reaches the coordinator, including unchanged settings. Reuse
 	# a running core only when its process and all startup inputs still match.
 	if [ "$force_restart" = 0 ] && [ "$old_enabled:$requested_enabled" = 1:1 ] &&
@@ -7266,14 +7278,15 @@ settings_update_locked() {
 	   [ "$old_redirect" = "$requested_redirect" ] &&
 	   [ "$old_memory" = "$requested_memory" ] &&
 	   [ "$old_interval" = "$requested_interval" ] &&
+	   [ "$old_sync" = "$requested_sync" ] &&
 	   settings_persistent_matches "$requested_enabled" "$requested_work_dir" "$requested_verbose" \
-		"$requested_redirect" "$requested_memory" "$requested_interval"; then
+		"$requested_redirect" "$requested_memory" "$requested_interval" "$requested_sync"; then
 		settings_unchanged=1
 	fi
 	if ! { [ "$settings_unchanged" = 1 ] ||
 	   settings_commit_persistent \
 		"$requested_enabled" "$requested_work_dir" "$requested_verbose" \
-		"$requested_redirect" "$requested_memory" "$requested_interval"; } ||
+		"$requested_redirect" "$requested_memory" "$requested_interval" "$requested_sync"; } ||
 	   ! refresh_managed_config_snapshot; then
 		[ "$SETTINGS_CONFLICT" = 0 ] || return 1
 		if settings_restore_config; then
@@ -7310,6 +7323,11 @@ settings_update_locked() {
 	   OFFICIAL_SOCKET_SNAPSHOT_READY=0 &&
 	   disable_official_if_linked &&
 	   sync_monitor_instance; then
+		# Re-enabling automatic refresh must also check an already healthy
+		# dnsmasq endpoint. A preference change never invalidates the core.
+		if [ "$old_sync:${passwall_sync:-1}:$redirect_mode" = 0:1:dnsmasq-upstream ]; then
+			PW_DNS_NEW="$dns_port"
+		fi
 		SETTINGS_CORE_RESTARTED=0
 		log_error "Applied AdGuard Home settings without restarting the unchanged core"
 		return 0
@@ -7355,7 +7373,7 @@ settings_update_locked() {
 		   monitors_attempted=1 && sync_monitor_instance && official_running && monitors_running; then
 			if [ "$SETTINGS_CONFLICT" = 1 ] ||
 			   ! settings_persistent_matches "$old_enabled" "$old_work_dir" "$old_verbose" \
-				"$old_redirect" "$old_memory" "$old_interval"; then
+				"$old_redirect" "$old_memory" "$old_interval" "$old_sync"; then
 				log_error "RAM writer resumed; settings changed during recovery"
 				return 2
 			fi
@@ -7385,11 +7403,11 @@ settings_update_job_locked() {
 	local requested_enabled="$1" requested_work_dir="${2%/}" requested_verbose="$3"
 	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
 	local expected_revision="$7" token="$8" candidate_revision="$9"
-	local force_restart="${10:-0}"
+	local force_restart="${10:-0}" requested_sync="${11-1}"
 	local calculated_revision current_revision="" restarted=0 settings_rc terminal
 	local SETTINGS_CORE_RESTARTED=1 SETTINGS_CONFLICT=0
 
-	case "$force_restart" in 0|1) ;; *) return 1 ;; esac
+	case "$force_restart:$requested_sync" in [01]:[01]) ;; *) return 1 ;; esac
 	yaml_job_hash_valid "$expected_revision" || return 1
 	yaml_job_token_valid "$token" || return 1
 	yaml_job_hash_valid "$candidate_revision" || return 1
@@ -7401,7 +7419,7 @@ settings_update_job_locked() {
 		"$candidate_revision" || return 1
 	calculated_revision="$(settings_values_revision \
 		"$requested_enabled" "$requested_work_dir" "$requested_verbose" \
-		"$requested_redirect" "$requested_memory" "$requested_interval")" || {
+		"$requested_redirect" "$requested_memory" "$requested_interval" "$requested_sync")" || {
 		write_yaml_job_state "$token" \
 			"failure:${expected_revision}:${candidate_revision}" >/dev/null 2>&1 || true
 		return 1
@@ -7416,7 +7434,7 @@ settings_update_job_locked() {
 
 	settings_update_locked "$requested_enabled" "$requested_work_dir" \
 		"$requested_verbose" "$requested_redirect" "$requested_memory" \
-		"$requested_interval" "$expected_revision" "$force_restart"
+		"$requested_interval" "$expected_revision" "$force_restart" "$requested_sync"
 	settings_rc=$?
 	case "$settings_rc" in
 		0)
@@ -7464,11 +7482,11 @@ settings_update_job_locked() {
 }
 
 settings_update() {
-	[ "$#" = 11 ] || return 1
-	case "${11}" in 0|1) ;; *) return 1 ;; esac
+	[ "$#" = 12 ] || [ "$#" = 11 ] || return 1
+	case "${11}:${12-1}" in [01]:[01]) ;; *) return 1 ;; esac
 	prepare_job_descriptors "" "${10}" || return 1
 	run_locked settings_update_job_locked "$1" "$2" "$3" "$4" "$5" \
-		"$6" "$7" "$8" "$9" "${11}"
+		"$6" "$7" "$8" "$9" "${11}" "${12-1}"
 }
 
 official_unregistered() {

@@ -42,7 +42,7 @@ for held_fd in 3 187 197; do
 		/usr/bin/flock -n -x "$held_fd"
 		exec 1000<"$test_tmp/stage"
 		settings_update_job_locked() {
-			[ "$#:$1:$9:${10}" = 10:1:candidate:1 ]
+			[ "$#:$1:$9:${10}:${11}" = 11:1:candidate:1:0 ]
 			[ "$held_fd" = 187 ] || [ ! -e /proc/self/fd/187 ]
 			[ -e /proc/self/fd/1000 ]
 			yaml_job_lock_fd_valid "" "$held_fd"
@@ -57,7 +57,7 @@ for held_fd in 3 187 197; do
 			if /usr/bin/flock -n "$test_tmp/update.lock" true; then return 1; fi
 			printf 'applied\n' >"$test_tmp/applied"
 		}
-		settings_update 1 /etc/AdGuardHome 0 none 0 60 revision token candidate "$held_fd" 1
+		settings_update 1 /etc/AdGuardHome 0 none 0 60 revision token candidate "$held_fd" 1 0
 		[ "$(cat "$test_tmp/applied")" = applied ]
 	)
 done

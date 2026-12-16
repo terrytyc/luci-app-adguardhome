@@ -74,6 +74,7 @@ function cursor() {
 				'adguardhome.luci.redirect': fixture.redirect,
 				'adguardhome.luci.run_from_memory': fixture.runFromMemory,
 				'adguardhome.luci.memory_writeback_interval': fixture.interval,
+				'adguardhome.luci.passwall_sync': fixture.passwallSync,
 			}[`${config}.${section}.${option}`];
 		},
 		unload() {},
@@ -139,7 +140,21 @@ assert.equal(snapshot.verbose, false);
 assert.equal(snapshot.redirect, fixture.redirect);
 assert.equal(snapshot.run_from_memory, false);
 assert.equal(snapshot.memory_writeback_interval, 60);
+assert.equal(snapshot.passwall_sync, true, 'existing configurations default to automatic refresh');
 assert.match(snapshot.revision, /^[0-9a-f]{64}$/);
+fixture.passwallSync = '0';
+const optedOut = sandbox.api.settings_snapshot();
+assert.equal(optedOut.passwall_sync, false);
+assert.notEqual(optedOut.revision, snapshot.revision);
+for (const value of [ '1', 'on', 'enabled', null ]) {
+	fixture.passwallSync = value;
+	assert.equal(sandbox.api.settings_snapshot().revision, snapshot.revision);
+}
+for (const value of [ 'off', 'disabled', 'invalid', '' ]) {
+	fixture.passwallSync = value;
+	assert.equal(sandbox.api.settings_snapshot().revision, optedOut.revision);
+}
+delete fixture.passwallSync;
 fixture.mountsRO = [ '/mnt/other/data', fixture.workDir + '/data' ];
 assert.equal(sandbox.api.settings_snapshot().readonly_data, undefined);
 assert.equal(sandbox.api.settings_snapshot(fixture.workDir).readonly_data, true);
@@ -160,37 +175,44 @@ const candidate = sandbox.api.settings_candidate(
 	false,
 	fixture.redirect,
 	true,
-	120
+	120,
+	true
 );
 assert.equal(candidate.run_from_memory, true);
 assert.equal(candidate.memory_writeback_interval, 120);
 assert.match(candidate.revision, /^[0-9a-f]{64}$/);
 assert.equal(candidate.config_file, undefined,
 	'the settings candidate must not accept or expose config_file');
-assert.equal(candidate.revision, crypto.createHash('sha256').update(
+const legacyRecord =
 	`enabled=1\n` +
 	`config_file=${fixture.workDir}/AdGuardHome.yaml\n` +
 	`work_dir=${fixture.workDir}\n` +
 	`verbose=0\n` +
 	`redirect=${fixture.redirect}\n` +
 	`run_from_memory=1\n` +
-	`memory_writeback_interval=120\n`
-).digest('hex'), 'the revision must derive config_file from work_dir');
+	`memory_writeback_interval=120\n`;
+assert.equal(candidate.revision, sandbox.sha256(legacyRecord),
+	'the default must retain the previous seven-line revision');
+const optedOutCandidate = sandbox.api.settings_candidate(
+	true, fixture.workDir, false, fixture.redirect, true, 120, false);
+assert.equal(optedOutCandidate.revision, sandbox.sha256(legacyRecord + 'passwall_sync=0\n'),
+	'only opting out adds a line to the settings revision');
 assert.equal(sandbox.api.settings_candidate(
 	true,
 	'/tmp/AdGuardHome',
 	false,
 	fixture.redirect,
 	false,
-	60
+	60,
+	true
 ), null, 'volatile work_dir values must fail closed');
 for (const workDir of [ '/opt/dns-custom', '/srv/dns', '/dns', '/opt/ramdisk/dns', '/tmp/disk/dns' ]) {
-	assert.ok(sandbox.api.settings_candidate(true, workDir, false, 'none', false, 60),
+	assert.ok(sandbox.api.settings_candidate(true, workDir, false, 'none', false, 60, true),
 		`${workDir}: persistent directories must not require a specific name or prefix`);
 }
 for (const workDir of [ '/', '/etc', '/opt/ram/dns', '/tmp/dns', '/srv/../dns',
 	'/usr/share/dns', '/etc/init.d/new', '/etc/config', '/root/.luci-app-adguardhome/jobs' ]) {
-	assert.equal(sandbox.api.settings_candidate(true, workDir, false, 'none', false, 60), null,
+	assert.equal(sandbox.api.settings_candidate(true, workDir, false, 'none', false, 60, true), null,
 		`${workDir}: unsafe or memory-backed directories must be rejected`);
 }
 
@@ -198,21 +220,21 @@ const component255 = 'a'.repeat(255);
 const component256 = `${component255}a`;
 const maxWorkDir = `${Array(15).fill(`/${component255}`).join('')}/${'b'.repeat(199)}`;
 assert.equal(maxWorkDir.length, 4040);
-assert.ok(sandbox.api.settings_candidate(true, `/opt/${component255}`, false, 'none', false, 60),
+assert.ok(sandbox.api.settings_candidate(true, `/opt/${component255}`, false, 'none', false, 60, true),
 	'a 255-byte component must remain valid');
 let lstatCalls = fixture.lstatCalls;
 let mountReads = fixture.mountReads;
 assert.equal(sandbox.api.settings_candidate(
-	true, `/opt/${component256}`, false, 'none', false, 60), null,
+	true, `/opt/${component256}`, false, 'none', false, 60, true), null,
 	'a 256-byte component must be rejected');
 assert.equal(fixture.lstatCalls, lstatCalls, 'component bounds must run before lstat');
 assert.equal(fixture.mountReads, mountReads, 'component bounds must run before mount parsing');
-assert.ok(sandbox.api.settings_candidate(true, maxWorkDir, false, 'none', false, 60),
+assert.ok(sandbox.api.settings_candidate(true, maxWorkDir, false, 'none', false, 60, true),
 	'a 4040-byte work directory must remain valid');
 lstatCalls = fixture.lstatCalls;
 mountReads = fixture.mountReads;
 assert.equal(sandbox.api.settings_candidate(
-	true, `${maxWorkDir}b`, false, 'none', false, 60), null,
+	true, `${maxWorkDir}b`, false, 'none', false, 60, true), null,
 	'a 4041-byte work directory must be rejected');
 assert.equal(fixture.lstatCalls, lstatCalls, 'total bounds must run before lstat');
 assert.equal(fixture.mountReads, mountReads, 'total bounds must run before mount parsing');
@@ -226,8 +248,8 @@ fixture.workDir = '/mnt/disk/AdGuardHome';
 fixture.configFile = `${fixture.workDir}/AdGuardHome.yaml`;
 assert.equal(sandbox.api.valid_work_dir(fixture.workDir), null);
 assert.ok(sandbox.api.settings_snapshot()?.revision);
-assert.equal(sandbox.api.settings_candidate(true, fixture.workDir, false, 'none', false, 60), null);
-assert.ok(sandbox.api.settings_candidate(false, fixture.workDir, false, 'none', false, 60));
+assert.equal(sandbox.api.settings_candidate(true, fixture.workDir, false, 'none', false, 60, true), null);
+assert.ok(sandbox.api.settings_candidate(false, fixture.workDir, false, 'none', false, 60, true));
 assert.ok(sandbox.api.valid_work_dir('/mnt/disk-other/AdGuardHome'));
 fixture.mounts += '/dev/sda1 /mnt/disk ext4 ro 0 0\n';
 assert.equal(sandbox.api.valid_work_dir(fixture.workDir), null);
@@ -247,7 +269,8 @@ assert.equal(sandbox.api.settings_candidate(
 	false,
 	fixture.redirect,
 	false,
-	10081
+	10081,
+	true
 ), null, 'oversized write-back intervals must fail closed');
 
 const updateSource = extractFunction('update_settings');
@@ -262,9 +285,6 @@ assert.doesNotMatch(updateSource, /candidate\.revision == current\.revision|unch
 assert.match(updateSource,
 	/start_settings_process\(job, expected_revision, candidate\.revision, \[\s*'settings_update'/,
 	'settings must be applied asynchronously through the coordinator command');
-assert.match(updateSource,
-	/`\$\{candidate\.memory_writeback_interval\}`,\s*expected_revision,\s*token,\s*candidate\.revision,\s*`\$\{job\.lock_descriptor\}`,\s*force_restart \? '1' : '0',\s*\]\)/,
-	'the coordinator must retain the lock descriptor position and append the force restart flag');
 assert.match(startSource,
 	/function\(\) \{\s*finish_write_process\(\s*token, expected_hash, candidate_hash, job\.lock/,
 	'the process callback must not forward or interpret a raw wait status');
@@ -276,7 +296,7 @@ assert.doesNotMatch(source, /function settings_process_succeeded\(/,
 	'raw wait status must never be treated as settings convergence proof');
 
 assert.match(source,
-	/function update_settings\(enabled, work_dir, verbose, redirect,\s*run_from_memory, interval, expected_revision, force_restart\)/,
+	/function update_settings\(enabled, work_dir, verbose, redirect,\s*run_from_memory, interval, expected_revision, force_restart, passwall_sync\)/,
 	'the settings update API must derive config_file instead of accepting it');
 const setSettingsStart = source.indexOf('\tset_settings: {');
 const setSettingsEnd = source.indexOf('\tget_settings_update: {', setSettingsStart);
@@ -309,7 +329,7 @@ const launchSandbox = {
 	has_pending_edits: () => false,
 	type: sandbox.type,
 	match: sandbox.match,
-	settings_candidate: () => candidate,
+	settings_candidate: sandbox.api.settings_candidate,
 	settings_snapshot: () => { settingsSnapshots++; return snapshot; },
 	random_token: () => token,
 	prepare_yaml_job: () => ({ token, lock: {}, lock_descriptor: 193 }),
@@ -328,27 +348,51 @@ vm.createContext(launchSandbox);
 vm.runInContext(`${startSource}\n${updateSource}\n${extractFunction('memory_writeback')}\nthis.update = update_settings; this.writeback = memory_writeback;`, launchSandbox);
 vm.runInContext(`this.setSettings = ({ ${setSettingsMethod} }).set_settings;`, launchSandbox);
 assert.equal(launchSandbox.setSettings.args.force_restart, false);
-assert.equal(launchSandbox.setSettings.call({ args: snapshot }).accepted, true,
-	'old pages without the new flag must keep ordinary Apply behavior');
+assert.equal(launchSandbox.setSettings.args.passwall_sync, true);
+const oldPage = { ...snapshot, run_from_memory: true, memory_writeback_interval: 120 };
+delete oldPage.passwall_sync;
+assert.equal(launchSandbox.setSettings.call({ args: oldPage }).accepted, true,
+	'old pages without either flag must keep ordinary Apply behavior');
 assert.equal(settingsSnapshots, 1, 'a settings submission reads its current snapshot once');
 assert.deepEqual(launchedArguments, [
 	'settings_update', '1', fixture.workDir, '0', fixture.redirect, '1', '120',
-	snapshot.revision, token, candidate.revision, '193', '0',
-], 'ordinary Apply must retain the tenth lock descriptor and append zero');
+	snapshot.revision, token, candidate.revision, '193', '0', '1',
+], 'ordinary Apply retains the tenth lock descriptor and passes the two distinct flags');
 const ordinaryArguments = [ ...launchedArguments ];
 launchSandbox.has_pending_edits = () => true;
 assert.match(launchSandbox.setSettings.call({ args: snapshot }).error, /pending/);
 launchSandbox.has_pending_edits = () => false;
 for (const force_restart of [ false, true ]) {
-	assert.equal(launchSandbox.setSettings.call({ args: { ...snapshot, force_restart } }).accepted, true);
-	assert.deepEqual(launchedArguments, [ ...ordinaryArguments.slice(0, -1), force_restart ? '1' : '0' ],
+	assert.equal(launchSandbox.setSettings.call({ args: { ...oldPage, force_restart } }).accepted, true);
+	assert.deepEqual(launchedArguments, [ ...ordinaryArguments.slice(0, -2), force_restart ? '1' : '0', '1' ],
 		'the force flag must not alter settings revisions or worker credentials');
 }
+assert.equal(launchSandbox.setSettings.call({ args: { ...oldPage, passwall_sync: false } }).accepted, true);
+assert.deepEqual(launchedArguments, [
+	...ordinaryArguments.slice(0, 9), optedOutCandidate.revision, '193', '0', '0',
+], 'explicit false must change the candidate revision as well as the last worker argument');
+launchSandbox.settings_snapshot = () => optedOut;
+launchedArguments = null;
+assert.match(launchSandbox.setSettings.call({ args: oldPage }).error, /changed since/,
+	'a concurrent opt-out must invalidate an older page revision');
+assert.equal(launchedArguments, null);
+const afterOptOut = { ...oldPage, revision: optedOut.revision, force_restart: true };
+assert.equal(launchSandbox.setSettings.call({ args: afterOptOut }).accepted, true);
+assert.deepEqual(launchedArguments.slice(7), [
+	optedOut.revision, token, optedOutCandidate.revision, '193', '1', '0',
+], 'a refreshed old page must preserve a committed opt-out, including on Force Apply');
+assert.equal(launchSandbox.setSettings.call({ args: { ...afterOptOut, redirect: 'none' } }).accepted, true);
+assert.equal(launchedArguments[12], '0', 'hiding the preference cannot implicitly turn it on');
+assert.equal(launchSandbox.setSettings.call({ args: { ...afterOptOut, passwall_sync: true } }).accepted, true);
+assert.deepEqual(launchedArguments.slice(7), [ optedOut.revision, token, candidate.revision, '193', '1', '1' ]);
+launchSandbox.settings_snapshot = () => { settingsSnapshots++; return snapshot; };
 settingsSnapshots = 0;
 launchedArguments = null;
-for (const force_restart of [ null, 0, 1, '0', '1', 'true', [], {} ]) {
-	assert.equal(launchSandbox.setSettings.call({ args: { ...snapshot, force_restart } }).error,
+for (const value of [ null, 0, 1, '0', '1', 'true', [], {} ]) {
+	assert.equal(launchSandbox.setSettings.call({ args: { ...snapshot, force_restart: value } }).error,
 		'Invalid force restart flag');
+	assert.equal(launchSandbox.setSettings.call({ args: { ...snapshot, passwall_sync: value } }).error,
+		'Invalid settings');
 }
 assert.equal(settingsSnapshots, 0, 'invalid flags must fail before reading settings or creating a job');
 assert.equal(launchedArguments, null);
@@ -369,7 +413,6 @@ assert.equal(launchedArguments, null);
 // Legacy directories can be retained only to stop the existing instance.
 // The exemption is derived from the authoritative snapshot inside the RPC.
 const legacyWorkDir = '/usr/share/legacy-agh';
-launchSandbox.settings_candidate = sandbox.api.settings_candidate;
 launchSandbox.settings_snapshot = () => ({ ...snapshot, work_dir: legacyWorkDir });
 assert.equal(launchSandbox.update(false, legacyWorkDir, false, 'none',
 	false, 60, snapshot.revision, false).accepted, true);
@@ -398,6 +441,13 @@ assert.deepEqual(writebackJob, [ token, snapshot.revision, writebackHash ]);
 assert.deepEqual(launchedArguments, [
 	'memory_writeback_job', snapshot.revision, writebackHash, token, '193',
 ], 'write-back accepts only a committed revision, never draft settings');
+launchSandbox.settings_snapshot = () => optedOutCandidate;
+launchedArguments = null;
+assert.ok(launchSandbox.writeback(candidate.revision).error);
+assert.equal(launchedArguments, null, 'a stale revision must not launch a RAM write-back');
+assert.equal(launchSandbox.writeback(optedOutCandidate.revision).accepted, true);
+assert.equal(launchedArguments[1], optedOutCandidate.revision);
+launchSandbox.settings_snapshot = () => ({ ...snapshot, run_from_memory: true });
 fixture.fstab = [ { target: fixture.workDir } ];
 assert.ok(sandbox.api.settings_snapshot()?.revision,
 	'saved settings stay readable while their required mount is unavailable');
@@ -901,6 +951,15 @@ assert.equal(firstObserver.ok, true);
 assert.deepEqual(writeSandbox.api.update_job_status(reused.token, false), firstObserver,
 	'two callers sharing a real stored token must both read its terminal result');
 assert.equal(writeFixture.entries.has(jobPath), true);
+
+// A pre-upgrade job can match the default preference, never the opt-out.
+resetWrites();
+writeFixture.busy = true;
+writeFixture.entries.set(jobPath, `pending:${snapshot.revision}:${candidate.revision}:settings\n`);
+const submitSettings = next => writeSandbox.api.prepare_yaml_job(
+	'5'.repeat(32), snapshot.revision, next.revision, 'settings');
+assert.equal(submitSettings(candidate).token, token);
+assert.match(submitSettings(optedOutCandidate).error, /in progress/);
 
 // Upgrades can encounter untyped tasks from a still running older worker.
 // Never relabel those results or reuse their token, even with identical hashes.
