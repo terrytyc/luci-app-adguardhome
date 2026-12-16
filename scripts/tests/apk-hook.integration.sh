@@ -70,9 +70,8 @@ OFFICIAL_SECTION=config
 YAML_JOB_RUNTIME_DIR=/var/run/luci-app-adguardhome-yaml
 NORMALIZER_RUNTIME_DIR=/var/run/luci-app-adguardhome
 uci_guard_no_delta() { return 0; }
-config_load() { return 0; }
+config_load() { [ "$1" = "$PLUGIN_CONFIG" ] && read -r CONFIG_config_enabled </fixture-enabled; }
 validate_loaded_merged_sections() { return 0; }
-config_get_bool() { [ "$1" = service_enabled ] && read -r service_enabled </fixture-enabled; }
 official_running() { [ -f /core-running ]; }
 # Model procd independently of the official core PID. A manual coordinator
 # stop removes the object. Losing only the supervised core leaves it present.
@@ -88,7 +87,8 @@ sync_monitor_instance() { printf 'monitor:sync\n' >>/events; }
 log_error() { :; }
 SH
 for name in entry_metadata root_private_directory root_private_file bounded_private_file \
-	core_package_fingerprint coordinator_present installation_complete apk_reconcile_locked apk_commit; do
+	managed_enabled load_managed_sections core_package_fingerprint coordinator_present \
+	installation_complete apk_reconcile_locked apk_commit; do
 	function_body "$temporary/init.expanded" "$name" >>"$root/etc/init.d/AdGuardHome"
 done
 cat >>"$root/etc/init.d/AdGuardHome" <<'SH'
