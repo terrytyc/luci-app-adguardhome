@@ -229,6 +229,13 @@ check_route restart "$direct"
 # replaces a RAM writer. A short concurrent service lock must be tolerated.
 if [ "$ram" = 1 ]; then
 	for package in adguardhome luci-app-adguardhome; do
+		if [ "$package" = luci-app-adguardhome ]; then
+			# A worker from before the switch existed cannot re-read it.
+			# Record any old dispatch before APK installs the fresh worker.
+			worker=/usr/share/luci-app-adguardhome/passwall.sh
+			cp "$worker" /tmp/pw.installed
+			printf '%s\n' '#!/bin/sh' ': >/tmp/pw.legacy' >"$worker"
+		fi
 		(
 			exec 9>"/var/lock/$app.lock"
 			/usr/bin/flock -x 9
@@ -244,6 +251,11 @@ if [ "$ram" = 1 ]; then
 		rm /tmp/pw.locked
 		if grep -Eq 'exited with error|^ERROR:' /tmp/combined.log; then fail "$package hook failed"; fi
 		"$coordinator" install_check || fail "Health check after $package replacement"
+		if [ "$package" = luci-app-adguardhome ]; then
+			cmp -s "$worker" /tmp/pw.installed || fail 'Worker was not replaced'
+			[ ! -e /tmp/pw.legacy ] || fail 'Old worker escaped pre-upgrade'
+			[ ! -e /var/run/luci-app-adguardhome-yaml/passwall-retired ] || fail 'Unclaimed DNS handoff'
+		fi
 		check_route "apk-$package" "$direct"
 		[ "$(cat /tmp/pw.calls)" = start ] || fail "Extra PassWall restart during $package transaction"
 	done

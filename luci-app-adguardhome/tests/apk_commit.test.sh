@@ -18,7 +18,7 @@ awk -v helper_dir="$package_dir/scripts" -f "$package_dir/scripts/expand-helpers
 . "$script_dir/lib/function-body.sh"
 for name in entry_metadata root_private_directory root_private_file bounded_private_file \
 	yaml_job_runtime_is_private yaml_job_lock_file_is_private prepare_yaml_job_runtime \
-	core_package_fingerprint installation_complete apk_preserve_manual_stop apk_reconcile_locked apk_commit coordinator_present network_ready; do
+	is_valid_port core_package_fingerprint installation_complete apk_preserve_manual_stop apk_reconcile_locked apk_commit coordinator_present network_ready; do
 	eval "$(function_body "$test_tmp/init.sh" "$name")"
 done
 
@@ -404,6 +404,48 @@ rm -f "$snapshot"
 		if apk_commit post-commit; then exit 1; fi
 	done
 	rm -f "$YAML_JOB_RUNTIME_DIR/install-incomplete" "$snapshot"
+)
+
+# The old pre-upgrade hook must leave no detached notification carrying
+# stale policy. Only post-commit can claim the private, single-use intent.
+(
+	TEST_ENABLED=1 TEST_RUNNING=1 TEST_COORDINATOR='{}'
+	PLUGIN_SECTION=luci MANAGED_DNSMASQ_UPSTREAM=managed_dnsmasq_upstream
+	config_get() {
+		case "$1" in mode) mode=none ;; retired) retired="$new_port" ;; *) exit 1 ;; esac
+	}
+	config_get_bool() {
+		case "$1" in service_enabled) service_enabled=1 ;; passwall_sync) passwall_sync="$sync" ;; *) exit 1 ;; esac
+	}
+	new_port="" sync=1
+	receipt="$YAML_JOB_RUNTIME_DIR/passwall-retired"
+	PW_DNS_OLD=""
+	(umask 077; printf '53335\n' >"$receipt")
+	action=network_ready
+	apk_reconcile_locked 0
+	[ -z "$PW_DNS_OLD" ] && [ -s "$receipt" ] || exit 1
+	action=apk_commit
+	apk_reconcile_locked 0
+	[ "$PW_DNS_OLD" = 53335 ] && [ ! -e "$receipt" ] || exit 1
+	PW_DNS_OLD=""
+	apk_reconcile_locked 0
+	[ -z "$PW_DNS_OLD" ]
+	(umask 077; printf '65536\n' >"$receipt")
+	apk_reconcile_locked 0
+	[ -z "$PW_DNS_OLD" ] && [ ! -e "$receipt" ] || exit 1
+	(umask 077; printf '53335\n' >"$receipt")
+	new_port=53335
+	apk_reconcile_locked 0
+	[ -z "$PW_DNS_OLD" ] && [ ! -e "$receipt" ] || exit 1
+	(umask 077; printf '53335\n' >"$receipt")
+	new_port=53336 sync=0
+	apk_reconcile_locked 0
+	[ "$PW_DNS_OLD:$passwall_sync" = 53335:0 ] && [ ! -e "$receipt" ] || exit 1
+	PW_DNS_OLD=""
+	ln -s "$CORE_BINARY" "$receipt"
+	apk_reconcile_locked 0
+	[ -z "$PW_DNS_OLD" ] && [ -L "$receipt" ] || exit 1
+	rm "$receipt"
 )
 
 # The common, clean interface event needs no disable subprocess. A dangling

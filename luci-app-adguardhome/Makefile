@@ -168,7 +168,8 @@ else
 fi
 trap - 0
 checkpoint="$$yaml_job_runtime/ram-checkpoint"
-rm -f "$$checkpoint" "$$yaml_job_runtime/ram-resume" || exit 1
+pw_retired="$$yaml_job_runtime/passwall-retired"
+rm -f "$$checkpoint" "$$yaml_job_runtime/ram-resume" "$$pw_retired" || exit 1
 
 $(AdGuardHome/UciPendingGuard)
 
@@ -542,6 +543,17 @@ cd / || exit 1
 if [ -e /etc/init.d/AdGuardHome ] || [ -L /etc/init.d/AdGuardHome ]; then
 	if [ -f /etc/init.d/AdGuardHome ] && [ ! -L /etc/init.d/AdGuardHome ] &&
 	   [ -x /etc/init.d/AdGuardHome ]; then
+		# An old stop worker can outlive APK and ignore a newly saved opt-out.
+		# Defer its owned endpoint to the new post-commit hook. The old boot
+		# flag suppresses notify_passwall, not dnsmasq recovery during stop.
+		if { [ -s /tmp/etc/passwall/var ] || [ -s /tmp/etc/passwall2/var ]; } &&
+		   [ -n "$$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_owner)" ] &&
+		   port="$$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_upstream)"; then
+			case "$$port" in
+				''|*[!0-9]*) ;;
+				*) (umask 077; set -C; printf '%s\n' "$$port" >"$$pw_retired") && export WRAPPER_BOOT=1 ;;
+			esac
+		fi
 		stop_coordinator || {
 			case "$$stop_reason" in timeout|adapter|paths) cleanup_incomplete ;; esac
 			if grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome; then

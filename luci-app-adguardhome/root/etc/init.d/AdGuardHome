@@ -7810,10 +7810,25 @@ core_package_fingerprint() {
 
 apk_reconcile_locked() {
 	local changed="$1" running=0 service_enabled link mode services
+	local receipt="$YAML_JOB_RUNTIME_DIR/passwall-retired" retired
+	# Consume only once, under the writer lock. The new worker checks the
+	# current owner, resolver, and switch even if the core failed to resume.
+	if [ "${action:-}" = apk_commit ] && [ -f "$receipt" ] &&
+	   root_private_directory "$YAML_JOB_RUNTIME_DIR" && root_private_file "$receipt" 6; then
+		IFS= read -r retired <"$receipt" || retired=""
+		rm -f "$receipt" || return 1
+		if is_valid_port "$retired"; then PW_DNS_OLD="$retired"; fi
+	fi
 	installation_complete || return 1
 	uci_guard_no_delta "$OFFICIAL_CONFIG" || return 1
 	config_load "$PLUGIN_CONFIG" && validate_loaded_merged_sections || return 1
 	config_get_bool service_enabled "$OFFICIAL_SECTION" enabled 0
+	if [ -n "${PW_DNS_OLD:-}" ]; then
+		# A successful same-port start already queued a fresh check.
+		config_get retired "$PLUGIN_SECTION" "$MANAGED_DNSMASQ_UPSTREAM"
+		if [ "$PW_DNS_OLD" = "$retired" ]; then PW_DNS_OLD=""; fi
+		config_get_bool passwall_sync "$PLUGIN_SECTION" passwall_sync 1
+	fi
 	# Autostart may have been re-enabled without changing the core or its PID.
 	# Correct only rc.d links; this must not restart a healthy core.
 	for link in "${OFFICIAL_RC_DIR:-/etc/rc.d}"/[SK]??adguardhome; do
