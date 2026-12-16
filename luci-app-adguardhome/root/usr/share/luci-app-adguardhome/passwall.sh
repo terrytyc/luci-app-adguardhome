@@ -107,14 +107,16 @@ config_allows_refresh() {
 		if (type(owner) != "string") exit(2);
 		// Both apps use the first server without a domain selector.
 		// A DHCP edit can change that server without clearing our marker.
-		let servers = u.get("dhcp", "@dnsmasq[0]", "server") ?? [], port = "";
-		if (type(servers) == "string") servers = [servers];
-		for (let server in servers) {
-			if (!length(server) || index(server, "/") >= 0) continue;
-			let local = match(server, /^127\.0\.0\.1#([0-9]+)$/);
-			port = local ? local[1] : (server == "127.0.0.1" ? "53" : "");
-			break;
+		function first_server(servers) {
+			for (let item in type(servers) == "array" ? servers : [servers])
+				for (let server in split(item, " "))
+					if (length(server) && index(server, "/") < 0)
+						return server;
+			return "";
 		}
+		let first = first_server(u.get("dhcp", "@dnsmasq[0]", "server") ?? "");
+		let local = match(first, /^127\.0\.0\.1(#([0-9]+))?(,|$)/);
+		let port = local ? (local[2] ?? "53") : "";
 		print("auto:", port, ":", owner);
 	' "$pw" "$option")" || return 2
 	case "$allowed" in auto:*:*) allowed="${allowed#auto:}" ;; *) return 1 ;; esac

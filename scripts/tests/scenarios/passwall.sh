@@ -474,4 +474,13 @@ uci add_list 'dhcp.@dnsmasq[0].server=127.0.0.1#53335'
 uci commit dhcp
 run_changed_default
 [ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'A secondary server superseded the first default'
+# PassWall splits on spaces before skipping domain-only entries.
+uci delete 'dhcp.@dnsmasq[0].server'
+uci add_list 'dhcp.@dnsmasq[0].server=/lan/127.0.0.2#53'
+uci add_list 'dhcp.@dnsmasq[0].server=127.0.0.1#53334 '
+uci add_list 'dhcp.@dnsmasq[0].server=127.0.0.1#53335'
+uci commit dhcp
+sed -i 's/127\.0\.0\.8#10553/127.0.0.1#53334/g' "$pw/var"
+run_changed_default
+[ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'Restarted while user retained the old endpoint'
 echo "ok - $app respects a changed DHCP default even with a matching owner"
