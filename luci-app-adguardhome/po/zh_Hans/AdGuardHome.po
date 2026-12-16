@@ -270,6 +270,18 @@ msgstr "用户凭据更新仍在运行，但暂时无法获取其状态：%s。�
 msgid "The credential update is still running. Do not submit it again; reload this page later."
 msgstr "用户凭据更新仍在运行。请勿重复提交，稍后重新加载此页面。"
 
+msgid "Change Password"
+msgstr "修改密码"
+
+msgid "Changes apply to the saved YAML file. Unsaved settings are ignored."
+msgstr "本次修改将写入已保存的 YAML 文件，设置页中尚未保存的更改不会生效。"
+
+msgid "Multiple accounts are configured. Only the admin password can be changed here. Enter at least 8 characters and no more than 72 UTF-8 bytes."
+msgstr "已配置多个账号，此处只能修改 admin 的密码。新密码至少需要 8 个字符，按 UTF-8 编码不得超过 72 字节。"
+
+msgid "Enter a new password."
+msgstr "请输入新密码。"
+
 msgid "New password"
 msgstr "新密码"
 

@@ -3985,13 +3985,19 @@ settings_commit_persistent() {
 settings_values_revision() {
 	local value_enabled="$1" value_work_dir="${2%/}" value_verbose="$3"
 	local value_redirect="$4" value_memory="$5" value_interval="$6"
-	local output revision marker extra
-	output="$({
-		printf 'enabled=%s\nconfig_file=%s\nwork_dir=%s\nverbose=%s\nredirect=%s\nrun_from_memory=%s\nmemory_writeback_interval=%s\n' \
-			"$value_enabled" "${value_work_dir}/AdGuardHome.yaml" "$value_work_dir" \
-			"$value_verbose" "$value_redirect" "$value_memory" "$value_interval"
-		[ "${7:-1}" = 1 ] || printf 'passwall_sync=0\n'
-	} | sha256sum)" || return 1
+	local output revision marker extra suffix=""
+	[ "${7:-1}" = 1 ] || suffix='
+passwall_sync=0'
+	output="$(sha256sum <<-EOF
+	enabled=$value_enabled
+	config_file=$value_work_dir/AdGuardHome.yaml
+	work_dir=$value_work_dir
+	verbose=$value_verbose
+	redirect=$value_redirect
+	run_from_memory=$value_memory
+	memory_writeback_interval=$value_interval$suffix
+	EOF
+	)" || return 1
 	read -r revision marker extra <<-EOF
 	$output
 	EOF
@@ -5615,6 +5621,7 @@ official_socket_snapshot() {
 	OFFICIAL_SOCKET_PIDS=""
 	supervisor="$(official_pid)" || return $?
 	official_core_pids "$supervisor" || return 1
+	[ "${STARTUP_YAML_WATCH:-}" != pending ] || STARTUP_SUPERVISOR="$supervisor"
 	# A stopped process still owns both sockets. Keep treating it as a live
 	# writer for storage safety, but do not forward DNS to it.
 	for pid in $OFFICIAL_SOCKET_PIDS; do
@@ -5756,14 +5763,28 @@ early_core_retry() {
 	/usr/bin/ucode -e 'sleep(ARGV[0] == "1" ? 75 : 180);' "${1:-}" >/dev/null 2>&1
 }
 
+# A respawn can replace a healthy listener between two polls. Attribute
+# both transports to one writer from this poll, never a cached snapshot.
+single_core_listener() {
+	local OFFICIAL_SOCKET_PIDS="" OFFICIAL_SOCKET_INODES OFFICIAL_LOOPBACK OFFICIAL_LISTENERS
+	local QUERYLOG_PROCESS_STATE
+	official_socket_snapshot || return 1
+	set -- $OFFICIAL_SOCKET_PIDS
+	[ "$#" = 1 ] && OFFICIAL_SOCKET_SNAPSHOT_READY=1 dns_port_listening &&
+		querylog_process_identity "$1" 2>/dev/null || return 1
+	case "$QUERYLOG_PROCESS_STATE" in T|t|Z|X|x) return 1 ;; esac
+	return 0
+}
+
 wait_for_core_ready() {
 	local expected_port="$1" expected_mode="$2" expected_work_dir="$3"
 	local elapsed=0 stable=0 early=0
+	local QUERYLOG_PROCESS previous="" STARTUP_SUPERVISOR=""
 	dns_port="$expected_port"
 	redirect_mode="$expected_mode"
 	work_dir="$expected_work_dir"
 	while [ "$elapsed" -lt "$READY_TIMEOUT" ]; do
-		if dns_port_listening; then
+		if single_core_listener; then
 			if ! runtime_settings_match "$expected_port" "$expected_mode" "$expected_work_dir"; then
 				log_error "AdGuard Home runtime settings changed while waiting for DNS readiness"
 				return 1
@@ -5771,7 +5792,12 @@ wait_for_core_ready() {
 			dns_port="$expected_port"
 			redirect_mode="$expected_mode"
 			work_dir="$expected_work_dir"
+			[ "$QUERYLOG_PROCESS" = "$previous" ] || stable=0
+			previous="$QUERYLOG_PROCESS"
 			stable=$((stable + 1))
+			if [ "${STARTUP_YAML_WATCH:-}" = pending ]; then
+				STARTUP_YAML_WATCH="$(startup_yaml_stamp)" || STARTUP_YAML_WATCH=""
+			fi
 			if [ "$stable" -ge "$READY_STABLE_COUNT" ]; then
 				# The core can rewrite its YAML on startup. Check the actual
 				# result before authorizing DNS takeover or monitor handoff.
@@ -7730,7 +7756,7 @@ official_unregistered() {
 }
 
 orchestrate_core_locked() {
-	local runtime_fingerprint="" validation=full
+	local runtime_fingerprint="" validation=full STARTUP_YAML_WATCH=""
 	# Force Apply has already checked and stopped the writer under this lock.
 	# The stopped checkpoint still validates its source and destination.
 	if [ "${2:-}" = stopped ]; then
@@ -7818,7 +7844,13 @@ orchestrate_core_locked() {
 	check_core_config || return 1
 	sync_official_uci || return 1
 	[ -x "$OFFICIAL_SERVICE" ] || return 1
-	runtime_fingerprint="$(core_runtime_fingerprint)" || runtime_fingerprint=""
+	# Include the initial local data directory in the startup identity.
+	# The official service assigns ownership before starting the writer.
+	if [ "$MEMORY_ACTIVE" != 1 ] && [ -d "$work_dir" ] && [ ! -e "$work_dir/data" ]; then
+		secure_active_paths && mkdir -m 0700 "$work_dir/data" || return 1
+	fi
+	runtime_fingerprint="$(core_runtime_fingerprint startup)" || runtime_fingerprint=""
+	case "$runtime_fingerprint" in *:*:*) STARTUP_YAML_WATCH=pending ;; esac
 	if ! start_official_core; then
 		log_error "Official AdGuard Home service start command failed"
 		clear_recorded_integration_locked >/dev/null 2>&1 || true

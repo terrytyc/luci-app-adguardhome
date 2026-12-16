@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 include $(ADGUARDHOME_SOURCE_DIR)scripts/ram-paths.mk
 
 PKG_NAME:=luci-app-adguardhome
-PKG_VERSION:=3.8.21
+PKG_VERSION:=3.9.0
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)

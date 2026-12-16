@@ -675,7 +675,10 @@ return view.extend({
 			E('p', { class: 'adguardhome-version adguardhome-help' }, [
 				`${_('Plugin version')}: ${versions.plugin} · ${_('Core version')}: ${versions.core}` ]),
 			this.settingsFeedback,
-		]), removeStatusPoll);
+		]), () => {
+			removeStatusPoll();
+			this.dismissCredentialsDialog?.();
+		});
 	},
 
 	addSettingsSection(map) {
@@ -875,6 +878,7 @@ return view.extend({
 		if (!this.canChangeCredentials() || !operation.isPageActive(scope))
 			return;
 
+		this.dismissCredentialsDialog?.();
 		this.credentialsPreparing = true;
 		this.updateMemoryWritebackButton();
 		const operationTicket = operation.start(_('Preparing account change…'));
@@ -902,7 +906,8 @@ return view.extend({
 			}
 		}
 
-		const usernameInput = E('input', {
+		// Older RPC versions omit can_rename. The server always validates the account again.
+		const usernameInput = info.can_rename === false ? null : E('input', {
 			class: 'cbi-input-text',
 			type: 'text',
 			autocomplete: 'username',
@@ -925,30 +930,32 @@ return view.extend({
 			style: 'width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box',
 		});
 		const status = E('p', { class: 'alert-message', role: 'alert', style: 'display: none' });
-		const cancelButton = E('button', {
-			class: 'cbi-button',
-			type: 'button',
-			click: () => {
-				usernameInput.value = '';
-				passwordInput.value = '';
-				confirmationInput.value = '';
-				ui.hideModal();
-			},
-		}, _('Cancel'));
 		const submitButton = E('button', {
 			class: 'cbi-button cbi-button-positive',
 			type: 'button',
-		}, _('Change Username and Password'));
-		submitButton.addEventListener('click', ui.createHandlerFn(this, async () => {
-			await this.changeCredentials(
-				info,
-				usernameInput,
-				passwordInput,
-				confirmationInput,
-				status,
-				submitButton,
-				cancelButton,
-			);
+		}, usernameInput ? _('Change Username and Password') : _('Change Password'));
+		const dismiss = () => {
+			if (this.dismissCredentialsDialog !== dismiss)
+				return;
+			this.dismissCredentialsDialog = null;
+			if (usernameInput)
+				usernameInput.value = '';
+			passwordInput.value = '';
+			confirmationInput.value = '';
+			// LuCI reuses one overlay. A newer dialog must remain visible.
+			const current = submitButton.isConnected !== false;
+			buttons.remove?.();
+			if (current)
+				ui.hideModal();
+		};
+		const buttons = E('div', { class: 'right' }, [
+			E('button', { class: 'cbi-button', type: 'button', click: dismiss }, _('Cancel')),
+			' ', submitButton,
+		]);
+		this.dismissCredentialsDialog = dismiss;
+		submitButton.addEventListener('click', ui.createHandlerFn(this, () => {
+			if (this.dismissCredentialsDialog === dismiss && submitButton.isConnected !== false)
+				return this.changeCredentials(info, usernameInput, passwordInput, confirmationInput, status);
 		}));
 
 		ui.showModal(_('Change AdGuard Home Account'), [
@@ -956,28 +963,29 @@ return view.extend({
 				`${_('Current username')}: `,
 				E('strong', {}, [ info.username ]),
 			]),
-			E('p', {}, _('Leave either field empty to keep it unchanged. A new password must contain at least 8 characters and no more than 72 UTF-8 bytes.')),
-			credentialField(_('New username'), usernameInput),
+			...(typeof info.path === 'string' && info.path
+				? [ E('p', { style: 'overflow-wrap: anywhere' }, [ E('code', {}, [ info.path ]) ]) ] : []),
+			E('p', {}, _('Changes apply to the saved YAML file. Unsaved settings are ignored.')),
+			E('p', {}, usernameInput
+				? _('Leave either field empty to keep it unchanged. A new password must contain at least 8 characters and no more than 72 UTF-8 bytes.')
+				: _('Multiple accounts are configured. Only the admin password can be changed here. Enter at least 8 characters and no more than 72 UTF-8 bytes.')),
+			...(usernameInput ? [ credentialField(_('New username'), usernameInput) ] : []),
 			credentialField(_('New password'), passwordInput),
 			credentialField(_('Confirm password'), confirmationInput),
 			status,
-			E('div', { class: 'right' }, [
-				cancelButton,
-				' ',
-				submitButton,
-			]),
+			buttons,
 		]);
 		window.setTimeout(() => {
-			if (operation.isPageActive(scope))
-				usernameInput.focus();
+			if (this.dismissCredentialsDialog === dismiss && submitButton.isConnected !== false && operation.isPageActive(scope))
+				(usernameInput ?? passwordInput).focus();
 		}, 0);
 	},
 
-	async changeCredentials(info, usernameInput, passwordInput, confirmationInput, status, submitButton, cancelButton) {
+	async changeCredentials(info, usernameInput, passwordInput, confirmationInput, status) {
 		const scope = this.pageScope;
 		if (!this.canChangeCredentials() || !operation.isPageActive(scope))
 			return;
-		let username = String(usernameInput.value ?? '');
+		let username = String(usernameInput?.value ?? '');
 		let password = String(passwordInput.value ?? '');
 		let confirmation = String(confirmationInput.value ?? '');
 		const showError = message => {
@@ -987,7 +995,7 @@ return view.extend({
 		};
 
 		if (!username && !password && !confirmation) {
-			showError(_('Enter a new username, a new password, or both.'));
+			showError(usernameInput ? _('Enter a new username, a new password, or both.') : _('Enter a new password.'));
 			return;
 		}
 		if (username && !USERNAME_RE.test(username)) {
@@ -1014,13 +1022,9 @@ return view.extend({
 
 		this.credentialsPreparing = true;
 		this.updateMemoryWritebackButton();
-		submitButton.disabled = true;
-		cancelButton.disabled = true;
+		this.dismissCredentialsDialog?.();
 		const operationTicket = operation.start();
 		try {
-			usernameInput.value = '';
-			passwordInput.value = '';
-			confirmationInput.value = '';
 			let passwordHash = '';
 			if (password) {
 				const bcrypt = await operation.requestActive(() => L.require('adguardhome.bcrypt'), scope);
@@ -1081,10 +1085,6 @@ return view.extend({
 			if (operation.isPageActive(scope)) {
 				this.credentialsPreparing = false;
 				this.updateMemoryWritebackButton();
-				if (!this.credentialsUncertain) {
-					submitButton.disabled = false;
-					cancelButton.disabled = false;
-				}
 				this.refreshOverviewStatus(scope);
 			}
 		}
@@ -1228,10 +1228,13 @@ return view.extend({
 			return Promise.resolve();
 		}
 
-		return this.trackSettingsAction(this.submitSettings(mode === '1'), true);
+		// LuCI keeps the ComboButton selection across form redraws. Consume
+		// a forced restart once, even if validation or the job fails.
+		const forceButton = mode === '1' ? ev?.currentTarget : null;
+		return this.trackSettingsAction(this.submitSettings(mode === '1'), true, forceButton);
 	},
 
-	async trackSettingsAction(submission, refresh) {
+	async trackSettingsAction(submission, refresh, forceButton) {
 		const scope = this.pageScope;
 		// The LuCI modal does not trap keyboard focus. Keep fields out of
 		// the tab order until the map has finished replacing its controls.
@@ -1254,6 +1257,8 @@ return view.extend({
 					this.updateMemoryWritebackButton();
 					if (refresh)
 						this.refreshOverviewStatus(scope);
+					if (forceButton?.isConnected)
+						dom.callClassMethod(forceButton, 'setValue', '0');
 				}
 			}
 		}

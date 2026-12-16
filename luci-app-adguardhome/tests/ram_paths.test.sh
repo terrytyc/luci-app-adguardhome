@@ -82,7 +82,7 @@ memory_paths_verified
 # Model a core expanding a hidden directory into a canonical path during
 # startup. A correct PID and healthy sockets alone cannot establish safety.
 READY_TIMEOUT=1 READY_STABLE_COUNT=1
-dns_port_listening() { return 0; }
+single_core_listener() { QUERYLOG_PROCESS=42:123; }
 runtime_settings_match() {
 	printf 'statistics:\n  dir_path: %s/data\n' "$root" >"$file"
 }

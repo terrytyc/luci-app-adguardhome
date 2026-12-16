@@ -172,7 +172,7 @@ const sandbox = {
 		fixture.hashes++;
 		return fixture.hashUnavailable ? null : digest(content);
 	},
-	credential_record: () => ({ username: 'admin' }),
+	credential_record: () => ({ username: 'admin', record_count: 1 }),
 	read_template: () => template,
 	open_yaml_job_lock() {
 		fixture.locks++;
@@ -267,6 +267,20 @@ vm.runInContext(`${functions}\n${methodsSource}\nthis.rpc = methods; this.overvi
 	assert.equal(parser.credential_content(input, record, 'updated', ''),
 		input.replace('name: admin', "name: 'updated'"));
 	assert.equal(parser.credential_record(input + suffix), null, 'a late duplicate remains ambiguous');
+	vm.runInNewContext(extractFunction('credentials_info'), parser);
+	const single = 'users:\n  - name: admin\n' + suffix;
+	const multi = single + '  - name: operator\n' + suffix;
+	for (const [ content, available, canRename ] of [
+		[ single, true, true ], [ multi, true, false ],
+		[ multi.replace('admin', 'other'), false ], [ multi.replace('operator', 'admin'), false ],
+	]) {
+		parser.read_yaml = () => ({ content, path: '/opt/active/AdGuardHome.yaml', sha256: 'a'.repeat(64) });
+		const account = parser.credentials_info();
+		assert.equal(account.available, available);
+		assert.equal(account.can_rename, canRename);
+		assert.equal(account.path, available ? '/opt/active/AdGuardHome.yaml' : undefined);
+		assert.equal(account.content, undefined);
+	}
 }
 
 // uloop workers may inherit any subset of the standard descriptors.
@@ -1122,6 +1136,8 @@ const credentials = sandbox.rpc.get_credentials.call();
 assert.equal(credentials.sha256, originalHash, 'credentials must retain a fresh CAS revision');
 assert.equal(credentials.content_sha256, undefined, 'only the YAML read needs the content digest');
 assert.equal(credentials.username, 'admin');
+assert.equal(credentials.path, fixture.configFile);
+assert.equal(credentials.can_rename, true);
 assert.equal(fixture.hashes, 4);
 const readsBeforeTemplate = fixture.reads;
 const restored = sandbox.rpc.reset_yaml.call({ args: { sha256: originalHash } });
@@ -1194,6 +1210,8 @@ assert.equal(pathReads, 2, 'the public YAML method must resolve its path and ign
 fixture.workDir = '/mnt/other';
 fixture.configFile = fixture.workDir + '/AdGuardHome.yaml';
 assert.notEqual(sandbox.rpc.get_yaml.call().sha256, originalHash);
+assert.equal(sandbox.rpc.get_credentials.call().path, fixture.configFile,
+	'an identical username in a new directory must show the current YAML path');
 assert.match(sandbox.rpc.set_yaml.call({ args: {
 	content: 'dns: {}\n', sha256: originalHash, verified_yaml: editor,
 } }).error, /location changed/);

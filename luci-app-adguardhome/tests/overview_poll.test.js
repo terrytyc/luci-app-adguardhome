@@ -111,7 +111,7 @@ function loadOverview(immediatePoll = false) {
 				};
 			},
 		},
-		dom: { content(node, value) {
+		dom: { callClassMethod: (node, method, arg) => node[method](arg), content(node, value) {
 			const containsFocus = child => child === document.activeElement ||
 				(Array.isArray(child?.child) ? child.child.some(containsFocus)
 					: child?.child != null && containsFocus(child.child));
@@ -246,7 +246,7 @@ async function testCredentialPolling() {
 		});
 		state.handlers.set_credentials = () => ({ accepted: true, token: 'b'.repeat(32) });
 		const change = state.view.changeCredentials({ username: 'admin', sha256: 'a'.repeat(64) },
-			{ value: 'operator' }, { value: '' }, { value: '' }, { style: {} }, {}, {});
+			{ value: 'operator' }, { value: '' }, { value: '' }, { style: {} });
 		await started.promise;
 		assert.equal(state.view.credentialsPreparing, true, 'credential worker waiting must retain the existing action guard');
 		await state.view.statusPollCallback();
@@ -609,6 +609,34 @@ async function testBackgroundCompletion() {
 	assert.equal(state.view.memoryWritebackAvailable, true);
 	state.document.dispatchEvent(new Event('visibilitychange'));
 	assert.deepEqual(requests, [ true, false ], 'routine foreground events must not trigger unnecessary polls');
+}
+
+async function testForceOnce() {
+	for (const outcome of [ 'success', 'invalid', 'rejected', 'left', 'detached' ]) {
+		const state = loadOverview();
+		await state.view.render(await state.view.load());
+		const target = { isConnected: true, mode: '1', setValue(value) { this.mode = value; } };
+		const submission = deferred(), modes = [];
+		state.view.submitSettings = force => {
+			modes.push(force);
+			return submission.promise;
+		};
+		const applying = state.view.handleSaveApply({ currentTarget: target }, target.mode);
+		const duplicate = state.view.handleSaveApply({ currentTarget: target }, target.mode);
+		assert.deepEqual(modes, [ true ]);
+		assert.equal(target.mode, '1', 'retain the busy selection during this transaction');
+		if (outcome === 'left') state.setActive(false);
+		if (outcome === 'detached') target.isConnected = false;
+		submission.resolve(outcome === 'invalid' ? false : outcome === 'success' ? true : undefined);
+		await Promise.all([ applying, duplicate ]);
+		if (outcome === 'left' || outcome === 'detached') {
+			assert.equal(target.mode, '1', 'do not modify obsolete footer controls');
+			continue;
+		}
+		assert.equal(target.mode, '0', 'force restart applies to a single attempt');
+		await state.view.handleSaveApply({ currentTarget: target }, target.mode);
+		assert.deepEqual(modes, [ true, false ], 'a second plain click must use ordinary apply');
+	}
 }
 
 async function testSettingsResetLock() {
@@ -1009,7 +1037,10 @@ async function main() {
 	const beforeInactive = state.updates.length;
 	const pending = callback();
 	state.setActive(false);
+	let dismissed = 0;
+	state.view.dismissCredentialsDialog = () => { dismissed++; };
 	state.view.pageScope.dispose();
+	assert.equal(dismissed, 1, 'leaving settings must retire the account dialog');
 	assert.equal(state.polls.size, 0, 'leaving the page must remove the poll before the outstanding request resolves');
 	assert.equal(state.view.statusPollCallback, null);
 	resolveReply({ status: { running: true }, config: { dns_port: 53 } });
@@ -1032,6 +1063,7 @@ async function main() {
 	await testApplyRefresh();
 	await testMonitorWarning();
 	await testBackgroundCompletion();
+	await testForceOnce();
 	await testSettingsResetLock();
 	await testResetNavigation();
 	await testOverlappingStatusRequests();

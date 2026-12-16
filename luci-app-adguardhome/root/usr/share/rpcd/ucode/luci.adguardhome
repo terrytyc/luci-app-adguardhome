@@ -1857,7 +1857,8 @@ function credentials_info() {
 
 	let record = credential_record(yaml.content);
 	return record
-		? { available: true, username: record.username, sha256: yaml.sha256 }
+		? { available: true, username: record.username, sha256: yaml.sha256,
+		    path: yaml.path, can_rename: record.record_count == 1 }
 		: { available: false, error: 'The YAML user account is unavailable or ambiguous' };
 }
 

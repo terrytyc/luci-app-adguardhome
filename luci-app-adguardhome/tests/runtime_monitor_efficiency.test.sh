@@ -17,7 +17,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 . "$script_dir/lib/function-body.sh"
 grep -qx MONITOR_INTERVAL=30 "$init_file"
 for name in reconcile_core_locked monitor_interval_locked memory_read_committed_active monitor wait_for_core_ready \
-	querylog_process_identity monitor_writer_hint monitor_dns_wait normalize_memory_writeback_interval; do
+	single_core_listener querylog_process_identity monitor_writer_hint monitor_dns_wait normalize_memory_writeback_interval; do
 	eval "$(function_body "$init_file" "$name")"
 done
 
@@ -45,7 +45,7 @@ wait_for_core_stopped() { record stopped; }
 memory_deactivate_locked() { record "deactivate:$*"; }
 sync_monitor_instance() { record monitor-sync; }
 load_runtime_dns_port() { record dns-port; dns_port=53335; }
-official_socket_snapshot() { record snapshot; }
+official_socket_snapshot() { OFFICIAL_SOCKET_PIDS=" $$"; record snapshot; }
 dns_port_listening() { record socket; }
 integration_matches_desired() { record integration; }
 fail_safe_locked() { record failsafe; }
@@ -196,6 +196,79 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 [ "$(grep -c '^sleep:1$' "$events")" = 2 ]
 [ "$(grep -c '^runtime-settings$' "$events")" = 3 ]
 [ "$(grep -c '^socket$' "$events")" = 3 ]
+[ "$(grep -c '^snapshot$' "$events")" = 3 ]
+
+# A procd respawn need not leave a failed listener poll. Check both parts
+# of the identity, even with the same address, port and supervisor. The
+# real listener check must consume exactly the snapshot for this round.
+(
+	for name in dns_port_listening official_owns_socket official_owns_ipv4_reachable_socket; do
+		eval "$(function_body "$init_file" "$name")"
+	done
+	OFFICIAL_SOCKET_PIDS=' 80' OFFICIAL_LISTENERS=stale
+	QUERYLOG_PROCESS=80:10 QUERYLOG_PROCESS_STATE=S
+	official_memory_data_mount_visible() { [ "$OFFICIAL_SOCKET_SNAPSHOT_READY" = 1 ] || exit 1; }
+	official_socket_snapshot() {
+		probes=$((probes + 1))
+		OFFICIAL_SOCKET_PIDS=' 41'
+		OFFICIAL_LISTENERS=' udp:53335:wildcard tcp:53335:wildcard '
+		case "$scenario:$probes" in
+			replace:1|replace:2) OFFICIAL_SOCKET_PIDS=' 42' ;;
+			overlap:3) OFFICIAL_SOCKET_PIDS=' 41 42' ;;
+			crash:3) return 1 ;;
+			churn:*) OFFICIAL_SOCKET_PIDS=" $probes" ;;
+		esac
+		return 0
+	}
+	querylog_process_identity() {
+		[ " $1" = "$OFFICIAL_SOCKET_PIDS" ] || exit 1
+		QUERYLOG_PROCESS="$1:20" QUERYLOG_PROCESS_STATE=S
+		case "$scenario:$probes" in
+			reuse:1|reuse:2) QUERYLOG_PROCESS="$1:19" ;;
+			gone:3) return 1 ;;
+			T:3|t:3|Z:3|X:3|x:3) QUERYLOG_PROCESS_STATE="$scenario" ;;
+		esac
+		return 0
+	}
+	READY_TIMEOUT=6
+	for scenario in same replace reuse overlap crash gone T t Z X x churn; do
+		: >"$events"
+		probes=0 rc=0 OFFICIAL_SOCKET_SNAPSHOT_READY=0
+		[ "$scenario" != same ] || OFFICIAL_SOCKET_SNAPSHOT_READY=1
+		wait_for_core_ready 53335 dnsmasq-upstream /etc/AdGuardHome || rc=$?
+		case "$scenario" in
+			same) expected=0:3:2:3 ;;
+			replace|reuse) expected=0:5:4:5 ;;
+			churn) expected=1:6:6:6 ;;
+			*) expected=0:6:5:5 ;;
+		esac
+		[ "$rc:$probes:$(grep -c '^sleep:1$' "$events"):$(grep -c '^runtime-settings$' "$events")" = "$expected" ] ||
+			{ echo "wrong readiness sequence: $scenario" >&2; exit 1; }
+		[ "$QUERYLOG_PROCESS:$QUERYLOG_PROCESS_STATE" = 80:10:S ]
+		[ "$OFFICIAL_SOCKET_PIDS:$OFFICIAL_LISTENERS" = ' 80:stale' ]
+	done
+)
+
+# Only an explicit startup watch may collect the first valid YAML stamp.
+(
+	READY_TIMEOUT=5
+	startup_yaml_stamp() { record stamp; printf 'first'; return "$stamp_rc"; }
+	dns_port_listening() { probes=$((probes + 1)); [ "$probes" -gt 1 ]; }
+	for stamp_rc in 0 1; do
+		: >"$events"
+		STARTUP_YAML_WATCH=pending probes=0
+		wait_for_core_ready 53335 none /etc/AdGuardHome
+		[ "$(grep -E '^(runtime-settings|stamp)$' "$events")" = "$(printf 'runtime-settings\nstamp\nruntime-settings\nruntime-settings')" ]
+		if [ "$stamp_rc" = 0 ]; then [ "$STARTUP_YAML_WATCH" = first ]; else [ -z "$STARTUP_YAML_WATCH" ]; fi
+	done
+	: >"$events"
+	STARTUP_YAML_WATCH=""
+	wait_for_core_ready 53335 none /etc/AdGuardHome
+	STARTUP_YAML_WATCH=pending
+	runtime_settings_match() { return 1; }
+	if wait_for_core_ready 53335 none /etc/AdGuardHome; then exit 1; fi
+	! grep -q '^stamp$' "$events" || exit 1
+)
 
 # Only a slow first transition gets two early retries. Keep
 # the original number of one-second waits, including when the timer is absent.

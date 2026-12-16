@@ -1,8 +1,34 @@
 # Runtime identity used to reuse a core only while its startup inputs match.
 define AdGuardHome/CoreRuntime
+# The core replaces YAML by rename on first launch. Observe that file
+# once, at the first verified listener, not at the end of the stability
+# window when the operator may already have edited it.
+startup_yaml_stamp() {
+	# The listening writer may be the child of the registered ujail PID.
+	local QUERYLOG_PROCESS QUERYLOG_PROCESS_STATE
+	querylog_process_identity "$$STARTUP_SUPERVISOR" || return 1
+	/usr/bin/ucode -e '
+		import { lstat, open, stat } from "fs";
+		import { sha256 } from "digest";
+		let path = ARGV[0], a = lstat(path);
+		if (a?.type != "file" || a.uid != int(ARGV[1]) || a.gid != int(ARGV[2]) ||
+		    a.mode != 0o600 || a.nlink != 1 || a.size < 1 || a.size > int(ARGV[3])) exit(1);
+		let f = open(path, "r");
+		if (!f) exit(1);
+		let b = stat("/proc/self/fd/" + f.fileno());
+		let yaml = f.read(a.size + 1), c = lstat(path);
+		for (let x in [b, c])
+			if (x?.type != "file" || x.dev.major != a.dev.major || x.dev.minor != a.dev.minor ||
+			    x.inode != a.inode || x.size != a.size ||
+			    x.mode != a.mode || x.uid != a.uid || x.gid != a.gid || x.nlink != 1) exit(1);
+		if (type(yaml) != "string" || length(yaml) != a.size) exit(1);
+		print(a.inode, ":", sha256(yaml), ":", ARGV[4]);
+	' "$$config_file" "$$ADGUARD_UID" "$$ADGUARD_GID" "$$MAX_YAML_SIZE" "$$QUERYLOG_PROCESS"
+}
+
 core_runtime_fingerprint() (
 	local snapshot official package yaml_hash digest certificate_hash="" key_hash=""
-	local work_identity data_identity=absent
+	local work_identity data_identity=absent inode stamp original
 	local TLS_PREFLIGHT_ONLY=1
 	# ash unwinds function locals before EXIT traps; this subshell already
 	# isolates the cleanup pathname from every caller.
@@ -70,12 +96,45 @@ core_runtime_fingerprint() (
 		certificate_hash="$$(tls_file_hash "$$TLS_CERT_REAL")" || exit 1
 		key_hash="$$(tls_file_hash "$$TLS_KEY_REAL")" || exit 1
 	fi
-	digest="$$(printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$$official" "$$package" "$$yaml_hash" \
-		"$$certificate_hash" "$$key_hash" "$$work_identity" "$$data_identity" | sha256sum)" || exit 1
-	digest="$${digest%% *}"
-	[ "$${#digest}" = 64 ] || exit 1
-	case "$$digest" in *[!0-9a-f]*) exit 1 ;; esac
-	printf '%s\n' "$$digest"
+	# Hash the same inputs for the current file and, only on an observed
+	# startup rewrite, for the previous YAML. Never drop the other fields.
+	set_runtime_digest() {
+		digest="$$(sha256sum <<-EOF
+		$$official
+		$$package
+		$$1
+		$$certificate_hash
+		$$key_hash
+		$$work_identity
+		$$data_identity
+		EOF
+		)" || exit 1
+		digest="$${digest%% *}"
+		[ "$${#digest}" = 64 ] || exit 1
+		case "$$digest" in *[!0-9a-f]*) exit 1 ;; esac
+	}
+	set_runtime_digest "$$yaml_hash"
+	case "$${1:-}" in
+		startup)
+			inode="$$(ls -id "$$config_file")" || exit 1
+			read -r inode _ <<-EOF
+			$$inode
+			EOF
+			case "$$inode" in ""|*[!0-9]*) exit 1 ;; esac
+			printf '%s:%s:%s\n' "$$digest" "$$yaml_hash" "$$inode"
+			;;
+		ready)
+			printf '%s' "$$digest"
+			[ "$$digest" != "$${2%%:*}" ] || exit 0
+			original="$${2#*:}"
+			stamp="$${STARTUP_YAML_WATCH:-}"
+			[ "$${stamp#*:}" = "$$yaml_hash:$$3" ] && [ "$${stamp%%:*}" != "$${original#*:}" ] &&
+				[ "$$yaml_hash" != "$${original%%:*}" ] || exit 0
+			set_runtime_digest "$${original%%:*}"
+			printf ':%s' "$$digest"
+			;;
+		*) printf '%s\n' "$$digest" ;;
+	esac
 )
 
 core_runtime_identity() {
@@ -103,13 +162,17 @@ remember_core_runtime() {
 	fi
 	root_private_directory "$$NORMALIZER_RUNTIME_DIR" || return 1
 	[ ! -e "$$record" ] && [ ! -L "$$record" ] || root_private_file "$$record" || return 1
-	identity="$$(core_runtime_identity)" && fingerprint="$$(core_runtime_fingerprint)" || return 1
+	identity="$$(core_runtime_identity)" || return 1
+	case "$$expected" in
+		*:*:*) fingerprint="$$(core_runtime_fingerprint ready "$$expected" "$$identity")" || return 1 ;;
+		*) fingerprint="$$(core_runtime_fingerprint)" || return 1 ;;
+	esac
 	# Share this post-readiness snapshot with the log binding, including
 	# when canonicalization changed the startup bytes.
-	READY_CORE_FINGERPRINT="$$fingerprint"
-	# Only publish the startup inputs or the canonical YAML already validated by
-	# the caller. A mismatch leaves the next Apply on the full lifecycle.
-	[ "$$fingerprint" = "$$expected" ] && [ "$$(core_runtime_identity)" = "$$identity" ] || return 1
+	READY_CORE_FINGERPRINT="$${fingerprint%%:*}"
+	# A second digest proves that only the first observed rename changed.
+	[ "$${fingerprint#*:}" = "$${expected%%:*}" ] && [ "$$(core_runtime_identity)" = "$$identity" ] || return 1
+	fingerprint="$$READY_CORE_FINGERPRINT"
 	temporary="$$(mktemp "$${NORMALIZER_RUNTIME_DIR}/.applied-runtime.XXXXXX")" || return 1
 	if ! printf '%s %s\n' "$$identity" "$$fingerprint" >"$$temporary" ||
 	   ! chown 0:0 "$$temporary" || ! chmod 0600 "$$temporary" ||

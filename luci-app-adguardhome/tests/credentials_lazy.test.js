@@ -137,7 +137,7 @@ function loadOverview() {
 	};
 }
 
-async function readyDialog() {
+async function readyDialog(account = info) {
 	const state = loadOverview();
 	assert.deepEqual(state.events, [], 'overview module initialization must not load bcrypt');
 	const pending = state.view.openCredentialsDialog();
@@ -157,11 +157,11 @@ async function readyDialog() {
 	await state.view.handleMemoryWriteback();
 	assert.deepEqual(state.events, [ 'operation-start', 'get_credentials' ],
 		'duplicate clicks, Apply and write-back must not overlap delayed credential preparation');
-	state.credentialReply.resolve(info);
+	state.credentialReply.resolve(account);
 	await pending;
 	assert.equal(state.modals.length, 1);
 	assert.equal(state.modals[0].title, 'Change AdGuard Home Account');
-	assert.equal(state.inputs().length, 3);
+	assert.equal(state.inputs().length, account.can_rename === false ? 2 : 3);
 	assert.equal(state.failures.length, 0);
 	assert.equal(state.view.credentialsPreparing, false);
 	assert.equal(state.view.memoryWritebackButton.disabled, false);
@@ -169,7 +169,60 @@ async function readyDialog() {
 	return state;
 }
 
+async function testSavedAccountTarget() {
+	const path = '/mnt/active/AdGuardHome.yaml';
+	for (const canRename of [ true, false ]) {
+		const state = await readyDialog({ ...info, path, can_rename: canRename });
+		assert.deepEqual(Array.from(state.nodes.find(node => node.tag === 'code').children), [ path ],
+			'show the file bound to the account revision returned by rpcd');
+		assert.ok(state.nodes.some(n => String(n.children).includes('Unsaved settings are ignored')));
+		if (canRename) {
+			state.inputs()[0].value = 'renamed';
+			await state.submit();
+			assert.deepEqual(state.events.find(Array.isArray), [ 'set_credentials', 'renamed', '', info.sha256 ]);
+		} else {
+			assert.ok(state.inputs().every(field => field.attrs.type === 'password'));
+			assert.ok(state.nodes.some(n => String(n.children).includes('Only the admin password')));
+			await state.submit();
+			assert.ok(state.nodes.some(n => String(n.textContent).includes('Enter a new password.')));
+			assert.equal(state.events.includes('require-bcrypt'), false);
+			for (const field of state.inputs()) field.value = 'valid-password';
+			state.moduleReply.resolve(state.bcrypt);
+			await state.submit();
+			assert.deepEqual(state.events.find(e => e[0] === 'set_credentials'),
+				[ 'set_credentials', '', encodedHash, info.sha256 ]);
+		}
+		assert.equal(state.view.dismissCredentialsDialog, null);
+		assert.ok(state.inputs().every(input => !input.value));
+	}
+}
+
+async function testDialogRetirement() {
+	for (const replaced of [ false, true ]) {
+		const state = await readyDialog();
+		const submit = state.nodes.find(n => n.tag === 'button' && n.events.click);
+		submit.isConnected = !replaced;
+		for (const field of state.inputs()) field.value = 'input-before-leaving';
+		const dismiss = state.view.dismissCredentialsDialog;
+		state.setActive(false);
+		dismiss();
+		dismiss();
+		for (const timer of state.timers) timer();
+		assert.ok(state.inputs().every(field => field.value === ''));
+		assert.equal(state.events.filter(e => e === 'modal-hidden').length, replaced ? 0 : 1,
+			'only hide the still-current account dialog once');
+		assert.equal(state.events.includes('input-focused'), false);
+		state.setActive(true);
+		submit.isConnected = true;
+		state.inputs()[0].value = 'stale';
+		await state.submit();
+		assert.equal(state.events.some(Array.isArray), false, 'an obsolete button must not submit');
+	}
+}
+
 async function main() {
+	await testSavedAccountTarget();
+	await testDialogRetirement();
 	const uncertain = await readyDialog();
 	uncertain.inputs()[0].value = 'operator';
 	uncertain.view.committedSettings = null;
