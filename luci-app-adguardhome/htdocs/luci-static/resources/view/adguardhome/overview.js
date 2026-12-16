@@ -143,7 +143,9 @@ function waitForSettingsUpdate(token, scope, forceRestart) {
 	// A reused core can be ready in a few hundred milliseconds. Restart
 	// has a longer mandatory stability window. Only poll for this one job.
 	const delays = forceRestart ? [ 1000 ] : [ 200, 300, 500 ];
-	delays.push(1000, 600, 600, 600, 600, 1000, 1000);
+	// Add one status check around the usual restart completion time.
+	// Keep the same total delay before falling back to normal polling.
+	delays.push(1000, 600, 350, 350, 500, 600, 1000, 1000);
 	return operation.waitForJob(callGetSettingsUpdate, token, scope, {
 		unknown: _('The settings update returned an unknown job state.'),
 		unavailable: _('The settings update is still running, but its status is temporarily unavailable: %s. Do not submit it again; reload this page later.'),
@@ -712,7 +714,7 @@ return view.extend({
 			form.ListValue,
 			'redirect',
 			_('DNS integration mode'),
-			_('The listening port is read from YAML. For PassWall or PassWall2, use AdGuard Home as dnsmasq upstream. Redirecting port 53 may bypass either DNS routing or AdGuard Home, depending on rule order.'),
+			_('The port comes from YAML. PassWall and PassWall2 direct DNS sync works only in upstream mode. When leaving it with sync enabled, the plugin may refresh the previous route once. Redirecting port 53 may bypass DNS routing or AdGuard Home, depending on rule order.'),
 		);
 		option.ucisection = LUCI_SECTION_NAME;
 		option.value('none', _('None'));

@@ -27,6 +27,22 @@ uci_actual() {
 	fi
 }
 uci() { uci_actual "$@"; }
+(
+	file="$test_tmp/revision"
+	printf 'initial\n' >"$file"
+	hash="$(yaml_file_hash "$file")"
+	[ -n "$hash" ]
+	yaml_file_hash "$file" "$hash" >"$file.out"
+	[ ! -s "$file.out" ]
+	if yaml_file_hash "$file" ""; then exit 1; fi
+	if yaml_file_hash "$file" invalid extra; then exit 1; fi
+	ln -s "$file" "$file.link"
+	if yaml_file_hash "$file.link" "$hash"; then exit 1; fi
+	printf 'changed\n' >"$file"
+	if yaml_file_hash "$file" "$hash"; then exit 1; fi
+	sha256sum() { printf '%s  %s\n' "$hash" "$1"; return 1; }
+	if yaml_file_hash "$file" "$hash"; then exit 1; fi
+)
 # Keep every UCI operation real; only service/snapshot effects and section
 # discovery are isolated from the host. Existing DNS tests cover discovery.
 config_context=dhcp

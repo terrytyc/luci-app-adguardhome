@@ -1,5 +1,22 @@
 # Shared settings loading for lifecycle repair and side-effect-free queries.
 define AdGuardHome/RuntimeSettings
+load_managed_sections() {
+	# uci_load resets section/list state but may leave absent scalars
+	# from a previous read in this shell. Never let those mask a deletion.
+	unset CONFIG_luci_managed_dnsmasq_upstream \
+		CONFIG_config_enabled CONFIG_config_work_dir CONFIG_config_config_file \
+		CONFIG_config_verbose CONFIG_config_config CONFIG_config_workdir \
+		CONFIG_luci_passwall_sync CONFIG_luci_redirect \
+		CONFIG_luci_run_from_memory CONFIG_luci_memory_writeback_interval
+	config_load "$$1" && validate_loaded_merged_sections
+}
+
+# Match get_bool with a false default, without forking a shell per option.
+managed_enabled() {
+	case "$$1" in 1|on|true|yes|enabled) return 0 ;; esac
+	return 1
+}
+
 load_settings() {
 	local configured_work_dir official_work official_config state_rc=0
 	local MEMORY_STATE_CHECK="$${1:-full}"
@@ -18,23 +35,18 @@ load_settings() {
 	else
 		ensure_managed_config_present || return $$?
 	fi
-	# A legacy configuration has no preference. Ignore any previous scalar.
-	unset CONFIG_luci_passwall_sync
-	config_load "$$settings_package" || return 1
-	validate_loaded_merged_sections || {
+	load_managed_sections "$$settings_package" || {
 		log_error "Merged AdGuard Home UCI must contain exactly the named config and luci sections"
 		return 1
 	}
-	config_get_bool service_enabled "$$OFFICIAL_SECTION" enabled 0
+	service_enabled=0 verbose=0 memory_requested=0 passwall_sync=0
+	managed_enabled "$${CONFIG_config_enabled-}" && service_enabled=1
+	managed_enabled "$${CONFIG_config_verbose-}" && verbose=1
+	managed_enabled "$${CONFIG_luci_run_from_memory-}" && memory_requested=1
+	managed_enabled "$${CONFIG_luci_passwall_sync-1}" && passwall_sync=1
 	config_get official_work "$$OFFICIAL_SECTION" work_dir ""
 	configured_work_dir="$${official_work:-$$DEFAULT_WORK_DIR}"
 	config_get redirect_mode "$$PLUGIN_SECTION" redirect "dnsmasq-upstream"
-	case "$${CONFIG_luci_passwall_sync-1}" in
-		1|on|true|yes|enabled) passwall_sync=1 ;;
-		*) passwall_sync=0 ;;
-	esac
-	config_get_bool verbose "$$OFFICIAL_SECTION" verbose 0
-	config_get_bool memory_requested "$$PLUGIN_SECTION" run_from_memory 0
 	config_get memory_writeback_interval "$$PLUGIN_SECTION" memory_writeback_interval \
 		"$$MEMORY_WRITEBACK_DEFAULT_MINUTES"
 	memory_writeback_interval="$$(normalize_memory_writeback_interval \

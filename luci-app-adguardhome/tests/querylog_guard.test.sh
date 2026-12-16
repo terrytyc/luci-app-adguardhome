@@ -133,7 +133,20 @@ rc=0
 decision="$(run_locked querylog_guard save /work /backing)" || rc=$?
 [ "$rc" = 7 ] && [ -z "$decision" ] || exit 1
 assert_released
+# The read-only probes stream directly. A partial reply must not turn a
+# failing or timed-out probe into a successful binding or respawn decision.
+for mode in inspect record respawn; do
+	rc=0
+	decision="$(run_locked querylog_guard "$mode" /work 42)" || rc=$?
+	[ "$rc" = 7 ] || exit 1
+	assert_released
+done
 PROBE=stalled
+rc=0
+decision="$(run_locked querylog_guard record /work)" || rc=$?
+[ "$rc" = 124 ] || exit 1
+assert_stopped
+assert_released
 (
 	NORMALIZER_RUNTIME_DIR="$fixture/timers"
 	mkdir -m 700 "$NORMALIZER_RUNTIME_DIR"

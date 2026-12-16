@@ -122,6 +122,7 @@ memory_durability_barrier() { printf 'barrier\n' >>"$uci_log"; }
 reload_service_if_present() { printf 'reload:%s:%s\n' "$1" "$2" >>"$uci_log"; }
 dnsmasq_restored_state_matches() { :; }
 uci_config_revision() { printf 'fixture\n'; }
+uci_revision_matches() { [ "$2" = fixture ]; }
 uci_private() { uci -q "$@"; }
 dns_edit_config() {
 	local package="$1"

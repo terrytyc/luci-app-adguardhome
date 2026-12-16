@@ -41,6 +41,19 @@ uci set adguardhome.config.enabled=1
 uci set adguardhome.luci.run_from_memory="$ram"
 uci set adguardhome.luci.redirect=dnsmasq-upstream
 uci commit adguardhome
+# Use the target's real /lib/config/uci.sh, twice in one shell. A deleted
+# enabled flag must not pass a subsequent runtime handoff check.
+(
+	set +u
+	. /lib/functions.sh
+	. /etc/init.d/AdGuardHome
+	read_settings light && load_runtime_dns_port || exit 1
+	runtime_settings_match "$dns_port" "$redirect_mode" "$work_dir" || exit 1
+	uci delete adguardhome.config.enabled && uci commit adguardhome || exit 1
+	if runtime_settings_match "$dns_port" "$redirect_mode" "$work_dir"; then exit 1; fi
+	read_settings light && [ "$service_enabled" = 0 ] || exit 1
+	uci set adguardhome.config.enabled=1 && uci commit adguardhome
+) || fail 'Stale enabled flag after reloading committed UCI'
 "$coordinator" start || fail 'Initial AGH start'
 check_storage_mode "$ram" || fail "Unexpected storage mode for $app"
 conf=$(echo /var/etc/dnsmasq.conf.*)
@@ -292,8 +305,17 @@ for state in true false true; do
 	[ "$(uci get adguardhome.luci.passwall_sync)" = "$saved" ] || fail 'Sync preference not saved'
 	if [ "$state" = false ]; then
 		check_route sync-retained "$direct"
+		# A single server may be saved as a scalar. On stop the second
+		# config_load in the same process must see its deletion.
+		uci set "dhcp.@dnsmasq[0].server=$direct"
+		uci commit dhcp
+		uci export dhcp | grep -q '^[[:space:]]*option server ' || fail 'Expected scalar upstream'
 		before=$(wc -l </tmp/pw.calls)
 		"$coordinator" stop || fail 'AGH stop with sync off'
+		[ -z "$(core_pid)" ] || fail 'AGH still running after scalar withdrawal'
+		if uci -q get adguardhome.luci.managed_dnsmasq_upstream >/dev/null; then
+			fail 'Stale scalar recovery marker'
+		fi
 		sleep 3
 		[ "$(wc -l </tmp/pw.calls)" = "$before" ] && grep -Fq "$direct" "$pw/var" ||
 			fail 'Restarted PassWall or changed its cache with sync off'

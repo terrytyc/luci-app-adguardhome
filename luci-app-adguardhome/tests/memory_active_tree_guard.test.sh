@@ -102,12 +102,39 @@ trap 'rm -rf "$test_tmp"' EXIT
 (
 	eval "$(function_body "$init_file" memory_private_state_file)"
 	eval "$(grep -E '^MAX_(WORK_DIR|MEMORY_STATE)_LENGTH=' "$init_file")"
-	: >"$test_tmp/sized"
-	ls() { printf '%s\n' "-rw------- 1 0 0 $bytes file"; }
-	bytes=4308
-	memory_private_state_file "$test_tmp/sized"
-	bytes=4309
-	if memory_private_state_file "$test_tmp/sized"; then exit 1; fi
+	eval "$(function_body "$init_file" memory_runtime_dir_valid)"
+	ADGUARD_GID=853
+	MEMORY_RUNTIME_DIR="$test_tmp/status"
+	MEMORY_STATE_FILE="$MEMORY_RUNTIME_DIR/state"
+	mkdir -m 710 "$MEMORY_RUNTIME_DIR"
+	chgrp "$ADGUARD_GID" "$MEMORY_RUNTIME_DIR"
+	umask 077
+	dd if=/dev/zero of="$MEMORY_STATE_FILE" bs=4308 count=1 2>/dev/null
+	memory_private_state_file "$MEMORY_STATE_FILE"
+	memory_runtime_dir_valid "$MEMORY_STATE_FILE"
+	reject_state() {
+		if memory_runtime_dir_valid "$MEMORY_STATE_FILE"; then exit 1; fi
+	}
+	printf x >>"$MEMORY_STATE_FILE"
+	if memory_private_state_file "$MEMORY_STATE_FILE"; then exit 1; fi
+	reject_state
+	: >"$MEMORY_STATE_FILE"
+	reject_state
+	printf x >"$MEMORY_STATE_FILE"
+	chmod 644 "$MEMORY_STATE_FILE"
+	reject_state
+	chmod 600 "$MEMORY_STATE_FILE"
+	ln "$MEMORY_STATE_FILE" "$test_tmp/hard"
+	reject_state
+	rm "$test_tmp/hard"
+	chmod 750 "$MEMORY_RUNTIME_DIR"
+	reject_state
+	chmod 710 "$MEMORY_RUNTIME_DIR"
+	memory_runtime_dir_valid "$MEMORY_STATE_FILE"
+	mv "$MEMORY_STATE_FILE" "$test_tmp/moved"
+	reject_state
+	ln -s "$test_tmp/moved" "$MEMORY_STATE_FILE"
+	reject_state
 )
 (
 	eval "$(function_body "$init_file" memory_source_size_kib)"

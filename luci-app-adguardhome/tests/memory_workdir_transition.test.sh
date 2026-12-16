@@ -231,6 +231,7 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 			[ "$4:$5:$6" = "$COMMITTED_REDIRECT:$COMMITTED_MEMORY:$COMMITTED_INTERVAL" ]
 	}
 	uci_config_revision() { echo fixture; }
+	uci_revision_matches() { [ "$2" = fixture ]; }
 	settings_commit_persistent() {
 		COMMITTED_ENABLED="$1"
 		COMMITTED_WORK="${2%/}"

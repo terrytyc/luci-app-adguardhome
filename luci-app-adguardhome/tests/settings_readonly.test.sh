@@ -28,15 +28,11 @@ uci_guard_no_delta() {
 	[ "$TEST_DELTA" = 0 ] || return 2
 }
 uci() { printf '%s\n' "$*" >>"$uci_calls"; return 1; }
-config_load() { [ -f "$temporary/adguardhome" ]; }
-validate_loaded_merged_sections() { return 0; }
-config_get_bool() {
-	case "$3" in
-		enabled) service_enabled=1 ;;
-		verbose) verbose=0 ;;
-		run_from_memory) memory_requested=0 ;;
-	esac
+config_load() {
+	[ -f "$temporary/adguardhome" ] || return 1
+	if [ "${omit:-0}" = 0 ]; then CONFIG_config_enabled=1; fi
 }
+validate_loaded_merged_sections() { return 0; }
 config_get() {
 	case "$1" in
 		official_work) official_work="$TEST_WORK"; WORK_READS=$((WORK_READS + 1)) ;;
@@ -61,6 +57,20 @@ restore_managed_config_snapshot() {
 normalize_managed_config_file() { printf 'normalize\n' >>"$events"; }
 memory_discard_incomplete_runtime_locked() { printf 'cleanup\n' >>"$events"; }
 
+# OpenWrt config_load can leave scalar variables behind after deletion.
+# This stub writes only fields present in the new export.
+(
+	CONFIG_config_enabled=1 CONFIG_config_verbose=1 CONFIG_luci_run_from_memory=1
+	CONFIG_config_work_dir=/old CONFIG_config_config_file=/old/AdGuardHome.yaml
+	CONFIG_luci_redirect=redirect CONFIG_luci_memory_writeback_interval=999
+	CONFIG_luci_passwall_sync=0 CONFIG_luci_managed_dnsmasq_upstream=53335
+	omit=1
+	read_settings
+	[ "$service_enabled:$verbose:$memory_requested:$passwall_sync" = 0:0:0:1 ]
+	[ -z "${CONFIG_config_work_dir+x}${CONFIG_config_config_file+x}" ]
+	[ -z "${CONFIG_luci_redirect+x}${CONFIG_luci_memory_writeback_interval+x}" ]
+	[ -z "${CONFIG_luci_managed_dnsmasq_upstream+x}" ]
+)
 read_settings
 [ "$WORK_READS" = 1 ]
 [ "$GUARD_CALLS" = 1 ]

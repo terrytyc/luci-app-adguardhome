@@ -18,7 +18,7 @@ awk -v helper_dir="$package_dir/scripts" -f "$package_dir/scripts/expand-helpers
 . "$script_dir/lib/function-body.sh"
 for name in entry_metadata root_private_directory root_private_file bounded_private_file \
 	yaml_job_runtime_is_private yaml_job_lock_file_is_private prepare_yaml_job_runtime \
-	is_valid_port core_package_fingerprint installation_complete apk_preserve_manual_stop apk_reconcile_locked apk_commit coordinator_present network_ready; do
+	managed_enabled load_managed_sections is_valid_port core_package_fingerprint installation_complete apk_preserve_manual_stop apk_reconcile_locked apk_commit coordinator_present network_ready; do
 	eval "$(function_body "$test_tmp/init.sh" "$name")"
 done
 
@@ -43,9 +43,12 @@ chmod 0755 "$OFFICIAL_SERVICE"
 record() { printf '%s\n' "$*" >>"$events"; }
 log_error() { printf '%s\n' "$*" >>"$logs"; }
 uci_guard_no_delta() { [ "$*" = adguardhome ] && [ "$APK_TEST_FAILURE" != guard ]; }
-config_load() { [ "$*" = adguardhome ] && [ "$APK_TEST_FAILURE" != config ]; }
+config_load() {
+	[ "$*" = adguardhome ] && [ "$APK_TEST_FAILURE" != config ] || return 1
+	CONFIG_config_enabled="$TEST_ENABLED"
+	if [ -n "${sync+x}" ]; then CONFIG_luci_passwall_sync="$sync"; fi
+}
 validate_loaded_merged_sections() { [ "$APK_TEST_FAILURE" != sections ]; }
-config_get_bool() { [ "$*" = 'service_enabled config enabled 0' ]; service_enabled="$TEST_ENABLED"; }
 official_running() { [ "$TEST_RUNNING" = 1 ]; }
 monitors_running() { [ "${TEST_MONITORS:-1}" = 1 ]; }
 ubus() {
@@ -414,9 +417,6 @@ rm -f "$snapshot"
 	config_get() {
 		case "$1" in mode) mode=none ;; retired) retired="$new_port" ;; *) exit 1 ;; esac
 	}
-	config_get_bool() {
-		case "$1" in service_enabled) service_enabled=1 ;; passwall_sync) passwall_sync="$sync" ;; *) exit 1 ;; esac
-	}
 	new_port="" sync=1
 	receipt="$YAML_JOB_RUNTIME_DIR/passwall-retired"
 	PW_DNS_OLD=""
@@ -441,6 +441,12 @@ rm -f "$snapshot"
 	new_port=53336 sync=0
 	apk_reconcile_locked 0
 	[ "$PW_DNS_OLD:$passwall_sync" = 53335:0 ] && [ ! -e "$receipt" ] || exit 1
+	for sync in "" unknown enabled; do
+		PW_DNS_OLD=""
+		(umask 077; printf '53335\n' >"$receipt")
+		apk_reconcile_locked 0
+		case "$sync" in enabled) [ "$passwall_sync" = 1 ] ;; *) [ "$passwall_sync" = 0 ] ;; esac
+	done
 	PW_DNS_OLD=""
 	ln -s "$CORE_BINARY" "$receipt"
 	apk_reconcile_locked 0

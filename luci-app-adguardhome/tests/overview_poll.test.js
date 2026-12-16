@@ -740,7 +740,11 @@ async function testSettingsResultReuse() {
 		state.handlers.get_settings = () => assert.fail('successful Apply must reuse its verified candidate');
 		Object.assign(state.operation, {
 			start: () => ({}), success() {}, failure: message => assert.fail(message),
-			waitForJob: (status, token) => status(token),
+			waitForJob(status, token, _scope, _messages, _error, delays) {
+				assert.equal(delays.reduce((sum, delay) => sum + delay, 0), 6400);
+				assert.ok(delays.length <= 11 && delays.every(ms => ms >= 200));
+				return status(token);
+			},
 		});
 		state.calls.length = 0;
 		await state.view.submitSettings();

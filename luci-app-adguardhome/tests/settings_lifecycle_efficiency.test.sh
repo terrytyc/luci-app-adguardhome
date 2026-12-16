@@ -125,6 +125,7 @@ load_settings() {
 	MEMORY_ACTIVE="$RAM_ACTIVE" MEMORY_BACKING_WORK_DIR=/persistent
 }
 uci_config_revision() { echo fixture; }
+uci_revision_matches() { [ "$2" = fixture ]; }
 settings_commit_persistent() {
 	count write-guard
 	uci_guard_no_delta "$OFFICIAL_CONFIG" || return $?

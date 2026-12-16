@@ -91,6 +91,7 @@ settings_current_revision() {
 settings_persistent_matches() { [ "$4:$6" = "$STORED_MODE:$STORED_INTERVAL" ]; }
 memory_run_with_official_path_guard() { "$@"; }
 uci_config_revision() { echo fixture; }
+uci_revision_matches() { [ "$2" = fixture ]; }
 settings_commit_persistent() { STORED_MODE="$4"; STORED_INTERVAL="$6"; }
 refresh_managed_config_snapshot() { :; }
 integration_status_locked() { :; }

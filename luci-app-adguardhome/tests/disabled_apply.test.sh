@@ -7,6 +7,22 @@ eval "$(init_source "$script_dir/../root/etc/init.d/AdGuardHome")"
 test_tmp="$(mktemp -d)"
 trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 events="$test_tmp/events"
+# On stop only the RAM guard may be retired. A fingerprint removed since
+# the last config_load must not be restored from a stale shell variable.
+(
+	persistent_work_dir=/etc/AdGuardHome previous_work_dir=/etc/AdGuardHome
+	CONFIG_luci_managed_tls_fingerprint=old
+	config_load() { [ "$1" = adguardhome ]; }
+	config_list_foreach() { "$3" /tmp/fixture-mount; }
+	config_get() { TLS_FINGERPRINT="$CONFIG_luci_managed_tls_fingerprint"; }
+	uci() {
+		[ "$*" = '-q get adguardhome.luci.managed_tls_fingerprint' ] ||
+			printf '%s\n' "$*" >>"$events"
+		return 1
+	}
+	sync_jail_access_persistent stopped || exit 1
+	[ ! -s "$events" ]
+)
 revision=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
 record() { printf '%s\n' "$*" >>"$events"; }
 load_settings() {
@@ -28,6 +44,7 @@ managed_fields_match() {
 		[ "$3:$4:$5:$6" = "0:none:$RAM_REQUESTED:60" ]
 }
 uci_config_revision() { echo fixture; }
+uci_revision_matches() { [ "$2" = fixture ]; }
 settings_commit_persistent() { STORED_ENABLED="$1" STORED_WORK_DIR="$2"; record "enabled:$1"; }
 memory_run_with_official_path_guard() { "$@"; }
 refresh_managed_config_snapshot() { :; }

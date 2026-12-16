@@ -63,8 +63,8 @@ msgstr "两种模式都在这里保存 AdGuardHome.yaml 和持久化的 data 目
 msgid "Choose how LAN DNS reaches AdGuard Home. The listening port is read from YAML."
 msgstr "选择 LAN DNS 接入 AdGuard Home 的方式，监听端口从 YAML 读取。"
 
-msgid "The listening port is read from YAML. For PassWall or PassWall2, use AdGuard Home as dnsmasq upstream. Redirecting port 53 may bypass either DNS routing or AdGuard Home, depending on rule order."
-msgstr "监听端口取自 YAML。使用 PassWall 或 PassWall2 分流时，建议选「作为 dnsmasq 上游」。重定向 53 端口可能绕过分流，也可能因其他规则先匹配而绕过 AdGuard Home。"
+msgid "The port comes from YAML. PassWall and PassWall2 direct DNS sync works only in upstream mode. When leaving it with sync enabled, the plugin may refresh the previous route once. Redirecting port 53 may bypass DNS routing or AdGuard Home, depending on rule order."
+msgstr "监听端口取自 YAML。PassWall / PassWall2 直连 DNS 联动仅适用于「作为 dnsmasq 上游」。勾选联动时，切换到其他模式可能触发一次刷新。重定向 53 端口时，规则顺序可能导致查询绕过分流或 AdGuard Home。"
 
 msgid "Local mode uses the persistent directory directly. Memory mode copies data to a separate working directory in RAM. Live write-back keeps the service running. Concurrent changes or power loss can cause data loss."
 msgstr "本地模式直接使用持久目录。内存模式将 data 复制到内存中的独立工作目录。在线回写时服务继续运行，并发修改或断电可能导致数据丢失。"

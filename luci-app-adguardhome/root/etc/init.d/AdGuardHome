@@ -650,14 +650,26 @@ path_contains_symlink() {
 }
 
 memory_runtime_dir_valid() {
-	local metadata mode links owner group remainder
+	local metadata mode links owner group remainder state=""
+	[ "$#" -le 1 ] || return 1
 	[ -d "$MEMORY_RUNTIME_DIR" ] && [ ! -L "$MEMORY_RUNTIME_DIR" ] || return 1
-	metadata="$(LC_ALL=C ls -ldn "$MEMORY_RUNTIME_DIR" 2>/dev/null)" || return 1
-	read -r mode links owner group remainder <<-EOF
+	if [ "$#" != 0 ]; then
+		[ "$1" = "$MEMORY_STATE_FILE" ] && [ -f "$1" ] && [ ! -L "$1" ] || return 1
+	fi
+	# Read both fixed paths in one call at each boundary, without
+	# carrying any ownership or state decision into the next check.
+	metadata="$(LC_ALL=C exec ls -ldn "$MEMORY_RUNTIME_DIR" "$@" 2>/dev/null)" || return 1
+	{
+		read -r mode links owner group remainder || return 1
+		[ "$mode:$owner:$group" = "drwx--x---:0:$ADGUARD_GID" ] &&
+			[ "$links" -ge 2 ] 2>/dev/null || return 1
+		if [ "$#" != 0 ]; then
+			IFS= read -r state && [ -n "$state" ] && memory_private_state_file "$1" "$state" || return 1
+		fi
+		! IFS= read -r remainder
+	} <<-EOF
 	$metadata
 	EOF
-	[ "$mode" = "drwx--x---" ] && [ "$links" -ge 2 ] 2>/dev/null &&
-		[ "$owner" = 0 ] && [ "$group" = "$ADGUARD_GID" ]
 }
 
 # An interrupted in-memory preparation can leave either side of the
@@ -680,7 +692,8 @@ memory_prepare_runtime_dir_valid() {
 memory_private_state_file() {
 	local target="$1" metadata mode links owner group size remainder
 	[ -f "$target" ] && [ ! -L "$target" ] || return 1
-	metadata="$(LC_ALL=C ls -ldn "$target" 2>/dev/null)" || return 1
+	metadata="${2:-}"
+	[ -n "$metadata" ] || metadata="$(LC_ALL=C exec ls -ldn "$target" 2>/dev/null)" || return 1
 	read -r mode links owner group size remainder <<-EOF
 	$metadata
 	EOF
@@ -744,8 +757,7 @@ memory_state_load() {
 	if [ ! -e "$MEMORY_RUNTIME_DIR" ] && [ ! -L "$MEMORY_RUNTIME_DIR" ]; then
 		return 1
 	fi
-	memory_runtime_dir_valid || return 2
-	memory_private_state_file "$MEMORY_STATE_FILE" || return 2
+	memory_runtime_dir_valid "$MEMORY_STATE_FILE" || return 2
 	while IFS='=' read -r key value || [ -n "$key$value" ]; do
 		case "$seen" in *" $key "*) return 2 ;; esac
 		seen="$seen$key "
@@ -3693,7 +3705,6 @@ sync_jail_access_persistent() {
 		done <<-EOF
 		$TLS_OLD_MOUNTS
 		EOF
-		config_get TLS_FINGERPRINT "$PLUGIN_SECTION" "$MANAGED_TLS_FINGERPRINT"
 	else
 		load_active_tls_access || {
 			log_error "TLS certificate or private-key path is unsafe or unavailable"
@@ -3728,7 +3739,9 @@ ${TLS_NEW_MANAGED_MOUNTS}"
 	fi
 
 	current_fingerprint="$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_TLS_FINGERPRINT}")"
-	if [ -n "$TLS_FINGERPRINT" ]; then
+	if [ "${1:-}" = stopped ]; then
+		TLS_FINGERPRINT="$current_fingerprint"
+	elif [ -n "$TLS_FINGERPRINT" ]; then
 		if [ "$current_fingerprint" != "$TLS_FINGERPRINT" ]; then
 			uci -q set "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_TLS_FINGERPRINT}=${TLS_FINGERPRINT}" || return 1
 			plugin_changed=1
@@ -3809,12 +3822,7 @@ ${candidate}"
 # caller owns the UCI rollback guard. A write still requires a fresh read.
 managed_fields_match() (
 	local current
-	# uci_load resets section/list state but may leave absent scalars
-	# from a previous read in this shell. Never let those mask a deletion.
-	unset CONFIG_config_enabled CONFIG_config_work_dir CONFIG_config_config_file \
-		CONFIG_config_verbose CONFIG_config_config CONFIG_config_workdir \
-		CONFIG_luci_passwall_sync CONFIG_luci_redirect CONFIG_luci_run_from_memory CONFIG_luci_memory_writeback_interval
-	config_load "$OFFICIAL_CONFIG" && validate_loaded_merged_sections || exit 1
+	load_managed_sections "$OFFICIAL_CONFIG" || exit 1
 	config_get current "$OFFICIAL_SECTION" enabled
 	[ "$current" = "$1" ] || exit 1
 	config_get current "$OFFICIAL_SECTION" work_dir
@@ -4212,8 +4220,7 @@ uci_config_revision() {
 }
 
 uci_revision_matches() {
-	local revision
-	revision="$(uci_config_revision "$1")" && [ "$revision" = "$2" ]
+	uci_guard_no_delta "$1" && yaml_file_hash "$UCI_CONFIG_DIRECTORY/$1" "$2"
 }
 
 uci_private() {
@@ -4233,7 +4240,7 @@ uci_publish_config() (
 	trap 'rm -rf "$uci_private_dir"; [ -z "$output" ] || rm -f "$output"' EXIT
 	[ -f "$original" ] && [ ! -L "$original" ] &&
 		cp -p "$original" "$candidate" &&
-		[ "$(yaml_file_hash "$candidate")" = "$expected" ] || exit 1
+		yaml_file_hash "$candidate" "$expected" || exit 1
 	"$@" || exit 1
 	digest="$(yaml_file_hash "$candidate")" || exit 1
 	output="$(mktemp "$UCI_CONFIG_DIRECTORY/.adguardhome-dns.XXXXXX")" || exit 1
@@ -4244,7 +4251,7 @@ uci_publish_config() (
 	exec 185<"$original" || exit 1
 	/usr/bin/flock -x -w 5 185 && [ /proc/self/fd/185 -ef "$original" ] &&
 		[ ! -s "$UCI_DELTA_DIRECTORY/$package" ] &&
-		[ "$(yaml_file_hash "$original")" = "$expected" ] &&
+		yaml_file_hash "$original" "$expected" &&
 		mv -f "$output" "$original" || exit 1
 	output=""
 	printf '%s\n' "$digest"
@@ -4258,8 +4265,21 @@ mark_managed_dnsmasq_upstream() {
 	[ "$1" != "$DNSMASQ_CLEANUP_UPSTREAM" ] || DNSMASQ_CLEANUP_FOUND=1
 }
 
+# config_load forgets lists, but scalar options from a deleted or edited
+# resolver survive in this shell. Clear only fields consumed by this service.
+load_dnsmasq_config() {
+	local section
+	for section in ${DNSMASQ_LOADED_SECTIONS:-}; do
+		unset "CONFIG_${section}_TYPE" "CONFIG_${section}_server" "CONFIG_${section}_server_LENGTH" \
+			"CONFIG_${section}_${DNSMASQ_OWNER_OPTION}" "CONFIG_${section}_noresolv" \
+			"CONFIG_${section}_disabled" "CONFIG_${section}_port" "CONFIG_${section}_confdir"
+	done
+	config_load dhcp
+}
+
 remember_first_dnsmasq() {
 	local owner=""
+	DNSMASQ_LOADED_SECTIONS="${DNSMASQ_LOADED_SECTIONS:-} $1"
 	DNSMASQ_COUNT=$((DNSMASQ_COUNT + 1))
 	[ -n "$DNSMASQ_SECTION" ] || DNSMASQ_SECTION="$1"
 	[ -n "$DNSMASQ_CLEANUP_UPSTREAM" ] || return 0
@@ -4319,7 +4339,8 @@ load_dnsmasq_section() {
 	DNSMASQ_CLEANUP_CONFLICT=0
 	DNSMASQ_CLEANUP_COUNT=0
 	DNSMASQ_CLEANUP_SECTION=""
-	config_load dhcp || return 1
+	load_dnsmasq_config || return 1
+	DNSMASQ_LOADED_SECTIONS=""
 	config_foreach remember_first_dnsmasq dnsmasq
 	DNSMASQ_FIRST="$DNSMASQ_SECTION"
 	if [ "$DNSMASQ_COUNT" = 0 ]; then
@@ -4507,7 +4528,7 @@ remove_managed_dnsmasq_upstream() {
 
 dnsmasq_restored_state_matches() {
 	local upstream="$1" previous_present="$2" previous_value="$3" section_type current
-	config_load dhcp || return 1
+	load_dnsmasq_config || return 1
 	config_get section_type "$DNSMASQ_SECTION" TYPE
 	[ "$section_type" = dnsmasq ] || return 1
 	DNSMASQ_CLEANUP_UPSTREAM="$upstream"
@@ -4644,11 +4665,11 @@ clear_managed_dnsmasq_upstream() {
 			;;
 	esac
 	if [ -n "$defer_marker" ]; then
-		[ -n "$owner" ] && [ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
+		[ -n "$owner" ] && yaml_file_hash "$committed" "$plugin_revision" || return 1
 		if [ -n "$DNSMASQ_SECTION" ] && [ "$defer_marker" = pending ]; then
 			pending_dns_unavailable || return 0
 		fi
-		[ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
+		yaml_file_hash "$committed" "$plugin_revision" || return 1
 	else
 		uci_revision_matches "$PLUGIN_CONFIG" "$plugin_revision" || return 1
 	fi
@@ -4668,7 +4689,7 @@ clear_managed_dnsmasq_upstream() {
 			return 0
 		fi
 		[ "$defer_marker" != pending ] || pending_dns_unavailable || return 0
-		[ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
+		yaml_file_hash "$committed" "$plugin_revision" || return 1
 	fi
 	# A failed withdrawal must restore the original server order. PassWall
 	# selects the first generic entry. Pin the original only when rollback
@@ -4695,7 +4716,7 @@ clear_managed_dnsmasq_upstream() {
 restore_pinned_dhcp() {
 	# Verify the saved inode as well as the replacement. An edit on either
 	# side of the withdrawal must prevent an automatic rollback.
-	cat <&181 >"$uci_private_dir/dhcp" && [ "$(yaml_file_hash "$uci_private_dir/dhcp")" = "$1" ]
+	cat <&181 >"$uci_private_dir/dhcp" && yaml_file_hash "$uci_private_dir/dhcp" "$1"
 }
 
 withdraw_dnsmasq_config() {
@@ -4717,7 +4738,7 @@ withdraw_dnsmasq_config() {
 			# Keep the durable marker and the live core. If this was a
 			# working, owned route, put it back only on unchanged inputs.
 			if [ -n "${1:-}" ] &&
-			   [ "$(yaml_file_hash "$UCI_CONFIG_DIRECTORY/$PLUGIN_CONFIG")" = "$plugin_revision" ] &&
+			   yaml_file_hash "$UCI_CONFIG_DIRECTORY/$PLUGIN_CONFIG" "$plugin_revision" &&
 			   dns_port="$managed_port" redirect_mode=dnsmasq-upstream OFFICIAL_SOCKET_SNAPSHOT_READY=0 dns_port_listening; then
 				dns_edit_config dhcp "$dhcp_revision" restore_pinned_dhcp "$1" &&
 					memory_durability_barrier && uci_revision_matches dhcp "$DNS_APPLIED_REVISION" &&
@@ -5593,7 +5614,13 @@ yaml_file_hash() {
 	digest="$(sha256sum "$1" 2>/dev/null)" || return 1
 	digest="${digest%% *}"
 	yaml_job_hash_valid "$digest" || return 1
-	printf '%s\n' "$digest"
+	# With an expected hash, compare here. Avoid starting an extra shell
+	# just to print the digest and immediately compare its output.
+	case "$#" in
+		1) printf '%s\n' "$digest" ;;
+		2) [ "$digest" = "$2" ] ;;
+		*) return 1 ;;
+	esac
 }
 
 validate_yaml_stage() {
@@ -6747,7 +6774,11 @@ querylog_guard() (
 		shift 2
 		# No output protocol for status-only checks. Keep the session
 		# deadline but replace the wrapper and suppress stray output.
-		case "$mode" in ram|disk|stopped|backing) exec "$@" >/dev/null ;; esac
+		case "$mode" in
+			ram|disk|stopped|backing) exec "$@" >/dev/null ;;
+			# Their callers capture the output and check exit status.
+			inspect|record|respawn) exec "$@" ;;
+		esac
 		decision="$("$@")" || exit "$?"
 		if [ "$mode" = live ] && [ -n "$decision" ]; then
 			# The jailed process can retain an old mount when a custom
@@ -7204,7 +7235,7 @@ settings_restore_config() {
 			"$old_redirect" "$old_memory" "$old_interval" "$old_sync" || return 1
 	fi
 	refresh_managed_config_snapshot &&
-		[ "$(uci_config_revision "$OFFICIAL_CONFIG")" = "$SETTINGS_FILE_REVISION" ] || {
+		uci_revision_matches "$OFFICIAL_CONFIG" "$SETTINGS_FILE_REVISION" || {
 		SETTINGS_CONFLICT=1
 		return 1
 	}
@@ -7297,7 +7328,7 @@ settings_update_locked() {
 		log_error "Unable to prove that the previous AdGuard Home settings were restored"
 		return 2
 	fi
-	if [ "$(uci_config_revision "$OFFICIAL_CONFIG")" != "$SETTINGS_FILE_REVISION" ]; then
+	if ! uci_revision_matches "$OFFICIAL_CONFIG" "$SETTINGS_FILE_REVISION"; then
 		SETTINGS_CONFLICT=1
 		log_error "Settings changed before apply; leaving the current service intact"
 		return 1
@@ -7821,13 +7852,15 @@ apk_reconcile_locked() {
 	fi
 	installation_complete || return 1
 	uci_guard_no_delta "$OFFICIAL_CONFIG" || return 1
-	config_load "$PLUGIN_CONFIG" && validate_loaded_merged_sections || return 1
-	config_get_bool service_enabled "$OFFICIAL_SECTION" enabled 0
+	load_managed_sections "$PLUGIN_CONFIG" || return 1
+	service_enabled=0
+	managed_enabled "${CONFIG_config_enabled-}" && service_enabled=1
 	if [ -n "${PW_DNS_OLD:-}" ]; then
 		# A successful same-port start already queued a fresh check.
 		config_get retired "$PLUGIN_SECTION" "$MANAGED_DNSMASQ_UPSTREAM"
 		if [ "$PW_DNS_OLD" = "$retired" ]; then PW_DNS_OLD=""; fi
-		config_get_bool passwall_sync "$PLUGIN_SECTION" passwall_sync 1
+		passwall_sync=0
+		managed_enabled "${CONFIG_luci_passwall_sync-1}" && passwall_sync=1
 	fi
 	# Autostart may have been re-enabled without changing the core or its PID.
 	# Correct only rc.d links; this must not restart a healthy core.

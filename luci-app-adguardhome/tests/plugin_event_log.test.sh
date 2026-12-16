@@ -111,6 +111,7 @@ settings_persistent_matches() {
 settings_current_revision() { printf '%s\n' "$revision"; }
 OFFICIAL_CONFIG=adguardhome
 uci_config_revision() { echo fixture; }
+uci_revision_matches() { [ "$2" = fixture ]; }
 settings_commit_persistent() {
 	COMMIT_CALLS=$((COMMIT_CALLS + 1))
 	[ "$COMMIT_FAIL_FIRST" != 1 ] || [ "$COMMIT_CALLS" -gt 1 ]
@@ -279,6 +280,7 @@ done
 	eval "$(function_body "$init_file" restore_tls_fingerprint)"
 	eval "$(function_body "$init_file" replace_tls_fingerprint)"
 	uci_config_revision() { printf 'fixture\n'; }
+	uci_revision_matches() { [ "$2" = fixture ]; }
 	dns_edit_config() { shift 2; "$@"; }
 	uci_private() {
 		case "$1" in
