@@ -26,8 +26,8 @@ load_settings() {
 	if [ "$$read_only" = 1 ]; then
 		uci_guard_config_file_valid "$${UCI_CONFIG_DIRECTORY}/$${OFFICIAL_CONFIG}" || return 1
 		if [ "$${3:-}" = committed ]; then
-			# Absolute UCI names omit CLI deltas. Only read the saved options
-			# for an existing RAM generation. Never normalize or commit here.
+			# Absolute UCI names omit CLI deltas. Stop and RAM maintenance
+			# may inspect the saved options. Never normalize or commit here.
 			settings_package="$${UCI_CONFIG_DIRECTORY}/$${OFFICIAL_CONFIG}"
 		else
 			uci_guard_no_delta "$$OFFICIAL_CONFIG" || return $$?

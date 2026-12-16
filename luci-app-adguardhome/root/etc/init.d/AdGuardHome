@@ -8520,11 +8520,18 @@ stop_wrapper_locked() {
 		memory_paths_verified || return 1
 	fi
 	if [ "$settings_rc" = 2 ]; then
-		memory_read_committed_active stop || {
-			log_error "Pending settings prevent authentication of the active RAM data"
+		# Stop the saved instance without reading or committing CLI edits.
+		# A local writer has no RAM generation to authenticate.
+		if [ -f "${MEMORY_STATE_FILE:-}" ]; then
+			memory_read_committed_active stop || {
+				log_error "Pending settings prevent authentication of the active RAM data"
+				return 1
+			}
+			memory_paths_verified || return 1
+		elif ! load_settings stop 1 committed || [ "$MEMORY_ACTIVE:$memory_requested" != 0:0 ]; then
+			log_error "Cannot verify local mode from the saved settings with pending edits"
 			return 1
-		}
-		memory_paths_verified || return 1
+		fi
 		MEMORY_STOP_COMMITTED=1
 		settings_rc=0
 		clear_managed_dnsmasq_upstream stopping && clear_firewall_redirect || dns_rc=1

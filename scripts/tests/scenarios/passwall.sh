@@ -85,6 +85,27 @@ status=$(ubus -t 5 -S call luci.adguardhome get_overview | jsonfilter -e '@.stat
 	check_answer scalar.example.org 127.0.0.1 192.0.2.9 || fail 'Lost DNS or restarted core repairing scalar'
 echo "ok - $app: scalar default recovered before splitter startup without restarting AGH"
 
+if [ "$ram" = 0 ]; then
+	# Stop a local writer with the opposite mode, path and preference staged.
+	saved=$(sha256sum /etc/config/adguardhome)
+	uci set adguardhome.luci.run_from_memory=1
+	uci set adguardhome.luci.passwall_sync=0
+	uci set adguardhome.config.work_dir=/mnt/deferred
+	uci set adguardhome.config.enabled=0
+	staged=$(uci changes adguardhome)
+	"$coordinator" stop || fail 'Pending edits blocked local stop'
+	[ -z "$(core_pid)" ] && [ -n "$staged" ] &&
+		[ "$(uci changes adguardhome)" = "$staged" ] &&
+		[ "$(sha256sum /etc/config/adguardhome)" = "$saved" ] &&
+		[ ! -e /mnt/deferred ] && ! grep -Fqx "server=$direct" "$conf" ||
+		fail 'Local stop used a staged setting or retained the upstream'
+	uci revert adguardhome
+	"$coordinator" start && "$coordinator" install_check &&
+		check_answer restored.example.org 127.0.0.1 192.0.2.9 ||
+		fail 'No local DNS after staged edits were reverted'
+	echo 'ok - local stop preserved pending edits and restored DNS'
+fi
+
 dir=$(sed -n 's/^conf-dir=//p' "$conf" | head -1)
 [ -d "$dir" ] || fail 'No dnsmasq conf-dir'
 mkdir -p "$rules"
