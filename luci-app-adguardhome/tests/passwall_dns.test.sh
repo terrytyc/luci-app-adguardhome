@@ -51,9 +51,8 @@ late_edit() {
 # The installed-package scenario exercises the real ucode decision.
 ucode() {
 	local sync=1
-	if [ -n "$target_port" ]; then
-		IFS= read -r sync <"$box/etc/config/adguardhome" || return 2
-	fi
+	IFS= read -r sync <"$box/etc/config/adguardhome" || return 2
+	[ "$sync" = 1 ] || return 0
 	case "$3:$4" in
 		passwall:direct_dns_mode|passwall2:direct_dns_protocol) ;;
 		*) return 2 ;;
@@ -63,16 +62,16 @@ ucode() {
 		disabled|manual|smartdns) return 0 ;;
 		disable) [ ! -s "$box/events" ] || return 0 ;;
 		late_disable|late_manual) [ ! -f "$box/edited" ] || return 0 ;;
-		read_failed) echo auto:1::; return 2 ;;
+		read_failed) echo auto::; return 2 ;;
 		stop_during_check) rm -f "$box/tmp/etc/$app/var" ;;
-		superseded) if [ -s "$box/events" ]; then echo auto:1::other; return; fi ;;
-		replaced) echo auto:1::other; return ;;
-		user_default) echo auto:1::token; return ;;
+		superseded) if [ -s "$box/events" ]; then echo auto::other; return; fi ;;
+		replaced) echo auto::other; return ;;
+		user_default) echo auto::token; return ;;
 		empty_field) echo empty; return ;;
-		retained) echo "auto:1:53335:${target_port:+token}"; return ;;
+		retained) echo "auto:53335:${target_port:+token}"; return ;;
 	esac
 	late_edit
-	echo "auto:$sync:$target_port:${target_port:+token}"
+	echo "auto:$target_port:${target_port:+token}"
 }
 # Both PassWall variants use sed -i even for unrelated runtime fields.
 # Change the file while the worker has the previous inode open.
@@ -100,6 +99,7 @@ uci() {
 			case "$scenario:$2" in
 				pending:dhcp|pending_pw:passwall|pending_pw:passwall2) echo "$2.pending=1" ;;
 			esac ;;
+		get:"$box"/etc/config/adguardhome.luci.passwall_sync) cat "$box/etc/config/adguardhome" ;;
 		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_owner) echo token ;;
 		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_upstream) [ -n "$target_port" ] && echo "$target_port" ;;
 		*) return 1 ;;
@@ -225,17 +225,21 @@ for app in passwall passwall2; do
 	check off '' 53335 "$isp"
 	check off 53335 53335 "$isp"
 	check off 53335 53336 "$isp"
-	check off 53335 53336 "$agh" restart
-	check off 53335 '' "$agh" restart
-	check uninstalled 53335 '' "$agh" restart
+	check off 53335 53336 "$agh"
+	check off 53335 '' "$agh"
+	check uninstalled 53335 '' "$agh"
 	check late_off '' 53335 "$isp"
+	check late_off 53335 '' "$agh"
+	check deferred_off 53335 '' "$agh"
+	: >"$box/removing"
+	check upgrade_off 53335 '' "$agh"
 	check retry_off '' 53335 "$isp" restart
 	check deferred_off '' 53335 "$isp"
-	check deferred_off 53335 53336 "$agh" restart
+	check deferred_off 53335 53336 "$agh"
 	# A delayed withdrawal may find a newer upstream already installed.
 	check new_owner 53335 '' "$agh" restart
-	check off_new_owner 53335 '' "$agh" restart
-	check off_new_owner 53335 53337 "$agh" restart
+	check off_new_owner 53335 '' "$agh"
+	check off_new_owner 53335 53337 "$agh"
 	check off_new_owner 53335 53337 "$isp"
 	check off_new_owner 53336 '' 127.0.0.1#53336
 	check port_change 53335 53336 "$agh" restart

@@ -433,7 +433,10 @@ function settingsFromMap(map, committed) {
 	const workDir = String(get(CORE_SECTION_NAME, 'work_dir') ?? '');
 	const intervalValue = get(LUCI_SECTION_NAME, 'memory_writeback_interval');
 	const interval = Number(intervalValue ?? committed.memoryWritebackInterval);
-	const sync = get(LUCI_SECTION_NAME, 'passwall_sync');
+	// A user can uncheck sync and switch modes in one Apply. LuCI skips
+	// parsing hidden controls, but this preference also governs withdrawal.
+	const sync = map.lookupOption?.('passwall_sync', CORE_SECTION_NAME)?.[0]
+		?.getUIElement(CORE_SECTION_NAME)?.getValue() ?? get(LUCI_SECTION_NAME, 'passwall_sync');
 	if (!Number.isInteger(interval) || interval < 0 ||
 	    interval > MAX_MEMORY_WRITEBACK_INTERVAL)
 		throw new Error(_('The memory write-back interval is invalid.'));
@@ -722,7 +725,7 @@ return view.extend({
 			form.Flag,
 			'passwall_sync',
 			_('PassWall direct DNS sync'),
-			_('Sync direct DNS only when set to Automatic in PassWall or PassWall2. Manual settings stay unchanged. With sync off, either service may still select AdGuard Home. If automatic DNS still points to a retired port, the plugin requests a fallback.'),
+			_('Sync direct DNS only when set to Automatic in PassWall or PassWall2. Manual settings stay unchanged. Turning this off disables all switch and fallback notifications. If a service keeps using an inactive port, restart it manually to refresh its DNS.'),
 		);
 		option.ucisection = LUCI_SECTION_NAME;
 		option.default = '1';

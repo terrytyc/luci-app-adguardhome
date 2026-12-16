@@ -236,6 +236,11 @@ const hiddenIntervalCandidate = settingsSandbox.settingsFromMap(
 );
 assert.equal(hiddenIntervalCandidate.passwallSync, false, 'a hidden flag must retain its disabled value');
 assert.equal(hiddenIntervalCandidate.runFromMemory, false);
+const switchAndDisable = settingsSandbox.settingsFromMap({
+	...hiddenIntervalMap,
+	lookupOption: () => [ { getUIElement: () => ({ getValue: () => '0' }) } ],
+}, { revision: 'a'.repeat(64), memoryWritebackInterval: 60, passwallSync: true });
+assert.equal(switchAndDisable.passwallSync, false, 'disabling sync before switching DNS modes must also suppress withdrawal');
 assert.equal(hiddenIntervalCandidate.memoryWritebackInterval, 60,
 	'a RAM-off save must retain the loaded write-back interval');
 

@@ -67,8 +67,7 @@ needs_refresh() {
 	# a late commit (including an equal-size edit) invalidates the decision.
 	# These are read-only descriptors, not locks. Close them before restart.
 	[ -f "/etc/config/$pw" ] && [ -f /etc/config/dhcp ] || return 2
-	# Retirement after removal does not require a surviving plugin config.
-	[ -f "$config" ] || config=/dev/null
+	[ -f "$config" ] && [ ! -L "$config" ] || return 1
 	{
 		config_allows_refresh || result=$?
 		[ "$result" != 4 ] || return 4
@@ -86,7 +85,7 @@ needs_refresh() {
 }
 
 config_allows_refresh() {
-	local allowed owner committed changes package port first sync smartdns=0
+	local allowed owner committed changes package port first smartdns=0
 	# The helper can commit both packages while regenerating the resolver.
 	# Leave edits in other, unrelated UCI packages alone.
 	for package in "$pw" dhcp; do
@@ -105,6 +104,12 @@ config_allows_refresh() {
 	allowed="$(/usr/bin/ucode -e '
 		import { cursor } from "uci";
 		let u = cursor(), app = ARGV[0], section = "@global[0]";
+		// Recheck the saved switch even on stop, when DHCP has no owner.
+		// Only a valid legacy section with an absent option defaults to on.
+		if (!u.load("/etc/config/adguardhome")) exit(2);
+		if (u.get("adguardhome", "luci") != "luci") exit(0);
+		let sync = u.get("adguardhome", "luci", "passwall_sync") ?? "1";
+		if (index(["1", "on", "true", "yes", "enabled"], sync) < 0) exit(0);
 		if (!u.load(app) || !u.load("dhcp")) exit(2);
 		let mode = u.get(app, section, ARGV[1]);
 		if (u.get(app, section, "enabled") !== "1") exit(0);
@@ -123,13 +128,6 @@ config_allows_refresh() {
 		if (!nodes && mode !== null && mode !== "" && mode !== "auto") exit(0);
 		let owner = u.get("dhcp", "@dnsmasq[0]", "luci_adguardhome_owner") ?? "";
 		if (type(owner) != "string") exit(2);
-		// Recheck committed settings after waits, including joined events.
-		let sync = true;
-		if (length(owner)) {
-			if (!u.load("/etc/config/adguardhome")) exit(2);
-			let value = u.get("adguardhome", "luci", "passwall_sync") ?? "1";
-			sync = index(["1", "on", "true", "yes", "enabled"], value) >= 0;
-		}
 		// Both apps use the first server without a domain selector.
 		// A DHCP edit can change that server without clearing our marker.
 		function first_server(servers) {
@@ -155,11 +153,11 @@ config_allows_refresh() {
 		}
 		let local = match(first ?? "", /^127\.0\.0\.1(#([0-9]+))?(,|$)/);
 		let port = local ? (local[2] ?? "53") : "";
-		print(nodes ? "nodes:" : "auto:", sync ? "1:" : "0:", port, ":", owner);
+		print(nodes ? "nodes:" : "auto:", port, ":", owner);
 	' "$pw" "$option" "$smartdns")" || return 2
 	case "$allowed" in
-		auto:[01]:*:*) ;;
-		nodes:[01]:*:*)
+		auto:*:*) ;;
+		nodes:*:*)
 			# PW2 pins the core to TCP but resolves node names using AUTO_DNS.
 			# Refresh only when the generated node list uses this endpoint.
 			local file=/tmp/etc/passwall2/acl/acl_default_dnsmasq.d/001-server.conf line match=0
@@ -173,8 +171,6 @@ config_allows_refresh() {
 		*) return 1 ;;
 	esac
 	allowed="${allowed#*:}"
-	sync="${allowed%%:*}"
-	allowed="${allowed#*:}"
 	first="${allowed%%:*}"
 	owner="${allowed#*:}"
 	if [ -n "$owner" ]; then
@@ -185,13 +181,11 @@ config_allows_refresh() {
 		case "$port" in ''|*[!0-9]*) return 2 ;; esac
 		# Several changes may have joined a wait. Use the current port
 		# only after verifying that the committed owner is still ours.
-		if [ "$sync" = 1 ]; then
-			[ "$deferred" = 0 ] || target="$port"
-			if [ "$target" = "$port" ] && [ "$first" = "$port" ]; then return 0; fi
-		fi
+		[ "$deferred" = 0 ] || target="$port"
+		if [ "$target" = "$port" ] && [ "$first" = "$port" ]; then return 0; fi
 	fi
-	# PassWall can pick up our port on its own. Even with sync off or a
-	# newer owner, retire only that exact old port if no longer selected.
+	# A delayed withdrawal can find a new owner. Retire only the old
+	# endpoint and only if it is no longer the selected resolver.
 	target=""
 	[ "$first" != "$old" ] && stale_direct
 }
@@ -215,6 +209,11 @@ wait_uci_delta() {
 		: >"$lease" || return 2
 	fi
 	[ "$status" = 0 ] || return 1
+	# Check once per committed config, not every five seconds. An editor
+	# may keep an unrelated pending change open after sync is disabled.
+	case "$(uci -q get /etc/config/adguardhome.luci.passwall_sync)" in
+		0|off|false|no|disabled) return 1 ;;
+	esac
 	mkfifo -m 600 "$timer" || return 2
 	{
 		rm -f "$timer" || return 2
@@ -222,7 +221,7 @@ wait_uci_delta() {
 		exec 7>&-
 		while edits_pending; do
 			[ -x "$service" ] && [ -f "$0" ] || return 1
-			[ -s "$cache" ] || break
+			[ -s "$cache" ] && [ /etc/config/adguardhome -ef /proc/self/fd/9 ] || break
 			read -r before rest </proc/uptime || return 2
 			IFS= read -r -t 5 rest <&3 || :
 			read -r after rest </proc/uptime || return 2
@@ -243,7 +242,7 @@ wait_uci_delta() {
 
 sync_direct() {
 	local pw="$1" service="/etc/init.d/$1" cache="/tmp/etc/$1/var" lock="/var/lock/$1.lock"
-	local delay option key direct target rc attempts=0
+	local delay option key direct target rc restart_pid attempts=0
 	local old="$old" deferred=0 lease="/var/lock/AdGuardHome-$1.edit"
 	case "$pw" in
 		passwall) key=LOCAL_DNS option=direct_dns_mode ;;
@@ -257,7 +256,9 @@ sync_direct() {
 		exec 7>/var/lock/AdGuardHome-passwall.lock
 		/usr/bin/flock -x -w 30 7 || continue
 		while :; do
-			# The coordination lock must never cover a service call or sleep.
+			# Dispatch under the read lock so a settings commit cannot
+			# slip between the authorization and the fork. The child
+			# closes both locks. Never wait on a service under lock 8.
 			exec 8</var/lock/AdGuardHome-integration.lock
 			rc=0
 			if /usr/bin/flock -s -w 30 8; then
@@ -265,11 +266,15 @@ sync_direct() {
 			else
 				rc=2
 			fi
+			if [ "$rc" = 0 ]; then
+				"$service" restart 7>&- 8<&- &
+				restart_pid=$!
+			fi
 			exec 8<&-
 			[ "$rc" = 4 ] || break
 			rc=0
 			[ ! -L "$lease" ] || { rc=2; break; }
-			{ wait_uci_delta || rc=$?; } 4<>"$lease" || rc=2
+			{ wait_uci_delta || rc=$?; } 4<>"$lease" 9</etc/config/adguardhome || rc=2
 			[ "$rc" = 0 ] || break
 		done
 		case "$rc" in
@@ -281,7 +286,7 @@ sync_direct() {
 				return 0 ;;
 		esac
 		attempts=$((attempts + 1))
-		"$service" restart 7>&- || rc=$?
+		wait "$restart_pid" || rc=$?
 		logger -t AdGuardHome "Requested $pw restart after the automatic direct DNS upstream changed"
 		# Success can mean busy, and a failure can leave a fresh cache.
 		# Revalidate all gates after backoff, even if the cache vanished.

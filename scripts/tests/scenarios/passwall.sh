@@ -262,7 +262,8 @@ check_core_loss
 check_route stopped "$isp"
 # An opt-out leaves a running resolver on its native path even though AGH
 # is again published as the system upstream. Opting back in must refresh it
-# without replacing a healthy writer. Never strand a retired port on stop.
+# without replacing a healthy writer. With sync off even a withdrawn port
+# remains the user's responsibility. Verify passively until manual refresh.
 uci set adguardhome.luci.passwall_sync=0
 uci commit adguardhome
 "$coordinator" start || fail 'AGH start'
@@ -279,8 +280,16 @@ for state in true false true; do
 	[ "$(uci get adguardhome.luci.passwall_sync)" = "$saved" ] || fail 'Sync preference not saved'
 	if [ "$state" = false ]; then
 		check_route sync-retained "$direct"
+		before=$(wc -l </tmp/pw.calls)
 		"$coordinator" stop || fail 'AGH stop with sync off'
-		check_route sync-withdrawn "$isp"
+		sleep 3
+		[ "$(wc -l </tmp/pw.calls)" = "$before" ] && grep -Fq "$direct" "$pw/var" ||
+			fail 'Restarted PassWall or changed its cache with sync off'
+		if uci -q get 'dhcp.@dnsmasq[0].server' | grep -Fq "$direct"; then
+			fail 'Sync preference prevented normal dnsmasq withdrawal'
+		fi
+		"/etc/init.d/$app" restart || fail 'Manual restart after opt-out'
+		check_route sync-manual "$isp"
 		"$coordinator" start || fail 'AGH start with sync off'
 		core=$(core_pid)
 		check_route sync-restart "$isp"
@@ -495,6 +504,33 @@ run_changed_default() (
 	sleep() { :; }
 	. "$worker"
 )
+# Even a queued withdrawal must be canceled when the user turns off
+# synchronization. Do not wait for an unrelated pending edit to finish.
+: >"$lease"
+uci set "$app.@global[0].test_pending=1"
+/bin/sh "$worker" 53334 '' &
+first=$!
+for i in 1 2 3 4 5; do
+	[ "$(cat "$lease")" = 53334 ] && break
+	sleep 1
+done
+[ "$(cat "$lease")" = 53334 ] && kill -0 "$first" || fail 'No queued withdrawal'
+uci set adguardhome.luci.passwall_sync=0
+uci commit adguardhome
+for i in 1 2 3 4 5 6 7 8; do
+	kill -0 "$first" 2>/dev/null || break
+	sleep 1
+done
+if kill -0 "$first" 2>/dev/null; then fail 'Disabled worker kept waiting'; fi
+wait "$first" || fail 'Canceling the old handoff failed'
+[ "$(uci get "$app.@global[0].test_pending")" = 1 ] || fail 'Disabling sync consumed an edit'
+uci revert "$app.@global[0].test_pending"
+# A staged re-enable is not permission to refresh either.
+uci set adguardhome.luci.passwall_sync=1
+run_changed_default 53334 ''
+[ "$(wc -l </tmp/pw.calls)" = "$calls" ] || fail 'Restarted after sync was disabled'
+uci commit adguardhome
+echo "ok - $app cancels pending withdrawals and ignores staged opt-in"
 run_changed_default
 grep -Fq '127.0.0.8#10553' "$pw/var" &&
 	[ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'Failed to retire only the old address'
