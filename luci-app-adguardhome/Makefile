@@ -168,8 +168,7 @@ else
 fi
 trap - 0
 checkpoint="$$yaml_job_runtime/ram-checkpoint"
-pw_retired="$$yaml_job_runtime/passwall-retired"
-rm -f "$$checkpoint" "$$yaml_job_runtime/ram-resume" "$$pw_retired" || exit 1
+rm -f "$$checkpoint" "$$yaml_job_runtime/ram-resume" "$$yaml_job_runtime/passwall-retired" || exit 1
 
 $(AdGuardHome/UciPendingGuard)
 
@@ -257,6 +256,14 @@ coordinator_budget() {
 	[ "$$coordinator_left" -gt 0 ] && [ "$$coordinator_left" -le 180 ]
 }
 
+withdraw_after_failed_stop() {
+	if [ -n "$$1" ]; then
+		run_bounded "$$coordinator_left" 5 /bin/sh /etc/rc.common "$$1" do_redirect 0
+	else
+		run_bounded "$$coordinator_left" 5 /etc/init.d/AdGuardHome do_redirect 0
+	fi
+}
+
 stop_coordinator() {
 	local details rc=0 adapter=""
 	ram_handoff=""
@@ -267,6 +274,8 @@ stop_coordinator() {
 	# RAM checkpoint inside rc.common for this invocation only. Never edit it.
 	if [ -f /etc/rc.common ] && grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome &&
 	   { grep -q 'bounded_sleeper=' /etc/init.d/AdGuardHome ||
+	     { { [ -s /tmp/etc/passwall/var ] || [ -s /tmp/etc/passwall2/var ]; } &&
+	       grep -q '^notify_passwall()' /etc/init.d/AdGuardHome; } ||
 	     { [ "$${PKG_UPGRADE:-}" = 1 ] && [ -f /tmp/luci-app-adguardhome-memory/state ]; }; }; then
 		stop_reason=adapter
 		adapter="$$(mktemp "$$yaml_job_runtime/.upgrade-stop.XXXXXX")" || return 1
@@ -276,6 +285,14 @@ initscript=/etc/init.d/AdGuardHome
 . "$$initscript" || exit 125
 $(AdGuardHome/RunBounded)
 $(AdGuardHome/RamPaths)
+
+# Record the actual withdrawal under the writer lock. A worker started by
+# the old code could outlive APK and ignore a newly saved opt-out.
+notify_passwall() {
+	[ -n "$$PW_DNS_OLD" ] && [ "$${passwall_sync:-1}" = 1 ] || return 0
+	[ -s /tmp/etc/passwall/var ] || [ -s /tmp/etc/passwall2/var ] || return 0
+	(umask 077; set -C; printf '%s\n' "$$PW_DNS_OLD" >"$$YAML_JOB_RUNTIME_DIR/passwall-retired")
+}
 
 # An installed v4 coordinator still owns two bind mounts. Only use its
 # authenticated, stopped generation, and never change its on-disk script.
@@ -487,6 +504,18 @@ AGH_UPGRADE_STOP
 			"$$1" stop 2>&1 >/dev/null | { dd bs=512 count=8 2>/dev/null; cat >/dev/null; }
 		fi
 	' AGHStop /etc/init.d/AdGuardHome "$$adapter")" || rc=$$?
+	# Keep the same adapter for a failed stop. Only the old coordinator
+	# can safely withdraw DNS before any supervised processes are deleted.
+	if [ "$$rc" != 0 ] && [ "$$rc" != 124 ] && [ "$$rc" != 126 ] &&
+	   [ "$$coordinator_retry" = 0 ] && grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome; then
+		if grep -q '^clear_recorded_integration_locked()' /etc/init.d/AdGuardHome &&
+		   ! { coordinator_budget && withdraw_after_failed_stop "$$adapter" >/dev/null 2>&1; }; then
+			[ -z "$$adapter" ] || rm -f "$$adapter" "$$adapter.ram"
+			echo "Unable to withdraw DNS takeover; retaining the supervised AdGuard Home service." >&2
+			exit 1
+		fi
+		coordinator_retry=1
+	fi
 	if [ -n "$$adapter" ]; then
 		rm -f "$$adapter" || return 1
 		if [ "$$rc" = 0 ] && [ -f "$$adapter.ram" ]; then
@@ -543,31 +572,8 @@ cd / || exit 1
 if [ -e /etc/init.d/AdGuardHome ] || [ -L /etc/init.d/AdGuardHome ]; then
 	if [ -f /etc/init.d/AdGuardHome ] && [ ! -L /etc/init.d/AdGuardHome ] &&
 	   [ -x /etc/init.d/AdGuardHome ]; then
-		# An old stop worker can outlive APK and ignore a newly saved opt-out.
-		# Defer its owned endpoint to the new post-commit hook. The old boot
-		# flag suppresses notify_passwall, not dnsmasq recovery during stop.
-		if { [ -s /tmp/etc/passwall/var ] || [ -s /tmp/etc/passwall2/var ]; } &&
-		   [ -n "$$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_owner)" ] &&
-		   port="$$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_upstream)"; then
-			case "$$port" in
-				''|*[!0-9]*) ;;
-				*) (umask 077; set -C; printf '%s\n' "$$port" >"$$pw_retired") && export WRAPPER_BOOT=1 ;;
-			esac
-		fi
 		stop_coordinator || {
 			case "$$stop_reason" in timeout|adapter|paths) cleanup_incomplete ;; esac
-			if grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome; then
-				# A failed stop can mean a resolver still points at the live
-				# core. The old coordinator must finish DNS withdrawal before
-				# deleting any procd instance or sweeping foreign processes.
-				if grep -q '^clear_recorded_integration_locked()' /etc/init.d/AdGuardHome &&
-				   ! { coordinator_budget &&
-				       run_bounded "$$coordinator_left" 5 /etc/init.d/AdGuardHome do_redirect 0 >/dev/null 2>&1; }; then
-					echo "Unable to withdraw DNS takeover; retaining the supervised AdGuard Home service." >&2
-					exit 1
-				fi
-				coordinator_retry=1
-			fi
 			echo "AdGuard Home stop incomplete; checking for remaining core processes." >&2
 		}
 	fi
