@@ -56,7 +56,35 @@ uci commit adguardhome
 ) || fail 'Stale enabled flag after reloading committed UCI'
 "$coordinator" start || fail 'Initial AGH start'
 check_storage_mode "$ram" || fail "Unexpected storage mode for $app"
+check_answer() {
+	local domain="$1" listener="$2" expected="$3" attempt answer
+	# procd can accept a restart just before the new dnsmasq binds.
+	for attempt in 1 2 3; do
+		if answer=$(nslookup -type=A "$domain." "$listener" 2>/dev/null); then
+			printf '%s\n' "$answer" | grep -F "$expected" >/dev/null
+			return
+		fi
+		sleep 1
+	done
+	return 1
+}
+
 conf=$(echo /var/etc/dnsmasq.conf.*)
+# Before either splitter starts, the system dnsmasq must actually use
+# the saved endpoint. A scalar server disappears from its generated file.
+core=$(core_pid)
+uci set "dhcp.@dnsmasq[0].server=$direct"
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+if grep -Fqx "server=$direct" "$conf"; then fail 'Expected ignored scalar upstream'; fi
+status=$(ubus -t 5 -S call luci.adguardhome get_overview | jsonfilter -e '@.status.dns_integration')
+[ -n "$status" ] && [ "$status" != ready ] || fail 'Missing default reported as ready'
+"$coordinator" reconcile || fail 'Repair of scalar upstream'
+[ -n "$core" ] && [ "$core" = "$(core_pid)" ] && grep -Fqx "server=$direct" "$conf" &&
+	uci export dhcp | grep -q '^[[:space:]]*list server ' &&
+	check_answer scalar.example.org 127.0.0.1 192.0.2.9 || fail 'Lost DNS or restarted core repairing scalar'
+echo "ok - $app: scalar default recovered before splitter startup without restarting AGH"
+
 dir=$(sed -n 's/^conf-dir=//p' "$conf" | head -1)
 [ -d "$dir" ] || fail 'No dnsmasq conf-dir'
 mkdir -p "$rules"
@@ -112,19 +140,6 @@ esac >"$pw/var.new"
 mv "$pw/var.new" "$pw/var"
 SCRIPT
 chmod +x "/etc/init.d/$app"
-
-check_answer() {
-	local domain="$1" listener="$2" expected="$3" attempt answer
-	# procd can accept a restart just before the new dnsmasq binds.
-	for attempt in 1 2 3; do
-		if answer=$(nslookup -type=A "$domain." "$listener" 2>/dev/null); then
-			printf '%s\n' "$answer" | grep -F "$expected" >/dev/null
-			return
-		fi
-		sleep 1
-	done
-	return 1
-}
 
 check_route() {
 	local phase="$1" target="$2" listener="${3:-127.0.0.1}" address=192.0.2.9 n=24

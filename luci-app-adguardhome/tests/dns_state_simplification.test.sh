@@ -480,6 +480,27 @@ TEST_SECOND_SERVERS=''
 TEST_MANAGED_PORT=53335
 TEST_NORESOLV=1
 dns_port=53335
+(
+	TEST_SERVERS=''
+	TEST_SCALAR_SERVER=127.0.0.1#53335
+	if dnsmasq_integration_matches; then
+		echo 'ignored scalar upstream reported as active' >&2
+		exit 1
+	fi
+	TEST_OWNER=other-instance
+	TEST_MANAGED_OWNER=''
+	: >"$uci_log"
+	if clear_managed_dnsmasq_upstream || grep -Eq '^(set|delete|del_list|commit):' "$uci_log"; then
+		echo 'legacy marker matched a different owner' >&2
+		exit 1
+	fi
+	TEST_SCALAR_SERVER=''
+	TEST_SERVERS=127.0.0.1#53335
+	if dnsmasq_integration_matches; then
+		echo 'legacy marker validated a different owner' >&2
+		exit 1
+	fi
+)
 TEST_SERVERS="/example.test/192.0.2.53
 127.0.0.1#53335"
 config_context=adguardhome

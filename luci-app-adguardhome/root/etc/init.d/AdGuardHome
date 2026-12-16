@@ -4285,12 +4285,13 @@ remember_first_dnsmasq() {
 	[ -n "$DNSMASQ_CLEANUP_UPSTREAM" ] || return 0
 	DNSMASQ_CLEANUP_FOUND=0
 	dnsmasq_server_foreach "$1" mark_managed_dnsmasq_upstream || DNSMASQ_CLEANUP_CONFLICT=1
-	if [ -n "$DNSMASQ_CLEANUP_OWNER" ]; then
-		config_get owner "$1" "$DNSMASQ_OWNER_OPTION"
-		if [ "$owner" != "$DNSMASQ_CLEANUP_OWNER" ]; then
-			[ "$DNSMASQ_CLEANUP_FOUND" = 0 ] || DNSMASQ_CLEANUP_CONFLICT=1
-			return 0
-		fi
+	# A legacy marker can match by address only on an untagged instance.
+	config_get owner "$1" "$DNSMASQ_OWNER_OPTION"
+	if [ "$owner" != "$DNSMASQ_CLEANUP_OWNER" ]; then
+		[ "$DNSMASQ_CLEANUP_FOUND" = 0 ] || DNSMASQ_CLEANUP_CONFLICT=1
+		return 0
+	fi
+	if [ -n "$owner" ]; then
 		# A renamed or reordered instance retains its token even if its
 		# managed server was edited. A replacement instance does not.
 		DNSMASQ_CLEANUP_FOUND=1
@@ -4870,8 +4871,16 @@ dnsmasq_recover_registered() {
 	ADGUARDHOME_LOG_SILENT=0 log_error "Recovered managed dnsmasq instance $DNSMASQ_SECTION after crash"
 }
 
+# A missing server and a conflicting default share the same retry budget.
+dnsmasq_live_repair_allowed() {
+	[ "${DNSMASQ_MONITOR:-0}" = 1 ] && [ -n "$1" ] &&
+		uci_guard_no_delta "$PLUGIN_CONFIG" && uci_guard_no_delta dhcp &&
+		dnsmasq_frontend_listening && passwall_dns_idle &&
+		dnsmasq_retry_allowed dnsmasq-shared-retries "$1"
+}
+
 dnsmasq_integration_matches() (
-	local noresolv owner current_owner PW_DNS_DEFERRED=""
+	local noresolv owner current_owner scalar PW_DNS_DEFERRED=""
 	EXPECTED_UPSTREAM="127.0.0.1#${dns_port}"
 	EXPECTED_UPSTREAM_COUNT=0
 	UNEXPECTED_GENERIC_SERVER=0
@@ -4880,13 +4889,21 @@ dnsmasq_integration_matches() (
 		"$dns_port" ] || return 1
 	load_dnsmasq_section || return 1
 	owner="$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_OWNER}")" || owner=""
-	if [ -n "$owner" ]; then
-		config_get current_owner "$DNSMASQ_SECTION" "$DNSMASQ_OWNER_OPTION"
-		[ "$owner" = "$current_owner" ] || return 1
-	fi
+	config_get current_owner "$DNSMASQ_SECTION" "$DNSMASQ_OWNER_OPTION"
+	[ "$owner" = "$current_owner" ] || return 1
 	config_get noresolv "$DNSMASQ_SECTION" noresolv
 	[ "$noresolv" = 1 ] || return 1
-	dnsmasq_server_foreach "$DNSMASQ_SECTION" inspect_active_server || return 1
+	# dnsmasq reads only list entries. Recognize scalars during cleanup
+	# but never report an ignored server as a working default route.
+	config_list_foreach "$DNSMASQ_SECTION" server inspect_active_server || return 1
+	if [ "$EXPECTED_UPSTREAM_COUNT" = 0 ] && [ "${DNSMASQ_MONITOR:-0}" = 1 ]; then
+		config_get scalar "$DNSMASQ_SECTION" server
+		# A scalar needs a normal reapply, but never wake a stopped resolver
+		# or loop through a failed withdrawal and rollback every interval.
+		if [ "$scalar" = "$EXPECTED_UPSTREAM" ]; then
+			dnsmasq_live_repair_allowed "$owner" || exit "${PW_DNS_DEFERRED:-3}"
+		fi
+	fi
 	[ "$EXPECTED_UPSTREAM_COUNT" = 1 ] && [ "$UNEXPECTED_GENERIC_SERVER" = 0 ] || exit 1
 	# A failed crash repair must not be retried by the takeover path.
 	if [ "${DNSMASQ_MONITOR:-0}" = 1 ]; then
@@ -4898,10 +4915,7 @@ dnsmasq_integration_matches() (
 	passwall_shared_dns || [ "$?" = 1 ] || exit 3
 	if [ -n "$PW_CONF_DIR" ]; then
 		dnsmasq_generated_matches "$dns_port" || {
-			[ "$?" = 1 ] && [ "${DNSMASQ_MONITOR:-0}" = 1 ] && [ -n "$owner" ] &&
-				uci_guard_no_delta "$PLUGIN_CONFIG" && uci_guard_no_delta dhcp &&
-				dnsmasq_frontend_listening && passwall_dns_idle &&
-				dnsmasq_retry_allowed dnsmasq-shared-retries "$owner" &&
+			[ "$?" = 1 ] && dnsmasq_live_repair_allowed "$owner" &&
 				reload_service_if_present /etc/init.d/dnsmasq restart &&
 				wait_for_dnsmasq_frontend && dnsmasq_generated_matches "$dns_port" ||
 				exit "${PW_DNS_DEFERRED:-3}"

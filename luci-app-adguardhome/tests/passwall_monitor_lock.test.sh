@@ -9,7 +9,7 @@ trap 'rm -rf "$box"' EXIT HUP INT TERM
 init_source "$here/../root/etc/init.d/AdGuardHome" |
 	sed "s|/var/lock/passwall|$box/passwall|g" >"$box/init"
 for name in run_locked run_locked_body open_integration_lock_descriptor monitor_interval_locked monitor_dns_wait \
-	reconcile_core_locked integration_matches_desired dnsmasq_integration_matches \
+	reconcile_core_locked integration_matches_desired dnsmasq_live_repair_allowed dnsmasq_integration_matches \
 	dnsmasq_recover_registered clear_recorded_integration_locked clear_managed_dnsmasq_upstream passwall_dns_idle; do
 	eval "$(function_body "$box/init" "$name")"
 done
@@ -39,8 +39,8 @@ uci_guard_config_file_valid() { :; }
 uci_guard_no_delta() { :; }
 uci_config_revision() { echo revision; }
 load_dnsmasq_section() { :; }
-config_get() { case "$1" in noresolv) noresolv=1 ;; current_owner) current_owner=token ;; esac; }
-dnsmasq_server_foreach() { EXPECTED_UPSTREAM_COUNT=1; }
+config_get() { case "$1" in noresolv) noresolv=1 ;; current_owner) current_owner=token ;; scalar) scalar=127.0.0.1#53335 ;; esac; }
+config_list_foreach() { [ "$mode" = scalar ] || EXPECTED_UPSTREAM_COUNT=1; }
 ubus() { if [ "$mode" = crash ]; then echo '{"running":false}'; else echo '{}'; fi; }
 jsonfilter() {
 	cat >/dev/null
@@ -61,12 +61,12 @@ monitor_wait() { echo "$1" >>"$box/waits"; }
 for app in passwall passwall2; do
 	code=4; [ "$app" != passwall2 ] || code=5
 	exec 7>"$box/$app.lock"
-	for mode in withdraw busy crash shared; do
+	for mode in withdraw busy crash shared scalar; do
 		value=13 path=withdraw
 		case "$mode" in
 			busy) value=busy ;;
 			crash) path=dnsmasq-retries ;;
-			shared) path=dnsmasq-shared-retries ;;
+			shared|scalar) path=dnsmasq-shared-retries ;;
 		esac
 		rm -f "$box/reached"
 		flock -x 7
