@@ -249,27 +249,6 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 	done
 )
 
-# Only an explicit startup watch may collect the first valid YAML stamp.
-(
-	READY_TIMEOUT=5
-	startup_yaml_stamp() { record stamp; printf 'first'; return "$stamp_rc"; }
-	dns_port_listening() { probes=$((probes + 1)); [ "$probes" -gt 1 ]; }
-	for stamp_rc in 0 1; do
-		: >"$events"
-		STARTUP_YAML_WATCH=pending probes=0
-		wait_for_core_ready 53335 none /etc/AdGuardHome
-		[ "$(grep -E '^(runtime-settings|stamp)$' "$events")" = "$(printf 'runtime-settings\nstamp\nruntime-settings\nruntime-settings')" ]
-		if [ "$stamp_rc" = 0 ]; then [ "$STARTUP_YAML_WATCH" = first ]; else [ -z "$STARTUP_YAML_WATCH" ]; fi
-	done
-	: >"$events"
-	STARTUP_YAML_WATCH=""
-	wait_for_core_ready 53335 none /etc/AdGuardHome
-	STARTUP_YAML_WATCH=pending
-	runtime_settings_match() { return 1; }
-	if wait_for_core_ready 53335 none /etc/AdGuardHome; then exit 1; fi
-	! grep -q '^stamp$' "$events" || exit 1
-)
-
 # Only a slow first transition gets two early retries. Keep
 # the original number of one-second waits, including when the timer is absent.
 (

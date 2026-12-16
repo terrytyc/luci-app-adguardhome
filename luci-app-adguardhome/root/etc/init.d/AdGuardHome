@@ -5621,7 +5621,6 @@ official_socket_snapshot() {
 	OFFICIAL_SOCKET_PIDS=""
 	supervisor="$(official_pid)" || return $?
 	official_core_pids "$supervisor" || return 1
-	[ "${STARTUP_YAML_WATCH:-}" != pending ] || STARTUP_SUPERVISOR="$supervisor"
 	# A stopped process still owns both sockets. Keep treating it as a live
 	# writer for storage safety, but do not forward DNS to it.
 	for pid in $OFFICIAL_SOCKET_PIDS; do
@@ -5779,7 +5778,7 @@ single_core_listener() {
 wait_for_core_ready() {
 	local expected_port="$1" expected_mode="$2" expected_work_dir="$3"
 	local elapsed=0 stable=0 early=0
-	local QUERYLOG_PROCESS previous="" STARTUP_SUPERVISOR=""
+	local QUERYLOG_PROCESS previous=""
 	dns_port="$expected_port"
 	redirect_mode="$expected_mode"
 	work_dir="$expected_work_dir"
@@ -5795,9 +5794,6 @@ wait_for_core_ready() {
 			[ "$QUERYLOG_PROCESS" = "$previous" ] || stable=0
 			previous="$QUERYLOG_PROCESS"
 			stable=$((stable + 1))
-			if [ "${STARTUP_YAML_WATCH:-}" = pending ]; then
-				STARTUP_YAML_WATCH="$(startup_yaml_stamp)" || STARTUP_YAML_WATCH=""
-			fi
 			if [ "$stable" -ge "$READY_STABLE_COUNT" ]; then
 				# The core can rewrite its YAML on startup. Check the actual
 				# result before authorizing DNS takeover or monitor handoff.
@@ -7756,7 +7752,7 @@ official_unregistered() {
 }
 
 orchestrate_core_locked() {
-	local runtime_fingerprint="" validation=full STARTUP_YAML_WATCH=""
+	local runtime_fingerprint="" validation=full
 	# Force Apply has already checked and stopped the writer under this lock.
 	# The stopped checkpoint still validates its source and destination.
 	if [ "${2:-}" = stopped ]; then
@@ -7850,7 +7846,6 @@ orchestrate_core_locked() {
 		secure_active_paths && mkdir -m 0700 "$work_dir/data" || return 1
 	fi
 	runtime_fingerprint="$(core_runtime_fingerprint startup)" || runtime_fingerprint=""
-	case "$runtime_fingerprint" in *:*:*) STARTUP_YAML_WATCH=pending ;; esac
 	if ! start_official_core; then
 		log_error "Official AdGuard Home service start command failed"
 		clear_recorded_integration_locked >/dev/null 2>&1 || true

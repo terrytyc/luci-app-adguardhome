@@ -113,54 +113,14 @@ assert_light_apply() {
 }
 
 start_official_core
-# Initial startup may replace YAML once. Require the actual target ucode
-# to bind those exact bytes to the first listener and the same supervisor.
-if [ -n "${ADGUARDHOME_TEST_UCI_ROOT:-}" ]; then
-	(
-		rt=$ADGUARDHOME_TEST_UCI_ROOT
-		run_target_ucode() {
-			"$rt/lib/ld-musl-x86_64.so.1" --library-path "$rt/lib:$rt/usr/lib" \
-				"$rt/usr/bin/ucode" -L "$rt/usr/lib/ucode/*.so" "$@"
-		}
-		eval "$(function_body "$init_file" startup_yaml_stamp | sed 's#/usr/bin/ucode#run_target_ucode#')"
-		ADGUARD_UID="$(id -u)" ADGUARD_GID="$(id -g)" STARTUP_SUPERVISOR="$current_pid"
-		before="$(core_runtime_fingerprint startup)"
-		printf '# in place\n' >>"$config_file"
-		chmod 0600 "$config_file"
-		STARTUP_YAML_WATCH="$(startup_yaml_stamp)"
-		if remember_core_runtime "$before"; then exit 1; fi
-		cp "$config_file" "$config_file.new"
-		printf '# serialized\n' >>"$config_file.new"
-		mv "$config_file.new" "$config_file"
-		chmod 0644 "$config_file"
-		if startup_yaml_stamp; then exit 1; fi
-		chmod 0600 "$config_file"
-		if ADGUARD_UID=999999 startup_yaml_stamp; then exit 1; fi
-		ln "$config_file" "$config_file.other"
-		if startup_yaml_stamp; then exit 1; fi
-		rm "$config_file.other"
-		stamp="$(startup_yaml_stamp)"
-		for invalid in "" pending "$stamp:99"; do
-			STARTUP_YAML_WATCH="$invalid"
-			if remember_core_runtime "$before"; then exit 1; fi
-		done
-		STARTUP_YAML_WATCH="$stamp"
-		mv "$work_dir/data" "$work_dir/other-data"
-		mkdir "$work_dir/data"
-		if remember_core_runtime "$before"; then exit 1; fi
-		rmdir "$work_dir/data"
-		mv "$work_dir/other-data" "$work_dir/data"
-		sed 's/53335/53336/' "$config_file" >"$config_file.edited"
-		mv "$config_file" "$config_file.observed"
-		mv "$config_file.edited" "$config_file"
-		if remember_core_runtime "$before"; then exit 1; fi
-		mv "$config_file.observed" "$config_file"
-		remember_core_runtime "$before"
-		core_runtime_matches
-		assert_light_apply
-	)
-fi
-baseline="$(core_runtime_fingerprint)"
+baseline="$(core_runtime_fingerprint startup)"
+# Neither an early nor a late rename proves that the running process read
+# a custom YAML. A same-size replacement must invalidate reuse.
+cp -p "$config_file" "$config_file.orig"
+sed 's/53335/53336/' "$config_file.orig" >"$config_file.changed"
+mv "$config_file.changed" "$config_file"
+if remember_core_runtime "$baseline"; then exit 1; fi
+mv "$config_file.orig" "$config_file"
 remember_core_runtime "$baseline"
 initial_pid="$current_pid"
 record_before="$(cat "$NORMALIZER_RUNTIME_DIR/applied-runtime")"

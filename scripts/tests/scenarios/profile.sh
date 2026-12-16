@@ -57,6 +57,15 @@ for mode do
 	"$service" install_check || fail "Health check failed in storage mode $mode"
 	check_storage_mode "$mode" || fail "Storage mode $mode did not start"
 	ubus -t 5 call luci.adguardhome get_overview >/dev/null || fail 'Initial overview'
+	# Test the very first Apply, before an explicit restart can hide a
+	# missing baseline after the core canonicalizes the packaged YAML.
+	initial_core=$(core_pid)
+	budget_start
+	apply_luci_settings false
+	budget_end "first-apply-$mode" 360
+	[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
+		[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = false ] &&
+		[ "$(core_pid)" = "$initial_core" ] || fail 'First Apply restarted the core'
 	budget_start
 	for round in 1 2 3 4 5; do
 		ubus -t 5 call luci.adguardhome get_overview '{"poll":true}' >/dev/null || fail "Poll $round"
