@@ -57,6 +57,11 @@ for mode do
 	"$service" install_check || fail "Health check failed in storage mode $mode"
 	check_storage_mode "$mode" || fail "Storage mode $mode did not start"
 	ubus -t 5 call luci.adguardhome get_overview >/dev/null || fail 'Initial overview'
+	budget_start
+	for round in 1 2 3 4 5; do
+		ubus -t 5 call luci.adguardhome get_overview '{"poll":true}' >/dev/null || fail "Poll $round"
+	done
+	budget_end "poll-$mode" 40
 	# Test the very first Apply, before an explicit restart can hide a
 	# missing baseline after the core canonicalizes the packaged YAML.
 	initial_core=$(core_pid)
@@ -66,11 +71,6 @@ for mode do
 	[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
 		[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = false ] &&
 		[ "$(core_pid)" = "$initial_core" ] || fail 'First Apply restarted the core'
-	budget_start
-	for round in 1 2 3 4 5; do
-		ubus -t 5 call luci.adguardhome get_overview '{"poll":true}' >/dev/null || fail "Poll $round"
-	done
-	budget_end "poll-$mode" 40
 	if [ "$mode" = 1 ]; then
 		if [ "${AGH_PROFILE_DNS:-0}" = 1 ]; then
 			nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'dnsmasq lookup'
