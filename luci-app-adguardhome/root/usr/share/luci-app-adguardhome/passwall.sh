@@ -82,7 +82,7 @@ needs_refresh() {
 }
 
 config_allows_refresh() {
-	local allowed owner committed changes package port
+	local allowed owner committed changes package port first
 	# The helper can commit both packages while regenerating the resolver.
 	# Leave edits in other, unrelated UCI packages alone.
 	for package in "$pw" dhcp; do
@@ -105,9 +105,21 @@ config_allows_refresh() {
 			exit(0);
 		let owner = u.get("dhcp", "@dnsmasq[0]", "luci_adguardhome_owner") ?? "";
 		if (type(owner) != "string") exit(2);
-		print("auto:", owner);
+		// Both apps use the first server without a domain selector.
+		// A DHCP edit can change that server without clearing our marker.
+		let servers = u.get("dhcp", "@dnsmasq[0]", "server") ?? [], port = "";
+		if (type(servers) == "string") servers = [servers];
+		for (let server in servers) {
+			if (!length(server) || index(server, "/") >= 0) continue;
+			let local = match(server, /^127\.0\.0\.1#([0-9]+)$/);
+			port = local ? local[1] : (server == "127.0.0.1" ? "53" : "");
+			break;
+		}
+		print("auto:", port, ":", owner);
 	' "$pw" "$option")" || return 2
-	case "$allowed" in auto:*) owner="${allowed#auto:}" ;; *) return 1 ;; esac
+	case "$allowed" in auto:*:*) allowed="${allowed#auto:}" ;; *) return 1 ;; esac
+	first="${allowed%%:*}"
+	owner="${allowed#*:}"
 	if [ -n "$owner" ]; then
 		# Absolute tuples see committed state even if LuCI is editing AGH.
 		[ "$deferred" = 1 ] || [ -n "$new" ] || return 1
@@ -119,12 +131,12 @@ config_allows_refresh() {
 		# only after verifying that the committed owner is still ours.
 		[ "$deferred" = 0 ] || target="$port"
 		[ "$target" = "$port" ] || return 1
-	else
-		# A port change followed immediately by stop can leave the first
-		# port in the cache. Only withdraw an endpoint owned by this event.
-		target=""
-		stale_direct || return 1
+		[ "$first" != "$target" ] || return 0
 	fi
+	# A new default takes precedence over a leftover owner. Only retire
+	# our old endpoint, and leave it alone if the user selected it again.
+	target=""
+	[ "$first" != "$old" ] && stale_direct
 }
 
 edits_pending() {

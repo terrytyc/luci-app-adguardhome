@@ -448,3 +448,30 @@ check_route reverted-edit "$direct" "$standalone"
 wait "$first" || fail 'Pending worker failed'
 [ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'Expected one DNS handoff'
 /usr/bin/flock -xn 4 4<>"$lease" || fail 'Leaked edit lock'
+
+# DHCP edits can preserve the owner while replacing the actual default.
+# Stop just the isolated coordinator monitors so they cannot reconcile the
+# deliberately changed configuration before this worker has inspected it.
+ubus call service delete '{"name":"AdGuardHome"}' >/dev/null
+calls=$(wc -l </tmp/pw.calls)
+uci delete 'dhcp.@dnsmasq[0].server'
+uci add_list 'dhcp.@dnsmasq[0].server=127.0.0.8#10553'
+uci commit dhcp
+[ -n "$(uci get 'dhcp.@dnsmasq[0].luci_adguardhome_owner')" ] || fail 'Missing owner fixture'
+sed -i 's/127\.0\.0\.1#53335/127.0.0.1#53334/g' "$pw/var"
+run_changed_default() (
+	set +e
+	set -- 53334 53335
+	sleep() { :; }
+	. "$worker"
+)
+run_changed_default
+grep -Fq '127.0.0.8#10553' "$pw/var" &&
+	[ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'Failed to retire only the old address'
+run_changed_default
+[ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'Restarted after adopting a user default'
+uci add_list 'dhcp.@dnsmasq[0].server=127.0.0.1#53335'
+uci commit dhcp
+run_changed_default
+[ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'A secondary server superseded the first default'
+echo "ok - $app respects a changed DHCP default even with a matching owner"
