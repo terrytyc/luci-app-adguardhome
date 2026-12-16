@@ -11,6 +11,13 @@ case "${action:-}" in isrunning|integration_status|web_listening|overview_status
 START=18
 STOP=90
 
+# These are supplied entirely by rc.common. Let it load procd and take
+# its normal service lock without parsing the coordinator while waiting.
+case "${action:-}" in
+	running|status|info|enable|enabled|disable|depends)
+		[ "${0##*/}" != rc.common ] || return 0 ;;
+esac
+
 PLUGIN_CONFIG="adguardhome"
 PLUGIN_SECTION="luci"
 OFFICIAL_CONFIG="adguardhome"
@@ -3474,6 +3481,7 @@ uci_guard_restore_file() {
 uci_guard_no_delta() {
 	local package="$1" changes target delta
 	if ! changes="$(uci -q changes "$package" 2>/dev/null)"; then
+		[ "${2:-}" != required ] || return 1
 		target="${UCI_CONFIG_DIRECTORY}/${package}"
 		delta="${UCI_DELTA_DIRECTORY}/${package}"
 		[ ! -e "$target" ] && [ ! -L "$target" ] &&
@@ -4059,38 +4067,95 @@ passwall_local_split() {
 	return 1
 }
 
+# dnsmasq applies its positive and negative suffix lists to basenames.
+# A leftover file excluded by conf-dir is not a live split configuration.
+dnsmasq_includes_fragment() {
+	local rest="$1" file="$2" suffix require=0 matched=0
+	case "$rest" in /*) ;; *) return 1 ;; esac
+	while [ "$rest" != "${rest#*,}" ]; do
+		rest="${rest#*,}"
+		suffix="${rest%%,*}"
+		case "$suffix" in
+			''|'*') ;;
+			\**)
+				require=1
+				case "$file" in ?*"${suffix#?}") matched=1 ;; esac ;;
+			*) case "$file" in ?*"$suffix") return 1 ;; esac ;;
+		esac
+	done
+	[ "$require" = 0 ] || [ "$matched" = 1 ]
+}
+
 # In shared mode PassWall deliberately restores the saved server list after
 # starting dnsmasq without it. Only its default instance fragment is relevant.
 # A standalone PassWall listener or a domain-only rule is not a takeover.
 passwall_shared_dns() {
-	local section="${DNSMASQ_SECTION:-}" line server rules exclusive fragment path pw
+	local section="${DNSMASQ_SECTION:-}" line server rules exclusive fragment path pw port v4 v6 include
 	case "$section" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac
-	[ -x /etc/init.d/passwall ] || [ -x /etc/init.d/passwall2 ] || return 1
+	# A split DNS uninstall can leave the saved upstream in UCI but not
+	# in the running configuration. Check a standard generated file too.
+	if [ ! -f "/var/etc/dnsmasq.conf.$section" ] &&
+	   [ ! -x /etc/init.d/passwall ] && [ ! -x /etc/init.d/passwall2 ]; then
+		[ "${DNS_VIEW:-0}" != 1 ] || return 2
+		return 1
+	fi
 	config_get PW_CONF_DIR "$section" confdir "/tmp/dnsmasq.$section.d"
-	PW_SHARED=""
+	PW_SHARED="" PW_EXTERNAL=0
 	for pw in passwall passwall2; do
 		fragment="${PW_CONF_DIR%%,*}/dnsmasq-$pw.conf"
-		[ -x "/etc/init.d/$pw" ] && [ -f "$fragment" ] && [ ! -L "$fragment" ] || continue
+		[ -e "$fragment" ] || [ -L "$fragment" ] || continue
+		dnsmasq_includes_fragment "$PW_CONF_DIR" "${fragment##*/}" || continue
+		# A custom include named like a split fragment is not evidence of
+		# ownership. Leave it alone and suppress speculative live repair.
+		[ -f "$fragment" ] || return 2
+		if [ -L "$fragment" ]; then PW_EXTERNAL=1; continue; fi
 		case "$pw" in
 			passwall) path=default/dnsmasq.d ;;
 			passwall2) path=acl_default_dnsmasq.d ;;
 		esac
-		server=0 rules=0 exclusive=0
+		server=0 rules=0 exclusive=0 port="" v4=0 v6=0
 		while IFS= read -r line || [ -n "$line" ]; do
 			case "$line" in
 				"conf-dir=/tmp/etc/$pw/acl/$path") rules=1 ;;
+				conf-dir=*)
+					include="${line#*=}"
+					[ -d "${include%%,*}" ] || return 2
+					PW_EXTERNAL=1 ;;
+				conf-file=*|servers-file=*)
+					[ -f "${line#*=}" ] || return 2
+					PW_EXTERNAL=1 ;;
 				no-resolv) exclusive=1 ;;
-				server=|server=/*) ;;
-				server=*) server=1 ;;
+				server=/*) is_conditional_dnsmasq_server "${line#server=}" || return 2 ;;
+				server=) ;;
+				server=*)
+					server=1
+					case "$line" in
+						server=127.0.0.1#*|server=::1#*)
+							case "$line" in server=127.*) v4=1 ;; *) v6=1 ;; esac
+							if [ -z "$port" ] || [ "$port" = "${line##*#}" ]; then
+								port="${line##*#}"
+							else
+								port=mixed
+							fi ;;
+						*) port=mixed ;;
+					esac ;;
 			esac
 		done <"$fragment"
+		# A stale included fragment can select a second default or point
+		# at a missing directory. Do not restart into either condition.
+		[ "$rules" != 1 ] || [ -d "/tmp/etc/$pw/acl/$path" ] || return 2
+		[ "$server" = 0 ] || [ -x "/etc/init.d/$pw" ] || return 2
 		case "$rules$server$exclusive:$pw" in
 			111:*) ;;
-			011:passwall) passwall_local_split "$fragment" || continue ;;
-			*) continue ;;
+			011:passwall) passwall_local_split "$fragment" || return 2 ;;
+			*) [ "$server" = 0 ] && continue; return 2 ;;
 		esac
 		[ -z "$PW_SHARED" ] || return 2
 		PW_SHARED="$pw"
+		if [ "${DNS_VIEW:-0}" = 1 ] && is_valid_port "$port"; then
+			PW_VIEW_PORT="$port"
+			PW_VIEW_FAMILY="$v4$v6"
+		fi
 	done
 	[ -n "$PW_SHARED" ]
 }
@@ -4101,10 +4166,20 @@ dnsmasq_generated_matches() {
 	local generated="/var/etc/dnsmasq.conf.$DNSMASQ_SECTION"
 	[ -f "$generated" ] && [ ! -L "$generated" ] || return 2
 	[ -z "$PW_SHARED" ] || [ -s "/tmp/etc/$PW_SHARED/var" ] || return 2
-	awk -v dir="$PW_CONF_DIR" -v shared="$PW_SHARED" -v server="server=127.0.0.1#$1" '
+	awk -v dir="$PW_CONF_DIR" -v shared="$PW_SHARED" -v external="${PW_EXTERNAL:-0}" \
+		-v server="server=127.0.0.1#$1" '
 		$0 == "conf-dir=" dir { included=1 }
-		$0 == server { present=1 }
-		END { exit (!included ? 2 : (shared != "" ? present + 0 : !present)) }
+		$0 == server { present++; next }
+		/^server=/ && (substr($0,8,1) != "/" || /\/([#*]|[.]+)\//) { other=1 }
+		/^servers-file=/ && shared == "" { external=1 }
+		END {
+			if (substr(dir,1,1) == "/" && !included) exit 2
+			# An external file may contain only conditional rules. Do not
+			# reject a matching default or guess how to repair a missing one.
+			mismatch=(shared != "" ? present + 0 : !present)
+			if (other || present > 1 || (external && mismatch)) exit 2
+			exit mismatch
+		}
 	' "$generated"
 }
 
@@ -4146,7 +4221,7 @@ notify_passwall() {
 
 reload_service_if_present() {
 	local service="$1" action="$2" previous="" services pid
-	local managed="" withdrawn="${3:-}" PW_CONF_DIR PW_SHARED
+	local managed="" withdrawn="${3:-}" PW_CONF_DIR PW_SHARED PW_EXTERNAL
 	[ "${RELOAD_SERVICES:-1}" = 0 ] && return 0
 	# Never discard the disabled ownership record until the runtime
 	# rules have actually been reloaded. A missing script cannot do so.
@@ -4180,7 +4255,7 @@ reload_service_if_present() {
 				return 0
 			fi
 		elif [ "$?" = 2 ]; then
-			log_error "Multiple PassWall default DNS configurations on the same dnsmasq instance"
+			log_error "Cannot safely reload dnsmasq with ambiguous or incomplete PassWall DNS configuration"
 			return 1
 		fi
 	fi
@@ -4403,7 +4478,7 @@ dnsmasq_listener_port() {
 # resolver. A jailed dnsmasq is a child of the PID advertised by procd.
 # Match TCP and UDP on the same address, including interface-only binds.
 dnsmasq_frontend_listening() {
-	local supervisor pid inodes selector DNSMASQ_PORT
+	local supervisor pid inodes selector DNSMASQ_PORT stat hint=""
 	dnsmasq_listener_port || return 1
 	case "$DNSMASQ_SECTION" in ''|*[!A-Za-z0-9_]*) return 1 ;; esac
 	selector="@.dnsmasq.instances['$DNSMASQ_SECTION'].pid"
@@ -4414,18 +4489,58 @@ dnsmasq_frontend_listening() {
 	for pid in $(pidof dnsmasq 2>/dev/null); do
 		[ "/proc/$pid/exe" -ef /usr/sbin/dnsmasq ] || continue
 		pid_is_supervised_descendant "$pid" "$supervisor" || continue
+		# A suspended frontend still holds sockets. Never turn this
+		# diagnostic into permission to restart a third-party service.
+		if [ "${DNS_VIEW:-0}${DNSMASQ_MONITOR:-0}" != 00 ]; then
+			IFS= read -r stat 2>/dev/null <"/proc/$pid/stat" || continue
+			case "${stat##*) }" in [TtZxX]' '*) continue ;; esac
+		fi
 		inodes="$(socket_inodes "$pid")" || continue
 		set -- /proc/net/udp /proc/net/tcp
 		[ ! -r /proc/net/udp6 ] || set -- "$@" /proc/net/udp6 /proc/net/tcp6
-		awk -v port="$DNSMASQ_PORT" -v owned=" ${inodes#* } " '
-			BEGIN { port=sprintf("%04X",port) }
-			$4 == "07" || $4 == "0A" {
-				if (substr($2, length($2)-3) != port || !index(owned, " " $10 " ")) next
-				if (FILENAME ~ /udp6?$/ && $4 == "07") udp[$2]=1
-				if (FILENAME ~ /tcp6?$/ && $4 == "0A" && ($2 in udp)) { ok=1; exit }
+		# Inspect only an unambiguous shared local default. Absence of a
+		# UDP listener is decisive, presence does not certify resolution.
+		if [ "${DNS_PID_HINT:-0}" = 1 ]; then
+			hint="frontend=$pid"
+			if [ "${PW_CONF_DIR%%,*}" != "/tmp/dnsmasq.$DNSMASQ_SECTION.d" ] ||
+			   { [ -n "$PW_SHARED" ] && [ -z "$PW_VIEW_PORT" ]; }; then
+				hint="$hint fresh"
+			fi
+		fi
+		if awk -v hint="$hint" -v port="$DNSMASQ_PORT" -v owned=" ${inodes#* } " \
+			-v family="${PW_VIEW_FAMILY:-11}" -v splitport="${PW_VIEW_PORT:-0}" -v lo="${inodes%% *}" '
+			BEGIN {
+				port=sprintf("%04X",port)
+				backend=(splitport == 0)
+				target=sprintf("%04X",splitport)
+				v6lo="000000000000000000000000" (lo=="0100007F" ? "01000000" : "00000001")
 			}
-			END { exit !ok }
-		' "$@" && return 0
+			$4 == "07" || $4 == "0A" {
+				p=substr($2, length($2)-3)
+				if (!backend && p == target && $4 == "07" && FILENAME ~ /udp6?$/) {
+					ip=substr($2, 1, length($2)-5)
+					v6=(FILENAME ~ /6$/)
+					# IPv6 wildcard sockets may also accept IPv4.
+					if (v6 ? (ip ~ /^0+$/ || (family != "10" && ip == v6lo)) :
+						 (family != "01" && (ip == lo || ip ~ /^0+$/))) {
+						backend=1
+						if (hint != "" && hint !~ / fresh$/)
+							hint=hint " " (v6 ? "6:" : "4:") $10
+					}
+				}
+				if (p == port && index(owned, " " $10 " ")) {
+					if (FILENAME ~ /udp6?$/ && $4 == "07") udp[$2]=1
+					if (FILENAME ~ /tcp6?$/ && $4 == "0A" && ($2 in udp)) ok=1
+				}
+				if (ok && backend) exit
+			}
+			END {
+				if (!ok || !backend) exit 1
+				if (hint != "") print hint
+			}
+		' "$@"; then
+			return 0
+		fi
 	done
 	return 1
 }
@@ -4939,7 +5054,7 @@ dnsmasq_integration_matches() (
 	fi
 	# Detect both a duplicate after an external restart and a missing default
 	# if PassWall removed its fragment but failed to restore dnsmasq.
-	local PW_CONF_DIR="" PW_SHARED=""
+	local PW_CONF_DIR="" PW_SHARED="" PW_VIEW_PORT="" PW_VIEW_FAMILY="" PW_EXTERNAL=0
 	passwall_shared_dns || [ "$?" = 1 ] || exit 3
 	# A successful UCI edit may outlive a failed restart without PassWall.
 	# Recheck the generated default until the outstanding repair is verified.
@@ -5150,8 +5265,8 @@ integration_status_locked() {
 	set -- "$PLUGIN_CONFIG" firewall
 	[ "$redirect_mode" != dnsmasq-upstream ] || set -- "$@" dhcp
 	for package in "$@"; do
-		uci -q export "$package" >/dev/null 2>&1 &&
-			uci_guard_no_delta "$package" || return 2
+		# changes loads the package too. A missing file is not a clean read.
+		uci_guard_no_delta "$package" required || return 2
 	done
 	current_mode="$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.redirect")" || return 2
 	[ "$current_mode" = "$redirect_mode" ] || return 2
@@ -5163,6 +5278,7 @@ integration_status_locked() {
 # 1 means not ready/mismatched, and 2 means unavailable/busy/invalid arguments.
 # This does not test a DNS query or inspect the firewall's live nftables rules.
 integration_status() (
+	local DNS_VIEW=1
 	open_integration_read_lock || exit 2
 	integration_status_locked "$@"
 )
@@ -5261,7 +5377,7 @@ install_check() (
 overview_status() {
 	local dns_port="${1:-}" redirect_mode="${2:-}" https_port="${3:-}" http_port="${4:-}"
 	local OFFICIAL_SOCKET_PIDS OFFICIAL_SOCKET_INODES OFFICIAL_LISTENERS OFFICIAL_LOOPBACK
-	local port integration=unknown https=0 http=0 status=0
+	local port integration=unknown https=0 http=0 status=0 DNS_VIEW=1 DNS_PID_HINT=1
 	local MEMORY_ACTIVE=0 OFFICIAL_SOCKET_SNAPSHOT_READY=0 ADGUARDHOME_LOG_SILENT=1
 	[ "$#" = 4 ] || return 2
 	case "$redirect_mode" in none|redirect|dnsmasq-upstream|unknown) ;; *) return 2 ;; esac
@@ -5278,7 +5394,9 @@ overview_status() {
 	     [ "$redirect_mode" != unknown ]; }; then
 		# An empty result is also this request's snapshot. Do not rescan for
 		# every protocol when the official core has stopped or disappeared.
-		official_socket_snapshot || true
+		if official_socket_snapshot && [ -n "${OFFICIAL_SOCKET_PIDS:-}" ]; then
+			printf 'writer=%s\n' "${OFFICIAL_SOCKET_PIDS##* }"
+		fi
 	fi
 	OFFICIAL_SOCKET_SNAPSHOT_READY=1
 	if [ "$dns_port" != 0 ] && [ "$redirect_mode" != unknown ]; then
@@ -5457,12 +5575,19 @@ official_core_pids() {
 }
 
 official_socket_snapshot() {
-	local supervisor result table
+	local supervisor result table pid stat
 	OFFICIAL_SOCKET_INODES=" "
 	OFFICIAL_LISTENERS=""
 	OFFICIAL_SOCKET_PIDS=""
 	supervisor="$(official_pid)" || return $?
 	official_core_pids "$supervisor" || return 1
+	# A stopped process still owns both sockets. Keep treating it as a live
+	# writer for storage safety, but do not forward DNS to it.
+	for pid in $OFFICIAL_SOCKET_PIDS; do
+		if IFS= read -r stat 2>/dev/null <"/proc/$pid/stat"; then
+			case "${stat##*) }" in [Tt]' '*) return 1 ;; esac
+		fi
+	done
 	# shellcheck disable=SC2086
 	result="$(socket_inodes $OFFICIAL_SOCKET_PIDS)" || return 1
 	case "$result" in "0100007F "*|"7F000001 "*) ;; *) return 1 ;; esac
@@ -5541,15 +5666,8 @@ official_owns_ipv4_reachable_socket() {
 
 dns_port_listening() {
 	local OFFICIAL_SOCKET_PIDS="${OFFICIAL_SOCKET_PIDS:-}" OFFICIAL_LISTENERS="${OFFICIAL_LISTENERS:-}"
-	local OFFICIAL_SOCKET_INODES OFFICIAL_LOOPBACK pid stat
+	local OFFICIAL_SOCKET_INODES OFFICIAL_LOOPBACK
 	[ "${OFFICIAL_SOCKET_SNAPSHOT_READY:-0}" = 1 ] || official_socket_snapshot || return 1
-	# A stopped process still owns both sockets. Keep treating it as a live
-	# writer for storage safety, but do not forward DNS to it.
-	for pid in $OFFICIAL_SOCKET_PIDS; do
-		if IFS= read -r stat 2>/dev/null <"/proc/$pid/stat"; then
-			case "${stat##*) }" in [Tt]' '*) return 1 ;; esac
-		fi
-	done
 	official_memory_data_mount_visible || return 1
 	if [ "$redirect_mode" = dnsmasq-upstream ]; then
 		# dnsmasq is configured with 127.0.0.1#port.  Require both UDP and

@@ -118,6 +118,16 @@ if [ "$ram" = 0 ]; then
 	echo 'ok - local stop preserved pending edits and restored DNS'
 fi
 
+# This file adds a conditional rule, not a second default. Keep it
+# through the shared-mode APK and external restart tests below.
+echo 'server=/conditional.example.org/127.0.0.3#53' >/tmp/conditional.servers
+uci set 'dhcp.@dnsmasq[0].serversfile=/tmp/conditional.servers'
+uci commit dhcp
+/etc/init.d/dnsmasq restart
+check_answer standalone.conditional.example.org 127.0.0.1 192.0.2.10 &&
+	check_answer standalone.other.example.org 127.0.0.1 192.0.2.9 &&
+	"$coordinator" install_check || fail 'Conditional servers file disrupted ordinary DNS'
+
 dir=$(sed -n 's/^conf-dir=//p' "$conf" | head -1)
 [ -d "$dir" ] || fail 'No dnsmasq conf-dir'
 mkdir -p "$rules"
@@ -220,6 +230,40 @@ check_core_loss() {
 "/etc/init.d/$app" start
 sleep 1
 check_route initial "$direct"
+check_answer shared.conditional.example.org 127.0.0.1 192.0.2.10 &&
+	"$coordinator" install_check || fail 'Conditional servers file disrupted split DNS'
+
+# Exercise the cached worker path, including the actual jailed child.
+expect_overview() {
+	local got n=4
+	while [ "$n" -gt 0 ]; do
+		got=$(ubus -t 5 -S call luci.adguardhome get_overview '{"poll":true}' | jsonfilter -e '@.status.dns_integration')
+		[ "$got" != "$1" ] || return 0
+		[ "$got" = unknown ] || break
+		n=$((n - 1))
+		ucode -e 'sleep(250)'
+	done
+	fail "Expected DNS status $1, got $got"
+}
+(
+	parent=$(dns_supervisor)
+	worker=
+	for p in $(pidof dnsmasq); do
+		[ "/proc/$p/exe" -ef /usr/sbin/dnsmasq ] || continue
+		if [ "$p" = "$parent" ] || [ "$(awk '{print $4}' "/proc/$p/stat")" = "$parent" ]; then
+			worker=$p
+			break
+		fi
+	done
+	[ -n "$worker" ] || fail 'No supervised DNS frontend'
+	trap 'kill -CONT "$worker" 2>/dev/null || :' EXIT
+	expect_overview ready
+	kill -STOP "$worker"
+	expect_overview pending
+	kill -CONT "$worker"
+	expect_overview ready
+)
+echo "ok - $app: paused dnsmasq invalidates the overview cache"
 
 # A force-apply deletes the old monitors while retaining the integration lock.
 # The discarded monitor must neither delay deletion nor change DNS on release.
@@ -382,19 +426,37 @@ done
 check_route resumed "$direct"
 "$coordinator" install_check || fail 'Health check after PassWall handoff'
 
-# Simulate an interrupted PassWall stop. The fragment is gone but the
-# still-running dnsmasq was never restarted to pick up the saved upstream.
+# Simulate an interrupted PassWall uninstall. Neither init script remains
+# and the running dnsmasq was never restarted to reload the saved upstream.
+uci delete 'dhcp.@dnsmasq[0].serversfile'
+uci commit dhcp
+"/etc/init.d/$app" restart
+check_route before-removal "$direct"
+if grep -q '^servers-file=' "$conf"; then fail 'Stale servers file'; fi
+exec 9>/var/lock/procd_dnsmasq.lock
+flock -x 9
+expect_overview ready
+front=$(dns_supervisor)
+core=$(core_pid)
+mv "/etc/init.d/$app" /tmp/uninstalled
 if grep -Fqx "server=$direct" "$conf"; then fail 'Expected hidden upstream before PassWall exit'; fi
 uci set "$app.@global[0].enabled=0"
 uci commit "$app"
 rm "$dir/dnsmasq-$app.conf" "$pw/var"
 uci del_list "dhcp.@dnsmasq[0].addnmount=$rules"
 uci commit dhcp
-"$coordinator" reconcile || fail 'Reconciliation after incomplete PassWall stop'
-grep -Fqx "server=$direct" "$conf" &&
+expect_overview pending
+if "$coordinator" reconcile 9>&-; then fail 'Ignored dnsmasq service lock after uninstall'; fi
+[ -n "$front" ] && [ "$front" = "$(dns_supervisor)" ] || fail 'Replaced locked frontend'
+exec 9>&-
+"$coordinator" reconcile || fail 'Reconciliation after incomplete PassWall uninstall'
+expect_overview ready
+[ "$front" != "$(dns_supervisor)" ] && [ "$core" = "$(core_pid)" ] &&
+	grep -Fqx "server=$direct" "$conf" &&
 	check_answer final.proxy.example.org 127.0.0.1 192.0.2.9 ||
 	fail 'Ordinary upstream did not recover without PassWall'
 "$coordinator" install_check || fail 'Health check without PassWall'
+mv /tmp/uninstalled "/etc/init.d/$app"
 echo 'ok - normal DNS service restored after PassWall removal'
 
 # Redirect mode uses a separate listener. Send queries directly to it so

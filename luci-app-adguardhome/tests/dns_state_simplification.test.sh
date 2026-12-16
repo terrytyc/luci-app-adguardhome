@@ -65,6 +65,7 @@ config_load() {
 config_get() {
 	local actual
 	case "$config_context:$2:$3" in
+		dhcp:cfg01411c:confdir) actual="$test_tmp" ;;
 		dhcp:cfg01411c:port) actual="${TEST_FRONTEND_PORT:-}" ;;
 		dhcp:cfg01411c:disabled) actual="${TEST_FRONTEND_DISABLED:-}" ;;
 		dhcp:cfg01411c:luci_adguardhome_owner) actual="${TEST_OWNER:-}" ;;
@@ -148,6 +149,7 @@ uci() {
 		delete:dhcp.cfg01411c.luci_adguardhome_owner) unset TEST_OWNER ;;
 		export:*) [ "$*" != "${TEST_UNREADABLE_PACKAGE:-}" ]; return ;;
 		changes:*)
+			[ "$*" != "${TEST_UNREADABLE_PACKAGE:-}" ] || return 1
 			[ "$*" != "${TEST_PENDING_PACKAGE:-}" ] || printf 'pending edit\n'
 			return 0
 			;;
@@ -578,6 +580,11 @@ run_locked() { printf 'unexpected-lock\n' >>"$uci_log"; return 1; }
 wait_for_core_ready() { printf 'unexpected-wait\n' >>"$uci_log"; return 1; }
 dns_port_listening() { printf 'probe\n' >>"$uci_log"; [ "${TEST_LISTENING:-1}" = 1 ]; }
 dnsmasq_frontend_listening() { [ "${TEST_FRONTEND_READY:-1}" = 1 ]; }
+# Use the real generated-file reader without consulting host services.
+for fn in passwall_shared_dns dnsmasq_generated_matches; do
+	eval "$(function_body "$init_file" "$fn" | sed 's|/var/etc/dnsmasq.conf|$test_tmp/dnsmasq.conf|g; s|/etc/init.d/passwall|$test_tmp/passwall|g')"
+done
+generated="$test_tmp/dnsmasq.conf.cfg01411c"
 expect_status() {
 	local expected="$1" rc=0
 	shift
@@ -592,7 +599,34 @@ TEST_FIREWALL_RECORDED=1 expect_status 1 53335 none
 TEST_MANAGED_PORT=53335
 expect_status 1 53335 none
 TEST_MODE=dnsmasq-upstream TEST_SERVERS='127.0.0.1#53335'
+expect_status 1 53335 dnsmasq-upstream
+printf 'conf-dir=%s\n' "$test_tmp" >"$generated"
+expect_status 1 53335 dnsmasq-upstream
+# A separate servers file can carry only conditional routes. Its mere
+# presence neither proves a second default nor permits a blind restart.
+printf 'servers-file=%s/dynamic\n' "$test_tmp" >>"$generated"
+printf 'server=/test.example.org/127.0.0.2#53\n' >"$test_tmp/dynamic"
+(
+	DNSMASQ_SECTION=cfg01411c PW_CONF_DIR="$test_tmp" PW_SHARED=
+	rc=0
+	dnsmasq_generated_matches 53335 || rc=$?
+	[ "$rc" = 2 ]
+)
+printf 'server=127.0.0.1#53335\n' >>"$generated"
 expect_status 0 53335 dnsmasq-upstream
+cp "$generated" "$test_tmp/saved"
+for foreign in '127.0.0.1#53335' '127.0.0.1#5353' '/#/127.0.0.1' '/lan/*/127.0.0.1' '/.../127.0.0.1'; do
+	printf 'server=%s\n' "$foreign" >>"$generated"
+	expect_status 1 53335 dnsmasq-upstream
+	cp "$test_tmp/saved" "$generated"
+done
+for suffix in '' ',*.conf,.bak' ',*.txt,*.conf' ',*,.bak' ',dnsmasq-passwall.conf'; do
+	dnsmasq_includes_fragment "/tmp/dns$suffix" dnsmasq-passwall.conf || exit 1
+done
+for suffix in ',*.ini' ',.conf' ',*.conf,.conf' ',.conf,*.conf' ',*dnsmasq-passwall.conf'; do
+	if dnsmasq_includes_fragment "/tmp/dns$suffix" dnsmasq-passwall.conf; then exit 1; fi
+done
+if dnsmasq_includes_fragment 'relative,*.conf' dnsmasq-passwall.conf; then exit 1; fi
 TEST_FRONTEND_READY=0 expect_status 1 53335 dnsmasq-upstream
 TEST_FRONTEND_READY=0 dnsmasq_integration_matches
 TEST_PENDING_PACKAGE=dhcp expect_status 2 53335 dnsmasq-upstream

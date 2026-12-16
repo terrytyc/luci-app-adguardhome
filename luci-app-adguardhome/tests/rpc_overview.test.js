@@ -17,7 +17,7 @@ const functions = [
 	'version_reply', 'private_version_file', 'load_version_record', 'store_version_record', 'querylog_monitor_fresh', 'monitors_available',
 	'configured_boolean', 'configuration_state', 'service_snapshot', 'service_lookup', 'service_status',
 	'same_inode', 'read_yaml', 'credentials_info', 'credential_content', 'update_credentials', 'reset_yaml',
-	'requested_log_lines', 'requested_log_source', 'log_result', 'bounded_reader', 'overview_key', 'overview_cached',
+	'requested_log_lines', 'requested_log_source', 'log_result', 'bounded_reader', 'overview_key', 'split_socket_alive', 'overview_cached',
 	'yaml_scalar', 'yaml_config_values', 'yaml_section_value',
 	'valid_port', 'yaml_bool', 'valid_dns_name', 'http_port', 'yaml_material_value',
 	'tls_material_complete', 'config_info', 'probe_overview', 'overview_generation', 'overview_info', 'worker_read', 'log_task', 'deferred_read',
@@ -64,7 +64,7 @@ const sandbox = {
 	VERSION_CACHE_FILE: '/var/run/luci-app-adguardhome-version/core',
 	MEMORY_WORK_DIRECTORY: '/tmp/luci-app-adguardhome-memory/work',
 	active_reads: {}, MAX_READ_WAITERS: 16, overview_cache: null,
-	index: (value, text) => value.indexOf(text),
+	index: (value, text) => value.indexOf(text), rindex: (value, text) => value.lastIndexOf(text),
 	read_logs: () => {}, slice: (list, ...args) => list.slice(...args), join: (separator, arr) => arr.join(separator),
 	CONFIG_NAME: 'adguardhome', CONFIG_SECTION: 'config', LUCI_SECTION: 'luci',
 	CONFIG_FILENAME: 'AdGuardHome.yaml', SERVICE_NAME: 'adguardhome',
@@ -81,7 +81,7 @@ const sandbox = {
 		: pathname === '/usr/share/luci-app-adguardhome/version' ? '3.0.0-r6\n'
 		: pathname === '/proc/uptime' ? '150.5' : pathname.endsWith('/querylog-tick') ? '140' : null,
 	type: value => value == null ? 'null' : Array.isArray(value) ? 'array' : Number.isInteger(value) ? 'int' : typeof value,
-	push: (values, value) => values.push(value), shift: values => values.shift(),
+	keys: Object.keys, push: (values, ...items) => values.push(...items), shift: values => values.shift(),
 	lc: value => value.toLowerCase(),
 	// Native global match() returns a list of capture arrays.
 	match: (value, expression) => expression.global ? Array.from(value.matchAll(expression)) : value.match(expression),
@@ -666,7 +666,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	Object.assign(sandbox, {
 		readfile: file => file === '/proc/uptime' ? String(stamp) + '.33 111.00' :
 			file.endsWith('/querylog-tick') ? String(stamp - tickAge) : saved.readfile(file),
-		values: Object.values, clock: () => [ stamp, 0 ], sprintf: (_fmt, data) => JSON.stringify(data),
+		values: Object.values, time: () => stamp, clock: () => [ stamp, 0 ], sprintf: (_fmt, data) => JSON.stringify(data),
 		connect: () => ({ call: (obj, method, args) => args.name === 'AdGuardHome' ? services : ({ dnsmasq: { instances: { instance: { running: true, pid: frontend } } } }),
 			disconnect() {} }),
 		lstat: file => file === lock ? metadata() : markers[file] || saved.lstat(file),
@@ -682,6 +682,72 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 		sandbox.overview_cache = result._poll;
 		return result.status;
 	}
+	// procd can keep the same jail PID after a worker pauses. A healthy
+	// warm read must still validate the actual writer and resolver owners.
+	const readProbe = sandbox.readfile, openProbe = sandbox.open;
+	let stopped = '', socket = '4029', reads = 0, chunks;
+	sandbox.readfile = file => /^\/proc\/(140|141)\/stat$/.test(file)
+		? '140 (fixture) ' + (file === stopped ? 'T' : 'S') + ' 1' : readProbe(file);
+	sandbox.open = (file, flags) => {
+		if (file !== '/proc/net/udp6')
+			return openProbe(file, flags);
+		let row = 0;
+		return {
+			read(mode) {
+				assert.equal(mode, 16384);
+				reads++;
+				if (chunks) return chunks[row++];
+				return row++ ? null : '1: ::1:37F0 0 07 0 0 0 0 0 ' + socket + ' 0\n';
+			},
+			close() {},
+		};
+	};
+	fixture.probeOutput = 'writer=140\nfrontend=141 6:4029\nintegration=ready\nhttps=0\nhttp=1\n';
+	overview(1, false);
+	overview(0);
+	assert.equal(reads, 1);
+	// A match must be a full, unconnected UDP row, even over read boundaries.
+	const row = '1: ::1:37F0 0 07 0 0 0 0 0 4029 0\n';
+	for (let cut = 1; cut < row.length; cut++) {
+		chunks = [ row.slice(0, cut), row.slice(cut) ];
+		overview(0);
+	}
+	for (const bad of [ row.slice(0, -1), row.replace('07', '01'), row.replace('4029 0', '0 4029 0') ]) {
+		chunks = [ bad ];
+		overview(1);
+	}
+	reads = 0;
+	chunks = [ ...Array(64).fill('other\n'), row ];
+	overview(1);
+	assert.equal(reads, 64);
+	chunks = null;
+	for (stopped of [ '/proc/140/stat', '/proc/141/stat' ])
+		overview(1);
+	stopped = '';
+	socket = '40291';
+	overview(1);
+	socket = '4029';
+	for (const file of [ '/tmp/etc/passwall/var', '/tmp/etc/passwall2/var',
+		'/tmp/etc/passwall/acl/default/dnsmasq.d', '/tmp/etc/passwall2/acl/acl_default_dnsmasq.d',
+		'/tmp/dnsmasq.instance.d/dnsmasq-passwall.conf', '/var/etc/dnsmasq.conf.instance' ]) {
+		markers[file] = metadata();
+		overview(1);
+		delete markers[file];
+		overview(1);
+	}
+	markers['/var/etc/dnsmasq.conf.instance'] = { ...metadata(), ctime: stamp };
+	overview(1);
+	overview(1);
+	stamp++;
+	overview(1);
+	overview(0);
+	delete markers['/var/etc/dnsmasq.conf.instance'];
+	fixture.probeOutput = 'writer=140\nfrontend=141 fresh\nintegration=ready\nhttps=0\nhttp=1\n';
+	assert.equal(overview(1, false).dns_integration, 'ready');
+	assert.equal(sandbox.overview_cache, undefined);
+	sandbox.readfile = readProbe;
+	sandbox.open = openProbe;
+	fixture.probeOutput = null;
 	overview(1, false);
 	stamp += 10;
 	const parse = sandbox.config_info;
