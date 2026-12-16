@@ -463,6 +463,9 @@ if [ "$ram" = 0 ]; then
 	check_answer after.conditional.example.org 127.0.0.1 192.0.2.10 || fail 'Lost conditional rule'
 	# A custom default can have a familiar filename with no shared instance.
 	# Flag the conflict in the overview without blocking stop or upgrade.
+	# Leave the init script installed but disabled. Its presence must
+	# not turn a hand-written forwarder into an active shared instance.
+	cp -p /tmp/uninstalled "/etc/init.d/$app"
 	frag="$dir/dnsmasq-$app.conf"
 	printf 'server=127.0.0.3#53\nno-resolv\n' >"$frag"
 	saved=$(sha256sum "$frag")

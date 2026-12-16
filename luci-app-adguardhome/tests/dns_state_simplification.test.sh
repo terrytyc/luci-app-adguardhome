@@ -345,7 +345,8 @@ TEST_MANAGED_PORT=53335
 TEST_NORESOLV=1
 dns_port=53335
 for generic in '9.9.9.9' '/#/9.9.9.9' '/*/9.9.9.9' '/./9.9.9.9' \
-	'/.../9.9.9.9' '/example.test/#/9.9.9.9' \
+	'/.../9.9.9.9' '/example.test/#/9.9.9.9' '/*./9.9.9.9' '/example.test/*./foo/9.9.9.9' \
+	'/"#"/9.9.9.9' '/foo/"*"/9.9.9.9' '/"."/9.9.9.9' '/\*/9.9.9.9' \
 	'/example.test/*/other.test/9.9.9.9' '/example.test/.../9.9.9.9'; do
 	TEST_SERVERS="/example.test/192.0.2.53
 ${generic}"
@@ -616,7 +617,14 @@ printf 'server=/test.example.org/127.0.0.2#53\n' >"$test_tmp/dynamic"
 	rc=0
 	dnsmasq_generated_matches 53335 || rc=$?
 	[ "$rc" = 1 ]
-	for other in 'server=/#/127.0.0.1' 'server=192.0.2.1' 'server=/lan/*/192.0.2.1' 'conf-file=/other'; do
+	printf '%s\n' '# local zones' 'server=//192.0.2.1' 'server=/*.example.org/lan/::1#53' \
+		'server=/test.example.org/#' 'server=/internal/' >"$test_tmp/dynamic"
+	rc=0
+	dnsmasq_generated_matches 53335 || rc=$?
+	[ "$rc" = 1 ]
+	for other in 'server=/#/127.0.0.1' 'server=192.0.2.1' 'server=/lan/*/192.0.2.1' 'conf-file=/other' \
+		'server=/*./192.0.2.1' 'server=/lan/*./test/::1' 'server=/"#"/::1' 'server=/lan/"*"/::1' \
+		'server=/\*/192.0.2.1' 'server=/"."/192.0.2.1'; do
 		printf '%s\n' "$other" >"$test_tmp/dynamic"
 		rc=0
 		dnsmasq_generated_matches 53335 || rc=$?
@@ -627,7 +635,8 @@ printf 'server=/test.example.org/127.0.0.2#53\n' >"$test_tmp/dynamic"
 printf 'server=127.0.0.1#53335\n' >>"$generated"
 expect_status 0 53335 dnsmasq-upstream
 cp "$generated" "$test_tmp/saved"
-for foreign in '127.0.0.1#53335' '127.0.0.1#5353' '/#/127.0.0.1' '/lan/*/127.0.0.1' '/.../127.0.0.1'; do
+for foreign in '127.0.0.1#53335' '127.0.0.1#5353' '/#/127.0.0.1' '/lan/*/127.0.0.1' '/.../127.0.0.1' \
+	'/*./127.0.0.1' '/lan/*./test/::1' '/"#"/::1' '/lan/"*"/::1' '/\*/127.0.0.1'; do
 	printf 'server=%s\n' "$foreign" >>"$generated"
 	expect_status 1 53335 dnsmasq-upstream
 	cp "$test_tmp/saved" "$generated"

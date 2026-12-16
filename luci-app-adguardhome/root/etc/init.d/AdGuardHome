@@ -4141,28 +4141,25 @@ passwall_shared_dns() {
 					esac ;;
 			esac
 		done <"$fragment"
-		# A stale included fragment can select a second default or point
-		# at a missing directory. Do not restart into either condition.
+		# Never reload into a dangling include. A conditional-only fragment
+		# does not replace the default, even if it suppresses resolv.conf.
 		[ "$rules" != 1 ] || [ -d "/tmp/etc/$pw/acl/$path" ] || return 2
-		if [ -n "${1:-}" ] && [ "$server$exclusive" = 01 ]; then
-			log_error "$fragment contains no-resolv without a default server; check DNS after withdrawal"
+		if [ "$server" = 0 ]; then
+			if [ -n "${1:-}" ] && [ "$exclusive" = 1 ]; then
+				log_error "$fragment contains no-resolv without a default server; check DNS after withdrawal"
+			fi
+			continue
 		fi
-		# A user can place an independent default in this directory.
-		# Never infer ownership from its name or block their service
-		# operations. Neither report exclusive routing nor repair it.
-		if [ "$rules$server" = 01 ] &&
-		   { [ "$exclusive" = 0 ] || [ ! -x "/etc/init.d/$pw" ]; }; then
+		if [ "$rules" = 1 ]; then
+			[ "$exclusive$catchall" = 10 ] && [ -x "/etc/init.d/$pw" ] || return 2
+		elif [ "$pw" != passwall ] || [ "$exclusive" != 1 ] ||
+		     [ ! -x /etc/init.d/passwall ] || ! passwall_local_split "$fragment"; then
+			# A filename or an installed but idle service does not prove
+			# ownership. Allow explicit withdrawal and leave the file alone.
 			[ "${DNS_VIEW:-0}" != 1 ] || return 2
 			PW_EXTERNAL=1
 			continue
 		fi
-		[ "$catchall" = 0 ] || return 2
-		[ "$server" = 0 ] || [ -x "/etc/init.d/$pw" ] || return 2
-		case "$rules$server$exclusive:$pw" in
-			111:*) ;;
-			011:passwall) passwall_local_split "$fragment" || return 2 ;;
-			*) [ "$server" = 0 ] && continue; return 2 ;;
-		esac
 		[ -z "$PW_SHARED" ] || return 2
 		PW_SHARED="$pw"
 		if [ "${DNS_VIEW:-0}" = 1 ] && is_valid_port "$port"; then
@@ -4187,7 +4184,7 @@ dnsmasq_generated_matches() {
 		-v dynamic="$dynamic" -v server="server=127.0.0.1#$1" '
 		$0 == "conf-dir=" dir { included=1 }
 		$0 == server { present++; next }
-		/^server=/ && (substr($0,8,1) != "/" || /\/([#*]|[.]+)\//) { other=1 }
+		/^server=/ && (substr($0,8,1) != "/" || /["\\]/ || /\/(#|[*][.]?|[.]+)\//) { other=1 }
 		/^servers-file=/ && shared == "" {
 			if (dynamic == "" || $0 != "servers-file=" dynamic || extra) external=1
 			extra=1
@@ -4214,7 +4211,7 @@ dnsmasq_generated_matches() {
 	EOF
 	[ "$size" -le 524288 ] 2>/dev/null && awk '
 		/^[[:space:]]*(#|$)/ { next }
-		!/^server=\/.*\// || /\/([#*]|[.]+)\// { exit 1 }
+		!/^server=\/([A-Za-z0-9_.*-]*\/)+[^\/"\\[:space:]]*$/ || /\/([*][.]?|[.]+)\// { exit 1 }
 	' "$dynamic" || return 2
 	return 1
 }
@@ -4477,8 +4474,8 @@ load_dnsmasq_section() {
 	DNSMASQ_UCI="dhcp.${DNSMASQ_SECTION}"
 }
 
-# Check every domain: dnsmasq treats #, bare * and all-dot domains as catch-all.
-# An empty domain (//) still means unqualified names only.
+# A single #, *, *. or all-dot selector makes the list match every name.
+# Leave quoted or escaped selectors to dnsmasq. An empty one is not global.
 is_conditional_dnsmasq_server() {
 	local remaining="${1#/}" domain
 	case "$1" in
@@ -4489,7 +4486,7 @@ is_conditional_dnsmasq_server() {
 		domain="${remaining%%/*}"
 		remaining="${remaining#*/}"
 		case "$domain" in
-			'#'|'*') return 1 ;;
+			'#'|'*'|'*.'|*'"'*|*\\*) return 1 ;;
 			''|*[!.]*) ;;
 			*) return 1 ;;
 		esac
