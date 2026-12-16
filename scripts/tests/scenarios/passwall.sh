@@ -76,7 +76,13 @@ exec 9>"/var/lock/${0##*/}.lock"
 echo "$1" >>/tmp/pw.calls
 pw=/tmp/etc/${0##*/}
 saved=$(uci -q get 'dhcp.@dnsmasq[0].server' || :)
-dns=${saved:-$(awk '/^nameserver / {print $2 "#53"; exit}' /tmp/resolv.conf.d/resolv.conf.auto)}
+dns=
+for entry in $saved; do
+	case "$entry" in */*) continue ;; esac
+	dns="$entry"
+	break
+done
+dns=${dns:-$(awk '/^nameserver / {print $2 "#53"; exit}' /tmp/resolv.conf.d/resolv.conf.auto)}
 [ -n "$dns" ] || exit 1
 echo "server=/direct.example.org/$dns" >/tmp/direct.conf
 kill -HUP "$(cat /tmp/xray.pid)"
@@ -490,4 +496,16 @@ uci commit dhcp
 run_changed_default
 [ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] &&
 	grep -Fq '127.0.0.1#53334' "$pw/var" || fail 'Reloaded with an empty automatic address'
+# A lone space after a domain-only entry leaves PassWall with no
+# default, but PassWall2 would generate a bare port without an address.
+uci delete 'dhcp.@dnsmasq[0].server'
+uci add_list 'dhcp.@dnsmasq[0].server=/lan/127.0.0.2#53 '
+uci commit dhcp
+run_changed_default
+if [ "$app" = passwall ]; then
+	[ "$(wc -l </tmp/pw.calls)" = "$((calls + 2))" ] &&
+		grep -Fq "$isp" "$pw/var" || fail 'Skipped valid automatic fallback'
+else
+	[ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'Accepted a bare port'
+fi
 echo "ok - $app respects a changed DHCP default even with a matching owner"

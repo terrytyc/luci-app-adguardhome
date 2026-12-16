@@ -109,10 +109,17 @@ config_allows_refresh() {
 		// Both apps use the first server without a domain selector.
 		// A DHCP edit can change that server without clearing our marker.
 		function first_server(servers) {
-			for (let item in type(servers) == "array" ? servers : [servers])
-				for (let server in split(item, " "))
-					if (index(server, "/") < 0)
-						return server;
+			let blank = false;
+			for (let item in type(servers) == "array" ? servers : [servers]) {
+				for (let server in split(item, " ")) {
+					if (index(server, "/") >= 0) continue;
+					if (blank) return "";
+					if (length(server) || app == "passwall2") return server;
+					// PassWall treats a lone empty field as no default.
+					// PassWall2 appends #53 even to an empty address.
+					blank = true;
+				}
+			}
 			return null;
 		}
 		let first = first_server(u.get("dhcp", "@dnsmasq[0]", "server") ?? []);
