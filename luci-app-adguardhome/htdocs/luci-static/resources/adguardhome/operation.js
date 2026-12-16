@@ -11,6 +11,7 @@ const JOB_POLL_LIMIT = 180;
 
 return baseclass.extend({
 	_timer: null,
+	_feedback: null,
 	_modalContent: null,
 	_generation: 0,
 	_scopeGeneration: 0,
@@ -20,7 +21,7 @@ return baseclass.extend({
 	_bfcacheReloading: false,
 
 	stylesheet() {
-		return L.resource('adguardhome/style.css') + '?v=2a0ac0a4dbba';
+		return L.resource('adguardhome/style.css') + '?v=8205459ccb22';
 	},
 
 	_installPageShowGuard() {
@@ -158,16 +159,18 @@ return baseclass.extend({
 		}
 	},
 
-	async waitForJob(statusFn, token, scope, messages, makeError = message => new Error(message), initialDelay = 0) {
+	async waitForJob(statusFn, token, scope, messages, makeError = message => new Error(message), earlyDelays = []) {
 		let consecutiveErrors = 0;
 		let lastError = null;
 
-		// Split the first interval only. Hidden tabs can throttle short timers.
-		const delay = initialDelay && !document.hidden ? initialDelay : 0;
-		if (delay)
-			await new Promise(resolve => window.setTimeout(resolve, delay));
+		// Only short, visible operations need faster reads. Keep the full
+		// normal retry allowance for slow devices and back off on errors.
+		const delays = document.hidden ? [] : earlyDelays;
+		let delayBudget = JOB_POLL_INTERVAL * JOB_POLL_LIMIT - (delays[0] || 0);
+		if (delays.length)
+			await new Promise(resolve => window.setTimeout(resolve, delays[0]));
 
-		for (let attempt = 0; attempt < JOB_POLL_LIMIT; attempt++) {
+		for (let attempt = 0; delayBudget > 0; attempt++) {
 			let result = null;
 			try {
 				result = await this.requestActive(() => statusFn(token), scope);
@@ -197,7 +200,9 @@ return baseclass.extend({
 				throw makeError(messages.unknown);
 			}
 
-			const interval = attempt === 0 ? JOB_POLL_INTERVAL - delay : JOB_POLL_INTERVAL;
+			const next = !lastError && !document.hidden && delays[attempt + 1];
+			const interval = Math.min(delayBudget, next || JOB_POLL_INTERVAL);
+			delayBudget -= interval;
 			await new Promise(resolve => window.setTimeout(resolve, interval));
 		}
 
@@ -207,6 +212,10 @@ return baseclass.extend({
 	},
 
 	_clearTimer() {
+		if (this._feedback) {
+			this._feedback.textContent = '';
+			this._feedback = null;
+		}
 		if (this._timer != null) {
 			window.clearTimeout(this._timer);
 			this._timer = null;
@@ -260,18 +269,21 @@ return baseclass.extend({
 		return ticket;
 	},
 
-	success(message, ticket) {
+	success(message, ticket, feedback) {
 		if (!this._ticketActive(ticket))
 			return;
 		this._clearTimer();
 		const generation = ++this._generation;
 		if (!this.isPageActive())
 			return;
-		this._show(
-			'notice',
-			String(message ?? _('Configuration changes applied.')),
-			false,
-		);
+		const text = String(message ?? _('Configuration changes applied.'));
+		if (feedback?.isConnected) {
+			this._hide();
+			this._feedback = feedback;
+			feedback.textContent = text;
+		} else {
+			this._show('notice', text, false);
+		}
 
 		const configured = Number(L.env?.apply_display);
 		const seconds = Number.isFinite(configured) && configured > 0
@@ -280,6 +292,7 @@ return baseclass.extend({
 		this._timer = window.setTimeout(() => {
 			if (generation === this._generation) {
 				this._timer = null;
+				this._clearTimer();
 				this._hide();
 			}
 		}, seconds * 1000);

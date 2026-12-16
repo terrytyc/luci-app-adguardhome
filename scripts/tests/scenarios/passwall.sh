@@ -464,7 +464,7 @@ uci commit dhcp
 sed -i 's/127\.0\.0\.1#53335/127.0.0.1#53334/g' "$pw/var"
 run_changed_default() (
 	set +e
-	set -- 53334 53335
+	set -- "${1-53334}" "${2-53335}"
 	sleep() { :; }
 	. "$worker"
 )
@@ -506,3 +506,91 @@ else
 	[ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'Accepted a bare port'
 fi
 echo "ok - $app respects a changed DHCP default even with a matching owner"
+
+# The monitors are gone. Exercise the installed worker against the other
+# native default-instance cache layouts with the existing restart recorder.
+check_handoff() {
+	local count
+	uci commit "$app"
+	cp /tmp/pw.prior "$pw/var"
+	count=$(wc -l </tmp/pw.calls)
+	run_changed_default "${3-}" "${4-53335}"
+	[ "$(wc -l </tmp/pw.calls)" = "$((count + $1))" ] || fail "Unexpected restart count for $2"
+}
+uci delete 'dhcp.@dnsmasq[0].server'
+uci add_list "dhcp.@dnsmasq[0].server=$direct"
+uci commit dhcp
+uci set "$app.@global[0].direct_dns=192.0.2.100:5353"
+if [ "$app" = passwall ]; then
+	printf "ENABLED_DEFAULT_ACL='1'\nLOCAL_DNS='192.0.2.53#53'\n" >/tmp/pw.prior
+	uci set 'passwall.@global[0].dns_shunt=chinadns-ng'
+	check_handoff 1 china-auto
+	uci set 'passwall.@global[0].direct_dns_mode=tcp'
+	check_handoff 0 china-pinned
+	uci set 'passwall.@global[0].dns_shunt=smartdns'
+	mkdir -p "$pw/bin"
+	ln -s /bin/true "$pw/bin/smartdns"
+	check_handoff 1 smart-auto
+	uci add_list 'passwall.@global[0].smartdns_direct_dns=192.0.2.99:53'
+	check_handoff 0 smart-pinned
+	rm "$pw/bin/smartdns"
+	if ! command -v smartdns >/dev/null; then
+		uci delete 'passwall.@global[0].direct_dns_mode'
+		check_handoff 1 smart-missing-auto
+		uci set 'passwall.@global[0].direct_dns_mode=tcp'
+		check_handoff 0 smart-missing-pinned
+	fi
+
+	# These shared fragments have no conf-dir. Check the listener and
+	# ownership, including the caller's open descriptors on both paths.
+	(
+		set +u
+		. /lib/functions.sh
+		. "$coordinator"
+		DNSMASQ_SECTION=split
+		mkdir /tmp/dnsmasq.split.d
+		fragment=/tmp/dnsmasq.split.d/dnsmasq-passwall.conf
+		printf "GLOBAL_DNSMASQ_CONF='%s'\n" "$fragment" >>"$pw/var"
+		for helper in chinadns_ng smartdns; do
+			listener="$pw/acl/default/$helper.conf"
+			case "$helper" in
+				chinadns_ng) port=1153; printf 'bind-addr ::\nbind-port 1153\n' >"$listener" ;;
+				smartdns) port=11400; printf 'bind [::]:11400@lo\nbind-tcp [::]:11400@lo\n' >"$listener" ;;
+			esac
+			printf 'server=127.0.0.1#%s\nserver=::1#%s\nall-servers\nno-poll\nno-resolv\n' "$port" "$port" >"$fragment"
+			{
+				passwall_shared_dns && [ "$PW_SHARED" = passwall ] || fail "Missed shared $helper"
+				if [ "$helper" = chinadns_ng ]; then
+					sed -i '1i verbose' "$listener"
+					passwall_shared_dns || fail 'Missed shared ChinaDNS-NG with logging'
+				fi
+				sed -i "s/#$port/#12345/g" "$fragment"
+				if passwall_shared_dns; then fail "Accepted unrelated $helper port"; fi
+				IFS= read -r line && [ "$line" = "server=127.0.0.1#$port" ] &&
+					[ "$pw/var" -ef /proc/self/fd/5 ] || fail "Lost caller descriptors for $helper"
+			} <"$fragment" 5<"$pw/var"
+			rm "$listener"
+		done
+	)
+else
+	# TCP pins Xray. The generated node-only file uses every automatic
+	# server, while DIRECT_DNS holds only the first one, without an added #53.
+	printf 'ENABLED_DEFAULT_ACL="1"\nDIRECT_DNS="192.0.2.53"\nDEFAULT_DNS="192.0.2.53,192.0.2.54"\n' >/tmp/pw.prior
+	nodes="$rules/001-server.conf"
+	uci set 'passwall2.@global[0].direct_dns_protocol=tcp'
+	check_handoff 0 tcp-no-nodes
+	echo 'server=/.node.example.org/192.0.2.53#5353' >"$nodes"
+	check_handoff 0 tcp-different-target
+	printf 'server=/.node.example.org/%s\n' 192.0.2.53 192.0.2.54 >"$nodes"
+	check_handoff 1 tcp-auto-nodes
+	uci set 'passwall2.@global[0].direct_dns_protocol=udp'
+	check_handoff 0 udp-pinned
+	uci set 'passwall2.@global[0].direct_dns_protocol=tcp'
+	uci delete 'dhcp.@dnsmasq[0].server'
+	uci delete 'dhcp.@dnsmasq[0].luci_adguardhome_owner'
+	uci commit dhcp
+	printf 'ENABLED_DEFAULT_ACL="1"\nDIRECT_DNS="%s"\n' "$direct" >/tmp/pw.prior
+	echo "server=/.node.example.org/$direct" >"$nodes"
+	check_handoff 1 tcp-nodes-withdrawal 53335 ''
+fi
+echo "ok - $app refreshes only the default branches using automatic DNS"

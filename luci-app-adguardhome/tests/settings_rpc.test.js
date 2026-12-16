@@ -69,6 +69,8 @@ function cursor() {
 				'adguardhome.config.config_file': fixture.configFile,
 				'adguardhome.config.work_dir': fixture.workDir,
 				'adguardhome.config.verbose': fixture.verbose,
+				'adguardhome.config.jail_mount': fixture.mountsRO,
+				'adguardhome.luci.managed_jail_mount': fixture.managedRO,
 				'adguardhome.luci.redirect': fixture.redirect,
 				'adguardhome.luci.run_from_memory': fixture.runFromMemory,
 				'adguardhome.luci.memory_writeback_interval': fixture.interval,
@@ -79,7 +81,10 @@ function cursor() {
 }
 
 const sandbox = {
+	index: (list, item) => list.indexOf(item),
 	type(value) {
+		if (Array.isArray(value))
+			return 'array';
 		if (typeof value === 'boolean')
 			return 'bool';
 		if (Number.isInteger(value))
@@ -135,6 +140,15 @@ assert.equal(snapshot.redirect, fixture.redirect);
 assert.equal(snapshot.run_from_memory, false);
 assert.equal(snapshot.memory_writeback_interval, 60);
 assert.match(snapshot.revision, /^[0-9a-f]{64}$/);
+fixture.mountsRO = [ '/mnt/other/data', fixture.workDir + '/data' ];
+assert.equal(sandbox.api.settings_snapshot().readonly_data, undefined);
+assert.equal(sandbox.api.settings_snapshot(fixture.workDir).readonly_data, true);
+assert.equal(sandbox.api.settings_snapshot('/mnt/different').readonly_data, false);
+fixture.managedRO = [ fixture.workDir + '/data' ];
+assert.equal(sandbox.api.settings_snapshot(fixture.workDir).readonly_data, false);
+assert.equal(sandbox.api.settings_snapshot('/mnt/other').readonly_data, true);
+delete fixture.mountsRO;
+delete fixture.managedRO;
 fixture.configFile = '/etc/AdGuardHome/other.yaml';
 assert.equal(sandbox.api.settings_snapshot(), null,
 	'a hand-edited official config_file inconsistent with work_dir must fail closed');

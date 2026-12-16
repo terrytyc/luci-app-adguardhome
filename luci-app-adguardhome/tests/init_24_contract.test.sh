@@ -115,6 +115,7 @@ settings_values_body="$(function_body "$init_file" settings_values_revision)"
 
 	: >"$states"
 	settings_update_locked() { return 2; }
+	read_settings() { return 1; }
 	if settings_update_job_locked 1 "$work_dir" 0 dnsmasq-upstream 1 60 \
 	   "$expected_hash" "$token" "$candidate_hash"; then
 		exit 1

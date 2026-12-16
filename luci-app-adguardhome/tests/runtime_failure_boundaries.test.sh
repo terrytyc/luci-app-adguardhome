@@ -14,7 +14,7 @@ dnsmasq_clear_body="$(function_body "$init_file" clear_managed_dnsmasq_upstream)
 passwall_dns_idle() { :; }
 dnsmasq_withdraw_policy() { DNSMASQ_RELOAD=reload; }
 wait_for_dnsmasq_frontend() { :; }
-for dns_action in write_dnsmasq_marker write_dnsmasq_upstream delete_dnsmasq_marker restore_dnsmasq_config; do
+for dns_action in withdraw_dnsmasq_config write_dnsmasq_marker write_dnsmasq_upstream delete_dnsmasq_marker restore_dnsmasq_config; do
 	eval "$(function_body "$init_file" "$dns_action")"
 done
 dnsmasq_set_body="$(function_body "$init_file" set_dnsmasq_upstream)"
@@ -115,7 +115,7 @@ done
 # that was previously running and remains enabled. Ordinary resume keeps its
 # earlier no-op cases, including a core that is already running.
 (
-	for name in record_ready_core_runtime resume_core_and_dns resume_yaml_runtime rollback_yaml_update attempt_yaml_rollback; do
+	for name in record_ready_core_runtime finish_core_start resume_core_and_dns resume_yaml_runtime rollback_yaml_update attempt_yaml_rollback; do
 		eval "$(function_body "$init_file" "$name")"
 	done
 	events="$test_tmp/yaml-recovery.events"
@@ -232,6 +232,7 @@ done
 # A stopped-core RAM write-back failure keeps the RAM generation intact, so
 # the orchestrator must restore that same runtime before reporting failure.
 (
+	eval "$(function_body "$init_file" finish_core_start)"
 	eval "$orchestrate_body"
 	eval "$(function_body "$init_file" disable_official_if_linked | sed "s@/etc/rc.d@$test_tmp@")"
 	eval "$(function_body "$init_file" official_unregistered)"
@@ -328,9 +329,9 @@ mkdir -p "$dns_root/pending" "$dns_root/committed" "$dns_root/durable"
 # and compare-before-publish are exercised in dns_uci_delta.test.sh.
 MANAGED_DNSMASQ_OWNER=managed_dnsmasq_owner
 DNSMASQ_OWNER_OPTION=luci_adguardhome_owner
-dns_config_revision() { printf 'fixture\n'; }
-dns_revision_matches() { [ "$2" = fixture ]; }
-dns_uci() {
+uci_config_revision() { printf 'fixture\n'; }
+uci_revision_matches() { [ "$2" = fixture ]; }
+uci_private() {
 	[ "$1:$2" != get:dhcp.cfg.luci_adguardhome_owner ] || return 1
 	uci -q "$@"
 }

@@ -180,6 +180,7 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 	export TEST_EVENTS="$events" TEST_SERVICE_STATE="$service_state"
 
 	eval "$reconcile_body"
+	eval "$(function_body "$init_file" finish_core_start)"
 	eval "$orchestrate_body"
 	eval "$values_revision_body"
 	eval "$revision_body"
@@ -229,6 +230,7 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 		[ "$1:$2:$3" = "$COMMITTED_ENABLED:$COMMITTED_WORK:$COMMITTED_VERBOSE" ] &&
 			[ "$4:$5:$6" = "$COMMITTED_REDIRECT:$COMMITTED_MEMORY:$COMMITTED_INTERVAL" ]
 	}
+	uci_config_revision() { echo fixture; }
 	settings_commit_persistent() {
 		COMMITTED_ENABLED="$1"
 		COMMITTED_WORK="${2%/}"

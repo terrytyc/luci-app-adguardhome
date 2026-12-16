@@ -69,9 +69,8 @@ no_change() { :; }
 change_bytes() { printf 'new\n' >"$config_target"; }
 change_mode() { chmod 0600 "$config_target"; }
 fail_change() { change_bytes; return 1; }
-settings_commit_persistent() { "$ACTION"; }
 normalize_managed_config_file_persistent() { "$ACTION"; }
-sync_tls_access_persistent() { "$ACTION"; }
+sync_jail_access_persistent() { "$ACTION"; }
 
 printf 'old\n' >"$config_target"
 chmod 0644 "$config_target"
@@ -99,16 +98,16 @@ chmod 0644 "$config_target"
 )
 : >"$events"
 ACTION=no_change
-memory_run_with_official_path_guard settings_commit_persistent
+memory_run_with_official_path_guard normalize_managed_config_file_persistent
 [ ! -s "$events" ]
 
 # Same-sized but different bytes are a real change and must flush once.
 ACTION=change_bytes
-memory_run_with_official_path_guard settings_commit_persistent
+memory_run_with_official_path_guard normalize_managed_config_file_persistent
 [ "$(cat "$events")" = sync ]
 : >"$events"
 ACTION=change_mode
-memory_run_with_official_path_guard settings_commit_persistent
+memory_run_with_official_path_guard normalize_managed_config_file_persistent
 [ "$(cat "$events")" = sync ]
 : >"$events"
 ACTION=no_change
@@ -117,23 +116,23 @@ memory_run_with_official_path_guard normalize_managed_config_file_persistent
 
 # TLS/official actions can repair other files; identical UCI alone is not
 # sufficient to suppress their barrier.
-memory_run_with_official_path_guard sync_tls_access_persistent
+memory_run_with_official_path_guard sync_jail_access_persistent
 [ "$(cat "$events")" = sync ]
 : >"$events"
 
 # Absent -> absent is also a no-op; absent -> newly-created still flushes.
 rm "$config_target"
-memory_run_with_official_path_guard settings_commit_persistent
+memory_run_with_official_path_guard normalize_managed_config_file_persistent
 [ ! -s "$events" ]
 ACTION=change_bytes
-memory_run_with_official_path_guard settings_commit_persistent
+memory_run_with_official_path_guard normalize_managed_config_file_persistent
 [ "$(cat "$events")" = sync ]
 
 # Failure still restores the saved file and performs its durability barrier.
 printf 'old\n' >"$config_target"
 : >"$events"
 ACTION=fail_change
-if memory_run_with_official_path_guard settings_commit_persistent; then
+if memory_run_with_official_path_guard normalize_managed_config_file_persistent; then
 	printf 'failed transaction was accepted\n' >&2
 	exit 1
 fi
@@ -144,7 +143,7 @@ fi
 : >"$events"
 DELTA_PENDING=1
 ACTION=change_bytes
-if memory_run_with_official_path_guard settings_commit_persistent; then
+if memory_run_with_official_path_guard normalize_managed_config_file_persistent; then
 	printf 'pending external UCI delta was accepted\n' >&2
 	exit 1
 fi

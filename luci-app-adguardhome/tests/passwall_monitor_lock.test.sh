@@ -37,7 +37,7 @@ log_error() { :; }
 uci() { case "$3" in *.port) echo 53335 ;; *.owner) echo token ;; *) return 1 ;; esac; }
 uci_guard_config_file_valid() { :; }
 uci_guard_no_delta() { :; }
-dns_config_revision() { echo revision; }
+uci_config_revision() { echo revision; }
 load_dnsmasq_section() { :; }
 config_get() { case "$1" in noresolv) noresolv=1 ;; current_owner) current_owner=token ;; esac; }
 dnsmasq_server_foreach() { EXPECTED_UPSTREAM_COUNT=1; }

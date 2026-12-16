@@ -124,18 +124,17 @@ load_settings() {
 	redirect_mode="$STORED_MODE" memory_writeback_interval="$STORED_INTERVAL"
 	MEMORY_ACTIVE="$RAM_ACTIVE" MEMORY_BACKING_WORK_DIR=/persistent
 }
+uci_config_revision() { echo fixture; }
 settings_commit_persistent() {
+	count write-guard
+	uci_guard_no_delta "$OFFICIAL_CONFIG" || return $?
 	count commit
 	STORED_ENABLED="$1" STORED_WORK="$2" STORED_VERBOSE="$3"
 	STORED_MODE="$4" STORED_RAM="$5" STORED_INTERVAL="$6"
 	RAW_ENABLED="$1" RAW_CONFIG="$2/AdGuardHome.yaml" RAW_MEMORY="$5" RAW_INTERVAL="$6"
 	[ "$DRIFT_AFTER_COMMIT" = 0 ] || BASELINE_OK=0
 }
-memory_run_with_official_path_guard() {
-	count write-guard
-	uci_guard_no_delta "$OFFICIAL_CONFIG" || return $?
-	"$@"
-}
+memory_run_with_official_path_guard() { echo unexpected-legacy-write-guard >&2; exit 6; }
 refresh_managed_config_snapshot() {
 	count snapshot
 	[ "$DRIFT_AFTER_REFRESH" = 0 ] || BASELINE_OK=0
@@ -168,7 +167,7 @@ memory_paths_verified() { :; }
 token=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 for change in unchanged forced disk redirect interval dns dns-repair-unchanged core work ram missing-baseline dead-core wrong-bind fallback unmounted \
              normalized-enabled normalized-interval missing-field drift-after-commit drift-after-refresh \
-             dns-final-drift dns-repair-failure paused-log stale-writer; do
+             dns-before-drift dns-final-drift dns-repair-failure paused-log stale-writer; do
 	reset_settings_fixture
 	requested_work=/persistent requested_verbose=0 requested_ram=1
 	requested_mode=dnsmasq-upstream requested_interval=60 force_restart=0
@@ -194,7 +193,8 @@ for change in unchanged forced disk redirect interval dns dns-repair-unchanged c
 		missing-field) STORED_RAM=0 RAW_MEMORY='' RAM_ACTIVE=0 requested_ram=0 ;;
 		drift-after-commit) requested_interval=120 DRIFT_AFTER_COMMIT=1 ;;
 		drift-after-refresh) DRIFT_AFTER_REFRESH=1 ;;
-		dns-final-drift) requested_mode=redirect INTEGRATION_OK=0 DRIFT_AT_MATCH=2 ;;
+		dns-before-drift) requested_mode=redirect INTEGRATION_OK=0 DRIFT_AT_MATCH=2 ;;
+		dns-final-drift) requested_mode=redirect INTEGRATION_OK=0 DRIFT_AT_MATCH=3 ;;
 		dns-repair-failure) requested_mode=redirect INTEGRATION_OK=0 DNS_APPLY_OK=0 ;;
 	esac
 	revision="$(settings_values_revision "$STORED_ENABLED" "$STORED_WORK" "$STORED_VERBOSE" \
@@ -208,9 +208,9 @@ for change in unchanged forced disk redirect interval dns dns-repair-unchanged c
 		unchanged|disk|redirect|interval|normalized-*|missing-field)
 			[ "$(cat "$events")" = monitor ]; restarted=0 ;;
 		dns|dns-repair-unchanged)
-			[ "$(cat "$events")" = "$(printf 'ready\ndns\nmonitor')" ]; restarted=0 ;;
+			[ "$(cat "$events")" = "$(printf 'dns\nmonitor')" ]; restarted=0 ;;
 		dns-final-drift|dns-repair-failure)
-			[ "$(cat "$events")" = "$(printf 'ready\ndns\nrestart')" ]; restarted=1 ;;
+			[ "$(cat "$events")" = "$(printf 'dns\nrestart')" ]; restarted=1 ;;
 		*) [ "$(cat "$events")" = restart ]; restarted=1 ;;
 	esac
 	[ "$(tail -n 1 "$states")" = "success:${candidate}:${restarted}:${revision}:${candidate}" ]
@@ -220,12 +220,13 @@ for change in unchanged forced disk redirect interval dns dns-repair-unchanged c
 		forced|core|work|ram|fallback|unmounted|paused-log|stale-writer) assert_count 2 load:light; assert_count 0 fingerprint ;;
 		unchanged|disk|redirect|missing-baseline|dead-core|wrong-bind|drift-after-refresh)
 			assert_count 2 load:light; assert_count 1 fingerprint ;;
-		dns-repair-unchanged) assert_count 2 load:light; assert_count 2 fingerprint ;;
-		dns|dns-final-drift) assert_count 3 load:light; assert_count 2 fingerprint ;;
+		dns-repair-unchanged) assert_count 2 load:light; assert_count 3 fingerprint ;;
+		dns|dns-final-drift) assert_count 3 load:light; assert_count 3 fingerprint ;;
+		dns-before-drift|dns-repair-failure) assert_count 3 load:light; assert_count 2 fingerprint ;;
 		*) assert_count 3 load:light; assert_count 1 fingerprint ;;
 	esac
 	case "$change" in
-		interval|dns|dns-final-drift|dns-repair-failure|core|work|ram|normalized-*|missing-field|drift-after-commit)
+		interval|dns|dns-before-drift|dns-final-drift|dns-repair-failure|core|work|ram|normalized-*|missing-field|drift-after-commit)
 			assert_count 1 write-guard; assert_count 1 commit ;;
 		*) assert_count 0 write-guard; assert_count 0 commit ;;
 	esac
@@ -288,8 +289,8 @@ for change in capacity force-capacity yaml-drift preview-edit preview-pending la
 		*) flag=1 seconds=120 ;;
 	esac
 	candidate="$(settings_values_revision 1 /persistent 0 "$desired" 1 "$seconds")"
-	dns_config_revision() { echo original; }
-	dns_revision_matches() {
+	uci_config_revision() { echo original; }
+	uci_revision_matches() {
 		case "$change" in
 			preview-edit) STORED_MODE=redirect ;;
 			preview-pending) STORED_MODE=redirect PENDING_AT_CHECK=1 ;;
@@ -312,7 +313,9 @@ for change in capacity force-capacity yaml-drift preview-edit preview-pending la
 		return 1
 	}
 	resume_yaml_runtime() {
-		[ "$1:$STORED_INTERVAL:$STORED_ENABLED" = 1:60:1 ] || exit 1
+		[ "$2:$3" = /persistent:0 ] || exit 1
+		[ "$STORED_ENABLED" = 1 ] || return 1
+		[ "$1:$STORED_INTERVAL" = 1:60 ] || exit 1
 		record resume
 		if [ "$change" = late-recovery-edit ]; then STORED_INTERVAL=180 RAW_INTERVAL=180; fi
 	}

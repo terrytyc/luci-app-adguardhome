@@ -140,8 +140,8 @@ function same_live_config(live) {
 
 // Read available blocks and inodes together as the unprivileged writer.
 // LuCI already ships statvfs. Avoid a df process and temporary file probes.
-function capacity(path) {
-	let st = statvfs(path);
+function capacity(path, stats) {
+	let st = stats || statvfs(path);
 	if (!st || !st.blocks || !st.frsize || st.bavail > st.blocks || (st.flag & 1))
 		die('Cannot verify writable filesystem capacity\n');
 	// Keep headroom for bursts between checks. Small partitions still
@@ -433,7 +433,12 @@ function walk(source, backing, visit) {
 // shortfall and never grant permission to write or unlink from this check.
 // Usually even the entire occupied tmpfs fits, so skip the extra tree walk.
 function preview_needed(source, backing, block) {
-	let ram = statvfs(source), disk = capacity(backing);
+	let fs = statvfs(backing);
+	if (fs && (fs.flag & 1)) {
+		print('readonly\n');
+		return false;
+	}
+	let ram = statvfs(source), disk = capacity(backing, fs);
 	if (!ram?.files || ram.ffree > ram.files || !ram.frsize || ram.bfree > ram.blocks)
 		return true;
 	let files = ram.files - ram.ffree;

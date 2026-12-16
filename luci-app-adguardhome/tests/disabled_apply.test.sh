@@ -27,6 +27,7 @@ managed_fields_match() {
 	[ "${7:-}" != canonical ] && [ "$1:$2" = "$STORED_ENABLED:${STORED_WORK_DIR:-/etc/AdGuardHome}" ] &&
 		[ "$3:$4:$5:$6" = "0:none:$RAM_REQUESTED:60" ]
 }
+uci_config_revision() { echo fixture; }
 settings_commit_persistent() { STORED_ENABLED="$1" STORED_WORK_DIR="$2"; record "enabled:$1"; }
 memory_run_with_official_path_guard() { "$@"; }
 refresh_managed_config_snapshot() { :; }
@@ -50,7 +51,7 @@ uci() {
 }
 sync_memory_data_jail_access_persistent() { record jail-sync; }
 sync_monitor_instance() { record monitor-sync; }
-sync_tls_access_persistent() { record unexpected-tls; return 1; }
+sync_jail_access_persistent() { [ "$1" = stopped ] || { record unexpected-tls; return 1; }; }
 sync_yaml_managed_fields_checked() { record unexpected-yaml; return 1; }
 load_runtime_dns_port() { record unexpected-dns; return 1; }
 ensure_config_file() { record unexpected-yaml; return 1; }

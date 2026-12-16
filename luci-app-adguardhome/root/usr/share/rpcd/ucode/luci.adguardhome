@@ -176,7 +176,7 @@ function has_pending_edits(name) {
 	return (lstat(`/tmp/.uci/${name}`)?.size || 0) > 0;
 }
 
-function settings_snapshot() {
+function settings_snapshot(local_dir) {
 	let uci = null;
 	let settings = null;
 
@@ -207,6 +207,16 @@ function settings_snapshot() {
 				memory_writeback_interval: interval,
 			};
 			settings.revision = settings_revision(settings);
+			// Local startup must be able to write data. Only the coordinator's
+			// own guard will be removed when leaving RAM. Use the same cursor
+			// and keep jail metadata out of the public get_settings response.
+			if (local_dir) {
+				let ro = uci.get(CONFIG_NAME, CONFIG_SECTION, 'jail_mount');
+				let ours = uci.get(CONFIG_NAME, LUCI_SECTION, 'managed_jail_mount');
+				let data = local_dir + '/data';
+				settings.readonly_data = type(ro) == 'array' && index(ro, data) >= 0 &&
+					(type(ours) != 'array' || index(ours, data) < 0);
+			}
 		}
 	}
 	catch (error) {
@@ -862,11 +872,11 @@ function parse_yaml_job_state(content) {
 	if (suffix)
 		content = substr(content, 0, length(content) - length(suffix[0])) + '\n';
 	let fields = match(content,
-		/^(pending|failure|indeterminate):([0-9a-f]{64}):([0-9a-f]{64})(:(restored|recovery|unverified|capacity|resumed))?\n$/);
+		/^(pending|failure|indeterminate):([0-9a-f]{64}):([0-9a-f]{64})(:(restored|recovery|unverified|capacity|resumed|readonly))?\n$/);
 	if (fields) {
 		let reason = fields[5];
 		if (reason && !((fields[1] == 'failure' && reason == 'restored') ||
-		    (fields[1] == 'failure' && kind == 'settings' && (reason == 'capacity' || reason == 'resumed')) ||
+		    (fields[1] == 'failure' && kind == 'settings' && (reason == 'capacity' || reason == 'resumed' || reason == 'readonly')) ||
 		    (fields[1] == 'indeterminate' && (reason == 'recovery' || reason == 'unverified'))))
 			return null;
 		return {
@@ -1291,7 +1301,7 @@ function update_settings(enabled, work_dir, verbose, redirect,
 	    !match(expected_revision, /^[0-9a-f]{64}$/))
 		return { error: 'Invalid or missing settings revision' };
 
-	let current = settings_snapshot();
+	let current = settings_snapshot(enabled && !run_from_memory ? work_dir : null);
 	if (!current)
 		return { error: 'Current settings are unavailable or invalid' };
 	if (has_pending_edits(CONFIG_NAME))
@@ -1304,6 +1314,8 @@ function update_settings(enabled, work_dir, verbose, redirect,
 	);
 	if (!candidate)
 		return { error: 'Invalid settings' };
+	if (current.readonly_data)
+		return { error: 'Local mode requires writable data. Check the read-only jail_mount entry in adguardhome.config.' };
 	let token = random_token();
 	if (!token)
 		return { error: 'Unable to allocate a settings update token' };
@@ -1603,6 +1615,8 @@ function update_job_status(token, settings) {
 				? 'Write-back failed or RAM data is no longer running; check the plugin log'
 				: settings && record.reason == 'capacity'
 				? 'Settings were not applied. Free persistent storage space or inodes for RAM write-back, then retry.'
+				: settings && record.reason == 'readonly'
+				? 'Settings were not applied. Persistent storage is read-only. Restore write access before retrying RAM write-back.'
 				: settings && record.reason == 'resumed'
 				? 'RAM write-back failed. The previous settings and service were restored. Check the log and retry write-back before rebooting.'
 				: settings

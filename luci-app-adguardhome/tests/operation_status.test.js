@@ -90,6 +90,24 @@ function loadOperation() {
 
 const state = loadOperation();
 const custom = loadOperation();
+{
+	const fast = loadOperation();
+	const feedback = { isConnected: true, textContent: '' };
+	const first = fast.operation.start();
+	fast.operation.success(undefined, first, feedback);
+	assert.equal(fast.hidden(), 1, 'a successful Apply must release the modal immediately');
+	assert.equal(fast.rendered.length, 1);
+	assert.equal(feedback.textContent, 'Configuration changes applied.');
+	const second = fast.operation.start();
+	assert.equal(feedback.textContent, '', 'the next operation retires any previous feedback');
+	fast.operation.success('stale', first, feedback);
+	assert.equal(feedback.textContent, '');
+	fast.operation.success('done', second, feedback);
+	assert.equal(feedback.textContent, 'done');
+	fast.advanceOne();
+	assert.equal(feedback.textContent, '');
+	assert.equal(fast.hidden(), 2, 'expiring a status message must never close another dialog');
+}
 custom.operation.start('Writing memory data back…');
 assert.equal(custom.rendered.at(-1).child.text, 'Writing memory data back…');
 assert.deepEqual(custom.rendered.at(-1).classes, [ 'alert-message', 'notice', 'spinning' ]);

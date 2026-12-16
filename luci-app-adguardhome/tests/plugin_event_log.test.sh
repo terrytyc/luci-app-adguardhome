@@ -109,7 +109,9 @@ settings_persistent_matches() {
 	[ "$*" = '1 /etc/AdGuardHome 1 dnsmasq-upstream 1 120' ] && [ "$COMMIT_CALLS" = 1 ]
 }
 settings_current_revision() { printf '%s\n' "$revision"; }
-memory_run_with_official_path_guard() {
+OFFICIAL_CONFIG=adguardhome
+uci_config_revision() { echo fixture; }
+settings_commit_persistent() {
 	COMMIT_CALLS=$((COMMIT_CALLS + 1))
 	[ "$COMMIT_FAIL_FIRST" != 1 ] || [ "$COMMIT_CALLS" -gt 1 ]
 }
@@ -271,13 +273,14 @@ done
 # Every failure branch must restore the retry marker after that attempt.
 (
 	TEST_COORDINATOR_PRESENT=1
+	eval "$(function_body "$init_file" finish_core_start)"
 	eval "$(function_body "$init_file" resume_core_and_dns)"
 	eval "$(function_body "$init_file" resume_yaml_runtime)"
 	eval "$(function_body "$init_file" restore_tls_fingerprint)"
 	eval "$(function_body "$init_file" replace_tls_fingerprint)"
-	dns_config_revision() { printf 'fixture\n'; }
+	uci_config_revision() { printf 'fixture\n'; }
 	dns_edit_config() { shift 2; "$@"; }
-	dns_uci() {
+	uci_private() {
 		case "$1" in
 			get) printf '%s\n' "$UCI_FINGERPRINT" ;;
 			set) UCI_FINGERPRINT="${2#*=}" ;;

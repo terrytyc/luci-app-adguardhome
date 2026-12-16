@@ -83,7 +83,7 @@ needs_refresh() {
 }
 
 config_allows_refresh() {
-	local allowed owner committed changes package port first
+	local allowed owner committed changes package port first smartdns=0
 	# The helper can commit both packages while regenerating the resolver.
 	# Leave edits in other, unrelated UCI packages alone.
 	for package in "$pw" dhcp; do
@@ -93,6 +93,10 @@ config_allows_refresh() {
 			return 2
 		fi
 	done
+	# PW falls back to dnsmasq if first_type cannot find SmartDNS.
+	if [ "$pw" = passwall ] && { [ -x /tmp/etc/passwall/bin/smartdns ] || command -v smartdns >/dev/null; }; then
+		smartdns=1
+	fi
 	# Read the optional settings and the owner from successfully loaded
 	# packages. Never treat a read failure as auto mode or a withdrawal.
 	allowed="$(/usr/bin/ucode -e '
@@ -100,10 +104,20 @@ config_allows_refresh() {
 		let u = cursor(), app = ARGV[0], section = "@global[0]";
 		if (!u.load(app) || !u.load("dhcp")) exit(2);
 		let mode = u.get(app, section, ARGV[1]);
-		if (u.get(app, section, "enabled") !== "1" ||
-		    (mode !== null && mode !== "" && mode !== "auto") ||
-		    (app == "passwall" && (u.get(app, section, "dns_shunt") ?? "dnsmasq") !== "dnsmasq"))
-			exit(0);
+		if (u.get(app, section, "enabled") !== "1") exit(0);
+		if (app == "passwall") {
+			let shunt = u.get(app, section, "dns_shunt") ?? "dnsmasq";
+			if (shunt == "smartdns" && ARGV[2] != "1") shunt = "dnsmasq";
+			if (shunt == "smartdns") {
+				// SmartDNS has its own list and ignores direct_dns_mode.
+				let list = u.get(app, section, "smartdns_direct_dns") ?? "";
+				list = trim(type(list) == "array" ? join(" ", list) : list);
+				if (list != "" && list != "nil") exit(0);
+				mode = "auto";
+			} else if (shunt != "dnsmasq" && shunt != "chinadns-ng") exit(0);
+		}
+		let nodes = app == "passwall2" && mode == "tcp";
+		if (!nodes && mode !== null && mode !== "" && mode !== "auto") exit(0);
 		let owner = u.get("dhcp", "@dnsmasq[0]", "luci_adguardhome_owner") ?? "";
 		if (type(owner) != "string") exit(2);
 		// Both apps use the first server without a domain selector.
@@ -131,13 +145,24 @@ config_allows_refresh() {
 		}
 		let local = match(first ?? "", /^127\.0\.0\.1(#([0-9]+))?(,|$)/);
 		let port = local ? (local[2] ?? "53") : "";
-		print("auto:", port, ":", owner);
-	' "$pw" "$option")" || return 2
+		print(nodes ? "nodes:" : "auto:", port, ":", owner);
+	' "$pw" "$option" "$smartdns")" || return 2
 	case "$allowed" in
-		auto:*:*) allowed="${allowed#auto:}" ;;
+		auto:*:*) ;;
+		nodes:*:*)
+			# PW2 pins the core to TCP but resolves node names using AUTO_DNS.
+			# Refresh only when the generated node list uses this endpoint.
+			local file=/tmp/etc/passwall2/acl/acl_default_dnsmasq.d/001-server.conf line match=0
+			[ -f "$file" ] && [ ! -L "$file" ] || return 1
+			while IFS= read -r line; do
+				case "$line" in server=/.?*/"$direct") match=1; break ;; esac
+			done <"$file"
+			[ "$match" = 1 ] || return 1
+			;;
 		empty) return 5 ;;
 		*) return 1 ;;
 	esac
+	allowed="${allowed#*:}"
 	first="${allowed%%:*}"
 	owner="${allowed#*:}"
 	if [ -n "$owner" ]; then

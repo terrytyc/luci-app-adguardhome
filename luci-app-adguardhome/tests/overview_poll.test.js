@@ -607,7 +607,11 @@ async function testSettingsResetLock() {
 	const state = loadOverview();
 	await state.view.render(await state.view.load());
 	const map = state.view.settingsMap;
-	const resetting = deferred(), applying = deferred();
+	const reading = deferred(), resetting = deferred(), applying = deferred();
+	const saved = state.handlers.get_settings();
+	const updated = { ...saved, memory_writeback_interval: 120, revision: 'c'.repeat(64) };
+	state.handlers.get_settings = () => reading.promise;
+	state.calls.length = 0;
 	let loads = 0, submits = 0;
 	Object.assign(map, {
 		data: { set() {} },
@@ -620,10 +624,19 @@ async function testSettingsResetLock() {
 	const blocked = state.view.handleSaveApply();
 	await state.view.handleReset();
 	assert.equal(submits, 0, 'do not submit the JSON model while it is being redrawn');
+	assert.deepEqual(state.calls, [ 'get_settings' ], 'a slow Reset must not overlap another read or write');
+	assert.equal(loads, 0, 'keep the draft intact until the response is validated');
+	reading.resolve(updated);
+	await new Promise(resolve => setImmediate(resolve));
+	assert.equal(map.root.inert, true);
+	assert.equal(state.view.committedSettings.revision, saved.revision);
+	await state.view.handleReset();
 	assert.equal(loads, 1, 'ignore repeated Reset during a redraw');
 	resetting.resolve();
 	await Promise.all([ reset, blocked ]);
 	assert.equal(map.root.inert, false);
+	assert.equal(state.view.committedSettings.revision, updated.revision);
+	assert.equal(state.view.committedSettings.memoryWritebackInterval, 120);
 	const apply = state.view.handleSaveApply(null, '1');
 	assert.equal(map.root.inert, true, 'Force Apply must lock the form through the redraw');
 	await state.view.handleReset();
@@ -634,16 +647,49 @@ async function testSettingsResetLock() {
 	assert.equal(map.root.inert, false);
 	const failures = [];
 	state.operation.failure = message => failures.push(message);
+	state.handlers.get_settings = () => saved;
 	map.reset = async () => { throw new Error('redraw failed'); };
 	await state.view.handleReset();
 	assert.equal(state.view.settingsSubmission, null, 'a failed Reset must release the form');
 	assert.match(failures[0], /Unable to reset the settings form: redraw failed/);
+	assert.equal(state.view.committedSettings.revision, updated.revision);
+	state.handlers.get_settings = () => { throw new Error('offline'); };
+	await state.view.handleReset();
+	assert.match(failures[1], /Unable to reset the settings form: offline/);
+	assert.equal(map.root.inert, false);
+	assert.equal(state.view.committedSettings.revision, updated.revision);
 	assert.equal(loads, 2);
 	state.setActive(false);
 	await state.view.handleReset();
 	await state.view.handleSaveApply();
 	assert.equal(submits, 1);
 	assert.equal(loads, 2);
+}
+
+async function testResetNavigation() {
+	for (const phase of [ 'read', 'load', 'redraw' ]) {
+		const state = loadOverview();
+		await state.view.render(await state.view.load());
+		const pending = deferred(), map = state.view.settingsMap;
+		const original = state.view.committedSettings;
+		const next = { ...state.handlers.get_settings(), enabled: false, revision: 'd'.repeat(64) };
+		let redraws = 0, failures = 0, writes = 0;
+		state.operation.failure = () => failures++;
+		state.handlers.get_settings = () => phase === 'read' ? pending.promise : next;
+		map.data = { set() { writes++; } };
+		map.load = async () => { if (phase === 'load') await pending.promise; };
+		map.reset = async () => { redraws++; await pending.promise; };
+		const resetting = state.view.handleReset();
+		await new Promise(resolve => setImmediate(resolve));
+		state.setActive(false);
+		pending.resolve(next);
+		await resetting;
+		assert.equal(state.view.committedSettings, original);
+		assert.equal(writes > 0, phase !== 'read');
+		assert.equal(redraws, phase === 'redraw' ? 1 : 0);
+		assert.equal(failures, 0);
+		assert.equal(map.root.inert, false);
+	}
 }
 
 async function testSettingsResultReuse() {
@@ -690,6 +736,12 @@ async function testSettingsResultReuse() {
 		state.calls.length = 0;
 		await state.view.submitSettings();
 		assert.deepEqual(renderedValues, committedData);
+		state.handlers.get_settings = () => ({
+			enabled: committedData.config.enabled === '1', work_dir: committedData.config.work_dir,
+			verbose: committedData.config.verbose === '1', redirect: committedData.luci.redirect,
+			run_from_memory: committedData.luci.run_from_memory === '1',
+			memory_writeback_interval: Number(committedData.luci.memory_writeback_interval), revision,
+		});
 		data.config.work_dir = '/etc/unsaved-draft';
 		data.luci.memory_writeback_interval = '123';
 		await state.view.handleReset();
@@ -697,7 +749,7 @@ async function testSettingsResultReuse() {
 		assert.deepEqual(renderedValues, committedData, 'Reset must reload the newly committed form baseline');
 		await state.view.submitSettings();
 		assert.deepEqual(submittedRevisions, [ 'a'.repeat(64), revision ]);
-		assert.deepEqual(state.calls, [ 'set_settings', 'get_settings_update', 'set_settings', 'get_settings_update' ]);
+		assert.deepEqual(state.calls, [ 'set_settings', 'get_settings_update', 'get_settings', 'set_settings', 'get_settings_update' ]);
 	}
 }
 
@@ -778,6 +830,8 @@ async function main() {
 	const active = statusGrid.child[3].child[1].child;
 	assert.equal(persistent.child[0], localDir);
 	assert.equal(active.child[0], localDir);
+	assert.equal(root.child[3], state.view.settingsFeedback);
+	assert.equal(root.child[3].attrs.role, 'status');
 	assert.equal(root.child[2].attrs.class, 'adguardhome-version adguardhome-help',
 		'the core version must follow the rendered form instead of occupying the overview card');
 	assert.deepEqual(Array.from(root.child[2].child), [ 'Plugin version: 3.0.0-r5 · Core version: v0.107.76' ],
@@ -956,6 +1010,7 @@ async function main() {
 	await testMonitorWarning();
 	await testBackgroundCompletion();
 	await testSettingsResetLock();
+	await testResetNavigation();
 	await testOverlappingStatusRequests();
 	await testUnavailableStatus();
 	await testManagementURLValidation();

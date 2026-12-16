@@ -67,6 +67,13 @@ if probe save "$(plan stopped)" stopped 2>"$base/space-error"; then exit 1; fi
 [[ $(cat "$base/space-error") == 'Insufficient space for RAM write-back: need 1024 KiB growth, short by 1536 KiB including reserve' ]]
 rm "$target/fill" "$data/new-db"
 
+# The persistent data directory may be a separate read-only mount even
+# though /etc/config can still accept a settings change.
+mount -o remount,ro "$target"
+[[ $(plan preview) == readonly ]]
+mount -o remount,rw "$target"
+[[ $(plan preview) == '' ]]
+
 # Before a requested restart, a forecast must not remove logs or approve a
 # write. Only reject growth that cannot fit even with both logs reclaimed.
 (

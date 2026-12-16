@@ -615,24 +615,33 @@ printf 'ok - native disabled force apply keeps core and monitor stopped\n'
 run /sbin/uci set adguardhome.config.enabled=1
 run /sbin/uci set adguardhome.luci.run_from_memory=1
 run /sbin/uci set adguardhome.luci.memory_writeback_interval=0
+# Compare with the user's settings before the RAM jail guard is installed.
+# The complete user list and the absence of both guard entries matter.
+printf 'owned by user\n' > "$root/etc/agh-user-mount"
+run /sbin/uci add_list adguardhome.config.jail_mount=/etc/agh-user-mount
 run /sbin/uci commit adguardhome
+run /sbin/uci export adguardhome | sed '/option managed_/d' > "$temporary/user-uci"
 run /etc/init.d/AdGuardHome start > "$temporary/ram-start.log" 2>&1 || fail 'RAM fixture did not start'
 run /etc/init.d/AdGuardHome install_check || fail 'RAM core failed verification'
 check_storage 1
+[[ $(run /sbin/uci get adguardhome.luci.managed_jail_mount) == /etc/AdGuardHome/data ]] ||
+	fail 'RAM data guard missing before uninstall'
 printf 'write-back-on-uninstall\n' > "$ram/lifecycle-sentinel"
 chown 853:853 "$ram/lifecycle-sentinel"
 chmod 0600 "$ram/lifecycle-sentinel"
 [[ ! -e $backing/lifecycle-sentinel ]] || fail 'sentinel was not written to RAM'
 printf 'keep-adjacent\n' > "$root/etc/AdGuardHome/adjacent"
 sha256sum "$root/etc/AdGuardHome/AdGuardHome.yaml" "$root/etc/AdGuardHome/adjacent" > "$temporary/user.sha256"
-run /sbin/uci export adguardhome | sed '/option managed_/d' > "$temporary/user-uci"
 run_apk del luci-app-adguardhome
 ! run /etc/init.d/adguardhome running || fail 'successful uninstall left core running'
 check_mounts
 [[ $(cat "$backing/lifecycle-sentinel") == write-back-on-uninstall ]] || fail 'successful uninstall lost RAM writes'
 sha256sum -c "$temporary/user.sha256" >/dev/null || fail 'successful uninstall changed YAML or adjacent user files'
 run /sbin/uci export adguardhome | sed '/option managed_/d' > "$temporary/removed-uci"
-cmp "$temporary/user-uci" "$temporary/removed-uci" || fail 'successful uninstall changed user UCI fields'
+cmp "$temporary/user-uci" "$temporary/removed-uci" || {
+	diff -u "$temporary/user-uci" "$temporary/removed-uci" || :
+	fail 'successful uninstall changed user UCI fields'
+}
 for path in etc/init.d/AdGuardHome lib/apk/commit_hooks.d/90-luci-app-adguardhome \
 	tmp/luci-app-adguardhome-memory var/run/luci-app-adguardhome/apk-core-before \
 	var/run/luci-app-adguardhome/remove-ok var/run/luci-app-adguardhome/applied-runtime \

@@ -99,6 +99,7 @@ reconcile_core_locked
 # the owned sockets and the complete previously managed rule still agree.
 (
 	eval "$(function_body "$init_file" is_valid_port)"
+	eval "$(function_body "$init_file" recorded_dns_listener)"
 	PLUGIN_CONFIG=adguardhome PLUGIN_SECTION=luci MANAGED_DNSMASQ_UPSTREAM=managed_dnsmasq_upstream
 	FIREWALL_SECTION=AdGuardHome
 	uci() {
@@ -134,6 +135,51 @@ reconcile_core_locked
 		READ_RC=1 TEST_RUNNING=1
 		reconcile_core_locked
 		[ "$(cat "$events")" = "$(printf 'settings\ndns-port\ncleanup')" ]
+		# A changed YAML port is not yet running after a rejected restart.
+		# Only a fresh check of the old port and its original writer can
+		# preserve an existing route. No case may apply a new route here.
+		(
+			load_runtime_dns_port() { dns_port=53336; }
+			official_socket_snapshot() {
+				record "snapshot:$dns_port"
+				OFFICIAL_SOCKET_PIDS="$PIDS"
+				[ "$dns_port" = 53336 ] || return "$OLD_RC"
+			}
+			dns_port_listening() {
+				[ "$OFFICIAL_SOCKET_SNAPSHOT_READY" = 1 ] &&
+					[ "$dns_port:$LISTEN" = 53335:1 ]
+			}
+			querylog_load_binding() { [ "$1" = 123 ]; }
+			wait_for_core_ready() { exit 1; }
+			apply_integration_locked() { exit 1; }
+			PIDS=' 123' OLD_RC=0 LISTEN=1 MATCH=1 RECORDED_PORT=53335
+			: >"$events"
+			if reconcile_core_locked; then exit 1; fi
+			[ "$(cat "$events")" = "$(printf 'settings\nsnapshot:53336\nsnapshot:53335\nintegration')" ]
+			: >"$events"
+			if OLD_RC=2 reconcile_core_locked; then exit 1; fi
+			[ "$(tail -1 "$events")" = snapshot:53335 ]
+			for reason in mismatch ambiguous absent closed changed same invalid missing; do
+				(
+					: >"$events"
+					case "$reason" in
+						mismatch) PIDS=' 124' ;;
+						ambiguous) PIDS=' 123 124' ;;
+						absent) OLD_RC=1 ;;
+						closed) LISTEN=0 ;;
+						changed) MATCH=0 ;;
+						same) RECORDED_PORT=53336 ;;
+						invalid) RECORDED_PORT=53 ;;
+						missing) RECORDED_PORT='' ;;
+					esac
+					reconcile_core_locked
+					[ "$(tail -1 "$events")" = cleanup ]
+					case "$reason" in
+						same|invalid|missing) [ "$(grep -c '^snapshot:' "$events")" = 1 ] ;;
+					esac
+				)
+			done
+		)
 	done
 )
 
@@ -155,6 +201,7 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 # original number of one-second waits, including when the timer is absent.
 (
 	eval "$(function_body "$init_file" wait_for_core_stopped)"
+	eval "$(function_body "$init_file" wait_for_dnsmasq_frontend)"
 	early_core_retry() { record early; }
 	for path in fast slow never; do
 		case "$path" in fast) misses=1;; slow) misses=3;; never) misses=100;; esac
@@ -176,6 +223,19 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 			[ "$rc" = 0 ]
 			[ "$(grep -c '^runtime-settings$' "$events")" = 3 ]
 			[ "$(grep -c '^sleep:1$' "$events")" = "$((misses + 1))" ]
+		fi
+		probes=0
+		: >"$events"
+		dnsmasq_frontend_listening() { probes=$((probes + 1)); [ "$probes" -gt "$misses" ]; }
+		rc=0
+		wait_for_dnsmasq_frontend cfg1 || rc=$?
+		[ "$(grep -c '^early$' "$events")" = 1 ]
+		if [ "$path" = never ]; then
+			[ "$rc" = 1 ] && [ "$probes" = 7 ] || exit 1
+			[ "$(grep -c '^sleep:1$' "$events")" = 5 ]
+		else
+			[ "$rc" = 0 ]
+			[ "$(grep -c '^sleep:1$' "$events" || :)" = "$((misses - 1))" ]
 		fi
 		probes=0
 		: >"$events"

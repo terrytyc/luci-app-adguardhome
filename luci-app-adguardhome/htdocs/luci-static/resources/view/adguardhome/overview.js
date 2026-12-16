@@ -139,12 +139,15 @@ function waitForYamlUpdate(token, scope) {
 }
 
 function waitForSettingsUpdate(token, scope, forceRestart) {
-	// Ordinary Apply often completes before a delayed first status read.
+	// A reused core can be ready in a few hundred milliseconds. Restart
+	// has a longer mandatory stability window. Only poll for this one job.
+	const delays = forceRestart ? [ 1000 ] : [ 200, 300, 500 ];
+	delays.push(1000, 600, 600, 600, 600, 1000, 1000);
 	return operation.waitForJob(callGetSettingsUpdate, token, scope, {
 		unknown: _('The settings update returned an unknown job state.'),
 		unavailable: _('The settings update is still running, but its status is temporarily unavailable: %s. Do not submit it again; reload this page later.'),
 		pending: _('The settings update is still running. Do not submit it again; reload this page later.'),
-	}, uncertainSettingsUpdateError, forceRestart ? 0 : 300);
+	}, uncertainSettingsUpdateError, delays);
 }
 
 async function getOverview(scope, poll = false) {
@@ -448,12 +451,13 @@ function updateSettingsMap(map, settings) {
 			map.data.set('json', section, option, data[section][option]);
 }
 
-async function reloadSettingsMap(map, settings) {
+async function reloadSettingsMap(map, settings, scope) {
 	updateSettingsMap(map, settings);
 	// JSONMap options cache their cfgvalue during load().  Merely replacing the
 	// JSON data and calling reset() would redraw the old cached values.
 	await map.load();
-	return map.reset();
+	if (operation.isPageActive(scope))
+		return map.reset();
 }
 
 function credentialField(title, input) {
@@ -653,11 +657,13 @@ return view.extend({
 		poll.add(statusPollCallback, POLL_INTERVAL);
 		statusPending = false;
 
+		this.settingsFeedback = E('div', { class: 'adguardhome-feedback', role: 'status' });
 		return pageScope.attach(E('div', { class: 'adguardhome-view' }, [
 			E('link', { rel: 'stylesheet', href: operation.stylesheet() }),
 			rendered,
 			E('p', { class: 'adguardhome-version adguardhome-help' }, [
 				`${_('Plugin version')}: ${versions.plugin} · ${_('Core version')}: ${versions.core}` ]),
+			this.settingsFeedback,
 		]), removeStatusPoll);
 	},
 
@@ -1151,7 +1157,7 @@ return view.extend({
 			let committed = null;
 			try {
 				committed = { ...candidate, revision: result.revision };
-				await reloadSettingsMap(map, committed);
+				await reloadSettingsMap(map, committed, scope);
 				if (!operation.isPageActive(scope))
 					throw operation.pageInactiveError();
 			} catch (error) {
@@ -1162,7 +1168,7 @@ return view.extend({
 				);
 			}
 			this.committedSettings = committed;
-			operation.success(undefined, operationTicket);
+			operation.success(undefined, operationTicket, this.settingsFeedback);
 		} catch (error) {
 			if (operation.isPageInactiveError(error) || !operation.isPageActive(scope))
 				return;
@@ -1227,11 +1233,20 @@ return view.extend({
 
 	handleReset() {
 		const scope = this.pageScope;
-		if (!this.settingsMap || !this.committedSettings || this.settingsSubmission ||
+		const map = this.settingsMap;
+		if (!map || !this.committedSettings || this.settingsSubmission ||
 		    this.memoryWritebackBusy || this.credentialsPreparing || !operation.isPageActive(scope))
 			return Promise.resolve();
-		const reset = reloadSettingsMap(this.settingsMap, this.committedSettings).catch(error => {
+		// Reset explicitly discards the draft. A CLI edit may have changed both
+		// the committed values and their revision since the page was loaded.
+		const reset = getSettings(scope).then(async settings => {
+			if (!operation.isPageActive(scope))
+				return;
+			await reloadSettingsMap(map, settings, scope);
 			if (operation.isPageActive(scope))
+				this.committedSettings = settings;
+		}).catch(error => {
+			if (!operation.isPageInactiveError(error) && operation.isPageActive(scope))
 				operation.failure(_('Unable to reset the settings form: %s').format(errorMessage(error)));
 		});
 		return this.trackSettingsAction(reset, false);

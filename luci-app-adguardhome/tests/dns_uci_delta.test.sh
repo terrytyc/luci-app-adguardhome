@@ -75,6 +75,59 @@ seed_config() {
 		"$FIREWALL_SECTION" "$FIREWALL_OWNER_VALUE" | uci import firewall
 }
 
+# Settings and DNS use the same private publisher. Even a late CLI edit
+# must stay independent of the plugin's multi-field change.
+(
+	validate_managed_work_dir_namespace() { [ "$1" = /persistent ]; }
+	validate_dedicated_work_dir() { [ "$1" = /persistent ]; }
+	validate_loaded_merged_sections() { return 0; }
+	# Host-side tests can run as an unprivileged user. Real ownership checks
+	# are exercised separately in the OpenWrt installation suite.
+	uci_guard_config_file_valid() { [ -f "$1" ] && [ ! -L "$1" ]; }
+	uci_private() {
+		if [ "$1:$2" = set:adguardhome.config.verbose=1 ]; then
+			[ -z "$(uci changes adguardhome)" ] || return 1
+			case "$edit" in
+				saved) uci set adguardhome.config.enabled=0 && uci commit adguardhome || return 1 ;;
+				staged) uci set adguardhome.config.extra=draft || return 1 ;;
+			esac
+		fi
+		uci_actual -q -c "$uci_private_dir" "$1" "$uci_private_dir/$2"
+	}
+	for edit in saved staged clean; do
+		cat >"$test_tmp/config/adguardhome" <<'CONFIG'
+config adguardhome 'config'
+	option enabled '1'
+	option verbose '0'
+	option extra 'preserve'
+config luci 'luci'
+	option redirect 'none'
+CONFIG
+		SETTINGS_FILE_REVISION="$(uci_config_revision adguardhome)"
+		SETTINGS_CONFLICT=0 rc=0
+		settings_commit_persistent 1 /persistent 1 dnsmasq-upstream 1 120 || rc=$?
+		case "$edit" in
+			clean)
+				[ "$rc:$SETTINGS_CONFLICT" = 0:0 ]
+				[ "$SETTINGS_FILE_REVISION" = "$(uci_config_revision adguardhome)" ]
+				settings_persistent_matches 1 /persistent 1 dnsmasq-upstream 1 120 ;;
+			saved|staged)
+				[ "$rc:$SETTINGS_CONFLICT" = 1:1 ]
+				[ "$(uci get adguardhome.config.verbose)" = 0 ]
+				[ "$(uci get adguardhome.luci.redirect)" = none ]
+				if [ "$edit" = saved ]; then
+					[ "$(uci get adguardhome.config.enabled)" = 0 ]
+				else
+					[ "$(uci get adguardhome.config.extra)" = draft ]
+					[ "$(uci changes adguardhome | wc -l)" -eq 1 ]
+					uci revert adguardhome
+				fi ;;
+		esac
+		[ -z "$(uci changes adguardhome)" ]
+		[ "$(uci get adguardhome.config.extra)" = preserve ]
+	done
+)
+
 for operation in set_dnsmasq_upstream clear_managed_dnsmasq_upstream \
 	set_firewall_redirect clear_firewall_redirect; do
 	seed_config
@@ -207,14 +260,14 @@ uci revert firewall
 # until the live rule is disabled. Every failure remains retryable, with no
 # transaction delta that could hide the stanza from the next cleanup.
 (
-	dns_uci() {
+	uci_private() {
 		case "$*" in
 			"set firewall.$FIREWALL_SECTION.enabled=0")
 				[ "$TEST_FW_FAILURE" != set ] || return 1 ;;
 			"delete firewall.$FIREWALL_SECTION")
 				[ "$TEST_FW_FAILURE" != delete ] || return 1 ;;
 		esac
-		uci_actual -q -c "$dns_private_dir" "$1" "$dns_private_dir/$2"
+		uci_actual -q -c "$uci_private_dir" "$1" "$uci_private_dir/$2"
 	}
 	mv() {
 		[ "$TEST_FW_FAILURE:$TEST_FW_RELOADS" != disable-commit:0 ] &&
@@ -283,6 +336,51 @@ if uci -q get dhcp.main.server ||
 	exit 1
 fi
 [ "$(uci get dhcp.main.noresolv)" = 1 ]
+
+# AGH followed by a user-added generic upstream must stay first after
+# a failed withdrawal. A later edit to either generation blocks rollback.
+(
+	dnsmasq_withdraw_policy() { DNSMASQ_RELOAD=reload DNSMASQ_ROLLBACK=1; }
+	dns_port_listening() { [ "$dns_port" = 53335 ] && [ "$fault" != gone ]; }
+	reload_service_if_present() {
+		[ ! -e /proc/self/fd/181 ] || exit 1
+		reloads=$((reloads + 1))
+		[ "$reloads" = 1 ] && [ "$fault" != setup ] || return 0
+		case "$fault" in
+			old) printf '# changed\n' >>"$test_tmp/pinned" ;;
+			new) printf '# changed\n' >>"$test_tmp/config/dhcp" ;;
+			delta) uci set dhcp.main.localservice=1 ;;
+		esac
+		return 1
+	}
+	for test_fault in fail old new delta gone; do
+		fault=setup reloads=0
+		printf "config dnsmasq 'main'\n list server '/test.local/192.0.2.1'\n" | uci import dhcp
+		printf "config luci 'luci'\n" | uci import adguardhome
+		set_dnsmasq_upstream
+		uci add_list dhcp.main.server=192.0.2.2
+		uci commit dhcp
+		printf '# keep formatting\n' >>"$test_tmp/config/dhcp"
+		ln -f "$test_tmp/config/dhcp" "$test_tmp/pinned"
+		cp "$test_tmp/config/dhcp" "$test_tmp/wanted"
+		reloads=0 fault="$test_fault"
+		if clear_managed_dnsmasq_upstream; then exit 1; fi
+		[ ! -e /proc/self/fd/181 ]
+		[ "$(uci get adguardhome.luci.managed_dnsmasq_upstream)" = 53335 ]
+		if [ "$fault" = fail ]; then
+			[ "$reloads" = 2 ]
+			cmp "$test_tmp/config/dhcp" "$test_tmp/wanted"
+			[ "$(uci get dhcp.main.server)" = '/test.local/192.0.2.1 127.0.0.1#53335 192.0.2.2' ]
+		else
+			[ "$reloads" = 1 ]
+			[ "$(uci get dhcp.main.server)" = '/test.local/192.0.2.1 192.0.2.2' ]
+			case "$fault" in
+				new) grep -qx '# changed' "$test_tmp/config/dhcp" ;;
+				delta) [ "$(uci get dhcp.main.localservice)" = 1 ]; uci revert dhcp ;;
+			esac
+		fi
+	done
+)
 
 # A takeover owns only its temporary noresolv change.  Normal cleanup and a
 # post-commit rollback must restore both the old value and option absence.
@@ -389,11 +487,11 @@ fi
 (
 	for conflict in stage reload replace; do
 		seed_config
-		dns_uci() {
+		uci_private() {
 			if [ "$conflict:$1" = stage:set ]; then
 				uci set firewall.defaults.forward=ACCEPT
 			fi
-			uci_actual -q -c "$dns_private_dir" "$1" "$dns_private_dir/$2"
+			uci_actual -q -c "$uci_private_dir" "$1" "$uci_private_dir/$2"
 		}
 		reload_service_if_present() {
 			case "$conflict" in

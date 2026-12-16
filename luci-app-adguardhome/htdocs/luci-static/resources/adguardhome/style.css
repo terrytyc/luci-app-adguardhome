@@ -40,6 +40,32 @@
 	padding: 0;
 }
 
+.adguardhome-view .adguardhome-feedback {
+	position: fixed;
+	z-index: 100;
+	bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
+	left: 50%;
+	transform: translateX(-50%);
+	width: max-content;
+	max-width: 85vw;
+	margin: 0;
+	padding: .4em .8em;
+	border-radius: .4rem;
+	background: #006b37;
+	color: #fff;
+	font-size: 1rem;
+	line-height: 1.4;
+	text-transform: none;
+	text-align: center;
+	overflow-wrap: anywhere;
+	white-space: normal;
+	pointer-events: none;
+}
+
+.adguardhome-view .adguardhome-feedback:empty {
+	display: none;
+}
+
 .adguardhome-view .adguardhome-management {
 	display: inline-flex;
 }

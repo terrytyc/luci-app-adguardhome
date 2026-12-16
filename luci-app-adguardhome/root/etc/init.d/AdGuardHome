@@ -1841,13 +1841,17 @@ memory_restart_space() {
 	case "${QUERYLOG_PROCESS_STATE:-}" in T|t|Z|X) return 0 ;; esac
 	# The integration lock cannot block a user committing directly via UCI.
 	# Revalidate even on a timeout, before the caller can write new settings.
-	revision="$(dns_config_revision "$OFFICIAL_CONFIG")" || return 1
+	revision="$(uci_config_revision "$OFFICIAL_CONFIG")" || return 1
 	verdict="$(memory_writeback_plan "$MEMORY_DATA_DIR" "$MEMORY_BACKING_WORK_DIR/data" preview 2>/dev/null)" || verdict=""
-	dns_revision_matches "$OFFICIAL_CONFIG" "$revision" || {
+	uci_revision_matches "$OFFICIAL_CONFIG" "$revision" || {
 		SETTINGS_CONFLICT=1
 		return 1
 	}
-	[ "$verdict" = shortfall ] && querylog_writer_current || return 0
+	case "$verdict" in shortfall|readonly) querylog_writer_current || return 0 ;; *) return 0 ;; esac
+	if [ "$verdict" = readonly ]; then
+		memory_stop_error "persistent storage is read-only; RAM write-back is unavailable" || :
+		return 5
+	fi
 	memory_stop_error "insufficient persistent space or inodes for RAM write-back; free space before retrying" || :
 	return 3
 }
@@ -3610,7 +3614,7 @@ memory_run_with_official_path_guard() (
 	primary_rc=1 final_rc=1 snapshot_directory=""
 	uci_only=0
 	case "$1" in
-		settings_commit_persistent|normalize_managed_config_file_persistent) uci_only=1 ;;
+		normalize_managed_config_file_persistent) uci_only=1 ;;
 	esac
 	cleanup_memory_path_guard() {
 		final_rc=$?
@@ -3664,20 +3668,42 @@ memory_run_with_official_path_guard() (
 	exit 0
 )
 
-sync_tls_access_persistent() {
-	local expected expected_managed expected_fingerprint current_fingerprint
+# The official script also exposes the persistent config directory read-write.
+# While RAM owns the data, make only its disk copy read-only inside ujail.
+# This also protects a short out-of-band lowercase restart between polls.
+sync_jail_access_persistent() {
+	local expected expected_managed expected_fingerprint current_fingerprint value
 	local verify_fingerprint official_changed=0 plugin_changed=0
-	load_active_tls_access || {
-		log_error "TLS certificate or private-key path is unsafe or unavailable"
-		return 1
-	}
-
+	local TLS_DESIRED_MOUNTS="" TLS_FINGERPRINT=""
 	TLS_OLD_MOUNTS=""
 	TLS_ORIGINAL_MOUNTS=""
 	TLS_PRESERVED_MOUNTS=""
 	config_load "$PLUGIN_CONFIG" || return 1
 	config_list_foreach "$PLUGIN_SECTION" "$MANAGED_JAIL_OPTION" append_tls_old_mount
 	config_list_foreach "$OFFICIAL_SECTION" jail_mount append_tls_original_mount
+	if [ "${1:-}" = stopped ]; then
+		# Never require valid YAML or certificates to disable the service.
+		# Retire only our disk guard, leaving user mounts and TLS unchanged.
+		[ -n "$TLS_OLD_MOUNTS" ] || return 0
+		while IFS= read -r value; do
+			case "$value" in
+				"${previous_work_dir%/}/data"|"${persistent_work_dir%/}/data") continue ;;
+			esac
+			line_list_contains "$value" "$TLS_ORIGINAL_MOUNTS" && append_tls_desired_mount "$value"
+		done <<-EOF
+		$TLS_OLD_MOUNTS
+		EOF
+		config_get TLS_FINGERPRINT "$PLUGIN_SECTION" "$MANAGED_TLS_FINGERPRINT"
+	else
+		load_active_tls_access || {
+			log_error "TLS certificate or private-key path is unsafe or unavailable"
+			return 1
+		}
+		if [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
+			[ -n "$MEMORY_BACKING_WORK_DIR" ] || return 1
+			append_tls_desired_mount "${MEMORY_BACKING_WORK_DIR%/}/data"
+		fi
+	fi
 	derive_tls_new_managed_mounts
 
 	expected="$TLS_PRESERVED_MOUNTS"
@@ -3735,7 +3761,7 @@ ${TLS_NEW_MANAGED_MOUNTS}"
 }
 
 sync_tls_access() {
-	memory_run_with_official_path_guard sync_tls_access_persistent || return 1
+	memory_run_with_official_path_guard sync_jail_access_persistent || return 1
 	refresh_managed_config_snapshot
 }
 
@@ -3807,6 +3833,12 @@ managed_fields_match() (
 		[ -z "${CONFIG_config_config+x}${CONFIG_config_workdir+x}" ]
 )
 
+sync_official_jail() {
+	local state=stopped
+	[ "$service_enabled" != 1 ] || state=enabled
+	sync_jail_access_persistent "$state" && sync_memory_data_jail_access_persistent
+}
+
 sync_official_uci_persistent() {
 	local official_work="$work_dir" official_config="$config_file"
 	if [ "$MEMORY_ACTIVE" = 1 ]; then
@@ -3815,8 +3847,7 @@ sync_official_uci_persistent() {
 	fi
 	if managed_fields_match "$service_enabled" "$official_work" "$verbose" \
 	   "$redirect_mode" "$memory_requested" "$memory_writeback_interval" canonical; then
-		[ "$service_enabled" != 1 ] || sync_tls_access_persistent || return 1
-		sync_memory_data_jail_access_persistent
+		sync_official_jail
 		return
 	fi
 	UCI_CHANGED=0
@@ -3844,8 +3875,7 @@ sync_official_uci_persistent() {
 		[ -z "$(uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}.workdir")" ] || return 1
 	# Stopping must remain possible with a broken YAML or unavailable certificate.
 	# Its mount access is synchronized before the next enabled core start.
-	[ "$service_enabled" != 1 ] || sync_tls_access_persistent || return 1
-	sync_memory_data_jail_access_persistent
+	sync_official_jail
 }
 
 # A slow core check or startup may overlap a direct UCI commit. Only
@@ -3883,10 +3913,26 @@ settings_persistent_matches() {
 	uci_guard_no_delta "$OFFICIAL_CONFIG"
 }
 
+# Absolute UCI paths keep all seven edits in our private copy. A command
+# line edit must never enter this transaction or be cleared on abort.
+settings_write_values() {
+	local core="$OFFICIAL_CONFIG.$OFFICIAL_SECTION" ui="$PLUGIN_CONFIG.$PLUGIN_SECTION"
+	[ "$(uci_private get "$core")" = adguardhome ] &&
+		[ "$(uci_private get "$ui")" = luci ] &&
+		uci_private set "$core.enabled=$1" &&
+		uci_private set "$core.config_file=$2/AdGuardHome.yaml" &&
+		uci_private set "$core.work_dir=$2" &&
+		uci_private set "$core.verbose=$3" &&
+		uci_private set "$ui.redirect=$4" &&
+		uci_private set "$ui.run_from_memory=$5" &&
+		uci_private set "$ui.memory_writeback_interval=$6" &&
+		uci_guard_config_file_valid "$uci_private_dir/$OFFICIAL_CONFIG"
+}
+
 settings_commit_persistent() {
 	local requested_enabled="$1" requested_work_dir="${2%/}" requested_verbose="$3"
 	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
-	local normalized_interval
+	local normalized_interval published
 	case "$requested_enabled:$requested_verbose:$requested_memory" in
 		[01]:[01]:[01]) ;;
 		*) return 1 ;;
@@ -3900,25 +3946,17 @@ settings_commit_persistent() {
 	fi
 	normalized_interval="$(normalize_memory_writeback_interval "$requested_interval")" || return 1
 	[ "$normalized_interval" = "$requested_interval" ] || return 1
-	uci_guard_no_delta "$OFFICIAL_CONFIG" || return 1
-	[ "$(uci -q get "${OFFICIAL_CONFIG}.${OFFICIAL_SECTION}")" = adguardhome ] || return 1
-	[ "$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}")" = luci ] || return 1
-	UCI_CHANGED=0
-	uci_set_if_changed "$OFFICIAL_CONFIG" "$OFFICIAL_SECTION" enabled \
-		"$requested_enabled" || return 1
-	uci_set_if_changed "$OFFICIAL_CONFIG" "$OFFICIAL_SECTION" config_file \
-		"${requested_work_dir}/AdGuardHome.yaml" || return 1
-	uci_set_if_changed "$OFFICIAL_CONFIG" "$OFFICIAL_SECTION" work_dir \
-		"$requested_work_dir" || return 1
-	uci_set_if_changed "$OFFICIAL_CONFIG" "$OFFICIAL_SECTION" verbose \
-		"$requested_verbose" || return 1
-	uci_set_if_changed "$PLUGIN_CONFIG" "$PLUGIN_SECTION" redirect \
-		"$requested_redirect" || return 1
-	uci_set_if_changed "$PLUGIN_CONFIG" "$PLUGIN_SECTION" run_from_memory \
-		"$requested_memory" || return 1
-	uci_set_if_changed "$PLUGIN_CONFIG" "$PLUGIN_SECTION" memory_writeback_interval \
-		"$requested_interval" || return 1
-	[ "$UCI_CHANGED" = 0 ] || uci -q commit "$OFFICIAL_CONFIG" || return 1
+	uci_guard_config_file_valid "$UCI_CONFIG_DIRECTORY/$OFFICIAL_CONFIG" || return 1
+	published="$(uci_publish_config "$OFFICIAL_CONFIG" "$SETTINGS_FILE_REVISION" \
+		settings_write_values "$requested_enabled" "$requested_work_dir" "$requested_verbose" \
+		"$requested_redirect" "$requested_memory" "$requested_interval")" || {
+		# Nothing was published. A compensating write could itself undo
+		# the edit which caused the comparison to fail.
+		SETTINGS_CONFLICT=1
+		return 1
+	}
+	SETTINGS_FILE_REVISION="$published"
+	memory_durability_barrier || return 1
 	settings_persistent_matches "$requested_enabled" "$requested_work_dir" "$requested_verbose" \
 		"$requested_redirect" "$requested_memory" "$requested_interval"
 }
@@ -3967,6 +4005,46 @@ passwall_dns_idle() {
 	return 0
 }
 
+# PW also writes a shared five-line fragment without conf-dir when ChinaDNS-NG
+# or SmartDNS handles the rules. Match its active default listener, not just
+# a loopback server which could belong to another resolver.
+passwall_local_split() {
+	local dir=/tmp/etc/passwall file line port expected active=0 owned=0
+	{
+		IFS= read -r line || return 1
+		port="${line#server=127.0.0.1#}"
+		[ "$line" = "server=127.0.0.1#$port" ] && is_valid_port "$port" || return 1
+		for expected in "server=::1#$port" all-servers no-poll no-resolv; do
+			IFS= read -r line && [ "$line" = "$expected" ] || return 1
+		done
+		if IFS= read -r line || [ -n "$line" ]; then return 1; fi
+	} <"$1" || return 1
+	[ -f "$dir/var" ] && [ ! -L "$dir/var" ] || return 1
+	while IFS= read -r line; do
+		case "$line" in
+			"ENABLED_DEFAULT_ACL='1'"|'ENABLED_DEFAULT_ACL="1"') active=1 ;;
+			"GLOBAL_DNSMASQ_CONF='$1'"|"GLOBAL_DNSMASQ_CONF=\"$1\"") owned=1 ;;
+			ACL_default_dns_port=*) return 1 ;;
+		esac
+	done <"$dir/var"
+	[ "$active$owned" = 11 ] || return 1
+	for file in "$dir/acl/default/chinadns_ng.conf" "$dir/acl/default/smartdns.conf"; do
+		[ -f "$file" ] && [ ! -L "$file" ] || continue
+		{
+			IFS= read -r line || continue
+			case "$file:$line" in
+				*/chinadns_ng.conf:verbose) IFS= read -r line || continue ;;
+			esac
+			IFS= read -r expected
+		} <"$file" || continue
+		case "$file" in
+			*/chinadns_ng.conf) [ "$line" = "bind-addr ::" ] && [ "$expected" = "bind-port $port" ] && return 0 ;;
+			*/smartdns.conf) [ "$line" = "bind [::]:$port@lo" ] && [ "$expected" = "bind-tcp [::]:$port@lo" ] && return 0 ;;
+		esac
+	done
+	return 1
+}
+
 # In shared mode PassWall deliberately restores the saved server list after
 # starting dnsmasq without it. Only its default instance fragment is relevant.
 # A standalone PassWall listener or a domain-only rule is not a takeover.
@@ -3992,7 +4070,11 @@ passwall_shared_dns() {
 				server=*) server=1 ;;
 			esac
 		done <"$fragment"
-		[ "$rules$server$exclusive" = 111 ] || continue
+		case "$rules$server$exclusive:$pw" in
+			111:*) ;;
+			011:passwall) passwall_local_split "$fragment" || continue ;;
+			*) continue ;;
+		esac
 		[ -z "$PW_SHARED" ] || return 2
 		PW_SHARED="$pw"
 	done
@@ -4015,17 +4097,17 @@ dnsmasq_generated_matches() {
 # Use a private DHCP view for a compulsory restart (crash, rollback or
 # existing duplicate). Never commit PassWall's temporary view to /etc.
 restart_shared_dnsmasq() (
-	local upstream="$1" dns_private_dir
+	local upstream="$1" uci_private_dir
 	umask 077
-	dns_private_dir="$(mktemp -d /tmp/agh-dns-XXXXXX)" || exit 1
-	trap 'rm -rf "$dns_private_dir"' EXIT
+	uci_private_dir="$(mktemp -d /tmp/agh-dns-XXXXXX)" || exit 1
+	trap 'rm -rf "$uci_private_dir"' EXIT
 	uci_guard_no_delta dhcp &&
-		cp "$UCI_CONFIG_DIRECTORY/dhcp" "$dns_private_dir/dhcp" &&
-		ln -s "$UCI_CONFIG_DIRECTORY/system" "$dns_private_dir/system" &&
-		ln -s "$UCI_CONFIG_DIRECTORY/network" "$dns_private_dir/network" &&
-		dns_uci del_list "$DNSMASQ_UCI.server=$upstream" &&
+		cp "$UCI_CONFIG_DIRECTORY/dhcp" "$uci_private_dir/dhcp" &&
+		ln -s "$UCI_CONFIG_DIRECTORY/system" "$uci_private_dir/system" &&
+		ln -s "$UCI_CONFIG_DIRECTORY/network" "$uci_private_dir/network" &&
+		uci_private del_list "$DNSMASQ_UCI.server=$upstream" &&
 		uci_guard_no_delta dhcp &&
-		UCI_CONFIG_DIR="$dns_private_dir" /etc/init.d/dnsmasq restart >/dev/null 2>&1
+		UCI_CONFIG_DIR="$uci_private_dir" /etc/init.d/dnsmasq restart >/dev/null 2>&1
 )
 
 # Coalesce withdrawal and reapplication under one lock. Check the cached
@@ -4114,32 +4196,32 @@ dnsmasq_server_foreach() {
 }
 
 # libuci -t and -P still read the default CLI delta. Absolute package names
-# bypass that shared state and update only our private copy. No DNS path may
-# commit or revert the caller's pending changes.
-dns_config_revision() {
+# bypass that shared state and update only our private copy. Neither settings
+# nor DNS edits may commit or revert the caller's pending changes.
+uci_config_revision() {
 	uci_guard_no_delta "$1" && yaml_file_hash "$UCI_CONFIG_DIRECTORY/$1"
 }
 
-dns_revision_matches() {
+uci_revision_matches() {
 	local revision
-	revision="$(dns_config_revision "$1")" && [ "$revision" = "$2" ]
+	revision="$(uci_config_revision "$1")" && [ "$revision" = "$2" ]
 }
 
-dns_uci() {
+uci_private() {
 	# libuci creates its rename source in the configured directory. Keep it
 	# on the same tmpfs as the private copy, even with /etc on flash.
-	uci -q -c "$dns_private_dir" "$1" "$dns_private_dir/$2"
+	uci -q -c "$uci_private_dir" "$1" "$uci_private_dir/$2"
 }
 
-dns_publish_config() (
-	local package="$1" expected="$2" dns_private_dir original candidate output="" digest
+uci_publish_config() (
+	local package="$1" expected="$2" uci_private_dir original candidate output="" digest
 	shift 2
 	original="$UCI_CONFIG_DIRECTORY/$package"
 	umask 077
 	# A dot in the directory would be parsed as a UCI section delimiter.
-	dns_private_dir="$(mktemp -d /tmp/agh-dns-XXXXXX)" || exit 1
-	candidate="$dns_private_dir/$package"
-	trap 'rm -rf "$dns_private_dir"; [ -z "$output" ] || rm -f "$output"' EXIT
+	uci_private_dir="$(mktemp -d /tmp/agh-dns-XXXXXX)" || exit 1
+	candidate="$uci_private_dir/$package"
+	trap 'rm -rf "$uci_private_dir"; [ -z "$output" ] || rm -f "$output"' EXIT
 	[ -f "$original" ] && [ ! -L "$original" ] &&
 		cp -p "$original" "$candidate" &&
 		[ "$(yaml_file_hash "$candidate")" = "$expected" ] || exit 1
@@ -4160,7 +4242,7 @@ dns_publish_config() (
 )
 
 dns_edit_config() {
-	DNS_APPLIED_REVISION="$(dns_publish_config "$@")" || return 1
+	DNS_APPLIED_REVISION="$(uci_publish_config "$@")" || return 1
 }
 
 mark_managed_dnsmasq_upstream() {
@@ -4333,13 +4415,19 @@ dnsmasq_takeover_is_safe() {
 # procd accepts a restart before dnsmasq has bound its sockets. Only a
 # socket pair owned by this configured instance completes a DNS handoff.
 wait_for_dnsmasq_frontend() {
-	local DNSMASQ_SECTION="${1:-${DNSMASQ_SECTION:-}}" attempts=5
+	local DNSMASQ_SECTION="${1:-${DNSMASQ_SECTION:-}}" attempts=5 early=1
 	[ "${RELOAD_SERVICES:-1}" != 0 ] || return 0
 	while ! dnsmasq_frontend_listening; do
 		[ "$attempts" -gt 0 ] || {
 			log_error "dnsmasq did not bind its configured TCP and UDP DNS listeners"
 			return 1
 		}
+		# procd can return just ahead of dnsmasq binding its sockets.
+		# Keep the full slow restart allowance and the same ownership check.
+		if [ "$early" = 1 ]; then
+			early=0
+			early_core_retry && continue
+		fi
 		sleep 1 || return 1
 		attempts=$((attempts - 1))
 	done
@@ -4401,10 +4489,10 @@ remove_managed_dnsmasq_upstream() {
 	[ "$DNSMASQ_CLEANUP_FOUND" = 1 ] || return 0
 	config_get length "$DNSMASQ_SECTION" server_LENGTH 0
 	if [ "$length" -gt 0 ]; then
-		dns_uci del_list "${DNSMASQ_UCI}.server=${upstream}"
+		uci_private del_list "${DNSMASQ_UCI}.server=${upstream}"
 	else
 		config_get value "$DNSMASQ_SECTION" server
-		[ "$value" = "$upstream" ] && dns_uci delete "${DNSMASQ_UCI}.server"
+		[ "$value" = "$upstream" ] && uci_private delete "${DNSMASQ_UCI}.server"
 	fi
 }
 
@@ -4427,11 +4515,11 @@ dnsmasq_restored_state_matches() {
 
 delete_dnsmasq_marker() {
 	local option section="${PLUGIN_CONFIG}.${PLUGIN_SECTION}"
-	dns_uci delete "${section}.${MANAGED_DNSMASQ_UPSTREAM}" || return 1
+	uci_private delete "${section}.${MANAGED_DNSMASQ_UPSTREAM}" || return 1
 	for option in "$MANAGED_DNSMASQ_NORESOLV_PRESENT" \
 		"$MANAGED_DNSMASQ_NORESOLV_VALUE" "$MANAGED_DNSMASQ_OWNER"; do
-		if dns_uci get "${section}.${option}" >/dev/null 2>&1; then
-			dns_uci delete "${section}.${option}" || return 1
+		if uci_private get "${section}.${option}" >/dev/null 2>&1; then
+			uci_private delete "${section}.${option}" || return 1
 		fi
 	done
 }
@@ -4445,13 +4533,13 @@ restore_dnsmasq_config() {
 	local upstream="$1" previous_present="$2" previous_value="$3" owner="$4"
 	remove_managed_dnsmasq_upstream "$upstream" || return 1
 	if [ -n "$owner" ]; then
-		[ "$(dns_uci get "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}")" = "$owner" ] &&
-			dns_uci delete "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}" || return 1
+		[ "$(uci_private get "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}")" = "$owner" ] &&
+			uci_private delete "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}" || return 1
 	fi
 	if [ "$previous_present" = 1 ]; then
-		dns_uci set "${DNSMASQ_UCI}.noresolv=${previous_value}" || return 1
-	elif dns_uci get "${DNSMASQ_UCI}.noresolv" >/dev/null 2>&1; then
-		dns_uci delete "${DNSMASQ_UCI}.noresolv" || return 1
+		uci_private set "${DNSMASQ_UCI}.noresolv=${previous_value}" || return 1
+	elif uci_private get "${DNSMASQ_UCI}.noresolv" >/dev/null 2>&1; then
+		uci_private delete "${DNSMASQ_UCI}.noresolv" || return 1
 	fi
 }
 
@@ -4523,10 +4611,10 @@ clear_managed_dnsmasq_upstream() {
 	if [ -n "$defer_marker" ]; then
 		plugin_revision="$(yaml_file_hash "$committed")" || return 1
 	else
-		plugin_revision="$(dns_config_revision "$PLUGIN_CONFIG")" || return 1
+		plugin_revision="$(uci_config_revision "$PLUGIN_CONFIG")" || return 1
 	fi
 	[ "$(uci -q get "${section}.${MANAGED_DNSMASQ_UPSTREAM}")" = "$managed_port" ] || return 1
-	dhcp_revision="$(dns_config_revision dhcp)" || return 1
+	dhcp_revision="$(uci_config_revision dhcp)" || return 1
 	owner="$(uci -q get "${section}.${MANAGED_DNSMASQ_OWNER}")" || owner=""
 	upstream="127.0.0.1#${managed_port}"
 	load_dnsmasq_section "$upstream" "$owner" || return 1
@@ -4553,7 +4641,7 @@ clear_managed_dnsmasq_upstream() {
 		fi
 		[ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
 	else
-		dns_revision_matches "$PLUGIN_CONFIG" "$plugin_revision" || return 1
+		uci_revision_matches "$PLUGIN_CONFIG" "$plugin_revision" || return 1
 	fi
 	dnsmasq_withdraw_policy "$owner" || return 1
 	if [ "$DNSMASQ_RELOAD" = verify ] && [ ! -x /etc/init.d/dnsmasq ]; then
@@ -4573,34 +4661,15 @@ clear_managed_dnsmasq_upstream() {
 		[ "$defer_marker" != pending ] || pending_dns_unavailable || return 0
 		[ "$(yaml_file_hash "$committed")" = "$plugin_revision" ] || return 1
 	fi
-	if [ -n "$DNSMASQ_SECTION" ]; then
-		dns_edit_config dhcp "$dhcp_revision" restore_dnsmasq_config \
-			"$upstream" "$previous_present" "$previous_value" "$owner" || return 1
-		dhcp_revision="$DNS_APPLIED_REVISION"
+	# A failed withdrawal must restore the original server order. PassWall
+	# selects the first generic entry. Pin the original only when rollback
+	# is possible. UCI publishes by rename, so no file copy is needed here.
+	if [ "$DNSMASQ_ROLLBACK" = 1 ] && [ "$defer_marker" != pending ]; then
+		withdraw_dnsmasq_config "$dhcp_revision" 181<"$UCI_CONFIG_DIRECTORY/dhcp" || return 1
+	else
+		withdraw_dnsmasq_config || return 1
 	fi
-	memory_durability_barrier || return 1
-	dns_revision_matches dhcp "$dhcp_revision" || return 1
-	if [ -n "$DNSMASQ_SECTION" ]; then
-		dnsmasq_restored_state_matches "$upstream" "$previous_present" \
-			"$previous_value" || return 1
-	fi
-	if [ "$DNSMASQ_RELOAD" != skip ]; then
-		if ! reload_service_if_present /etc/init.d/dnsmasq restart "$managed_port" ||
-		   { [ "$DNSMASQ_RELOAD" = verify ] && ! wait_for_dnsmasq_frontend "$DNSMASQ_CHECK_SECTION"; }; then
-			# Keep the durable marker and the live core. If this was a
-			# working, owned route, put it back only on unchanged inputs.
-			if [ "$DNSMASQ_ROLLBACK" = 1 ] && [ "$defer_marker" != pending ] &&
-			   [ "$(yaml_file_hash "$UCI_CONFIG_DIRECTORY/$PLUGIN_CONFIG")" = "$plugin_revision" ] &&
-			   dns_port="$managed_port" redirect_mode=dnsmasq-upstream OFFICIAL_SOCKET_SNAPSHOT_READY=0 dns_port_listening; then
-				dns_edit_config dhcp "$dhcp_revision" write_dnsmasq_upstream "$upstream" "$owner" &&
-					memory_durability_barrier && dns_revision_matches dhcp "$DNS_APPLIED_REVISION" &&
-					reload_service_if_present /etc/init.d/dnsmasq restart && wait_for_dnsmasq_frontend ||
-					log_error "Unable to restore the previous dnsmasq upstream after withdrawal failed"
-			fi
-			return 1
-		fi
-	fi
-	dns_revision_matches dhcp "$dhcp_revision" || return 1
+	uci_revision_matches dhcp "$dhcp_revision" || return 1
 	# A separate interception listener can remain up while port 53 is down.
 	if [ -n "$owner" ]; then
 		[ -n "${PW_DNS_OLD:-}" ] || PW_DNS_OLD="$managed_port"
@@ -4614,34 +4683,72 @@ clear_managed_dnsmasq_upstream() {
 	clear_dnsmasq_recovery_marker "$plugin_revision"
 }
 
+restore_pinned_dhcp() {
+	# Verify the saved inode as well as the replacement. An edit on either
+	# side of the withdrawal must prevent an automatic rollback.
+	cat <&181 >"$uci_private_dir/dhcp" && [ "$(yaml_file_hash "$uci_private_dir/dhcp")" = "$1" ]
+}
+
+withdraw_dnsmasq_config() {
+	if [ -n "$DNSMASQ_SECTION" ]; then
+		dns_edit_config dhcp "$dhcp_revision" restore_dnsmasq_config \
+			"$upstream" "$previous_present" "$previous_value" "$owner" || return 1
+		dhcp_revision="$DNS_APPLIED_REVISION"
+	fi
+	memory_durability_barrier || return 1
+	uci_revision_matches dhcp "$dhcp_revision" || return 1
+	if [ -n "$DNSMASQ_SECTION" ]; then
+		dnsmasq_restored_state_matches "$upstream" "$previous_present" \
+			"$previous_value" || return 1
+	fi
+	if [ "$DNSMASQ_RELOAD" != skip ]; then
+		# Keep the rollback descriptor private across both service calls.
+		if ! reload_service_if_present /etc/init.d/dnsmasq restart "$managed_port" 181<&- ||
+		   { [ "$DNSMASQ_RELOAD" = verify ] && ! wait_for_dnsmasq_frontend "$DNSMASQ_CHECK_SECTION"; }; then
+			# Keep the durable marker and the live core. If this was a
+			# working, owned route, put it back only on unchanged inputs.
+			if [ -n "${1:-}" ] &&
+			   [ "$(yaml_file_hash "$UCI_CONFIG_DIRECTORY/$PLUGIN_CONFIG")" = "$plugin_revision" ] &&
+			   dns_port="$managed_port" redirect_mode=dnsmasq-upstream OFFICIAL_SOCKET_SNAPSHOT_READY=0 dns_port_listening; then
+				dns_edit_config dhcp "$dhcp_revision" restore_pinned_dhcp "$1" &&
+					memory_durability_barrier && uci_revision_matches dhcp "$DNS_APPLIED_REVISION" &&
+					reload_service_if_present /etc/init.d/dnsmasq restart 181<&- && wait_for_dnsmasq_frontend ||
+					log_error "Unable to restore the previous dnsmasq upstream after withdrawal failed"
+			fi
+			return 1
+		fi
+	fi
+	return 0
+}
+
 write_dnsmasq_marker() {
 	local section="${PLUGIN_CONFIG}.${PLUGIN_SECTION}"
-	dns_uci set "${section}.${MANAGED_DNSMASQ_UPSTREAM}=${dns_port}" &&
-		dns_uci set "${section}.${MANAGED_DNSMASQ_OWNER}=$1" &&
-		dns_uci set "${section}.${MANAGED_DNSMASQ_NORESOLV_PRESENT}=$2" || return 1
+	uci_private set "${section}.${MANAGED_DNSMASQ_UPSTREAM}=${dns_port}" &&
+		uci_private set "${section}.${MANAGED_DNSMASQ_OWNER}=$1" &&
+		uci_private set "${section}.${MANAGED_DNSMASQ_NORESOLV_PRESENT}=$2" || return 1
 	if [ "$2" = 1 ]; then
-		dns_uci set "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}=$3" || return 1
-	elif dns_uci get "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}" >/dev/null 2>&1; then
-		dns_uci delete "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}" || return 1
+		uci_private set "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}=$3" || return 1
+	elif uci_private get "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}" >/dev/null 2>&1; then
+		uci_private delete "${section}.${MANAGED_DNSMASQ_NORESOLV_VALUE}" || return 1
 	fi
 }
 
 write_dnsmasq_upstream() {
 	local upstream="$1" owner="$2"
-	if dns_uci get "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}" >/dev/null 2>&1; then
+	if uci_private get "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}" >/dev/null 2>&1; then
 		return 1
 	fi
-	dns_uci add_list "${DNSMASQ_UCI}.server=${upstream}" &&
-		dns_uci set "${DNSMASQ_UCI}.noresolv=1" &&
-		dns_uci set "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}=$owner"
+	uci_private add_list "${DNSMASQ_UCI}.server=${upstream}" &&
+		uci_private set "${DNSMASQ_UCI}.noresolv=1" &&
+		uci_private set "${DNSMASQ_UCI}.${DNSMASQ_OWNER_OPTION}=$owner"
 }
 
 set_dnsmasq_upstream() {
 	local upstream="127.0.0.1#${dns_port}" previous_present=0 previous_value=""
 	local plugin_revision dhcp_revision owner
 	passwall_dns_idle || return 1
-	dhcp_revision="$(dns_config_revision dhcp)" || return 1
-	plugin_revision="$(dns_config_revision "$PLUGIN_CONFIG")" || return 1
+	dhcp_revision="$(uci_config_revision dhcp)" || return 1
+	plugin_revision="$(uci_config_revision "$PLUGIN_CONFIG")" || return 1
 	load_dnsmasq_section || return 1
 	dnsmasq_takeover_is_safe || return 1
 	if previous_value="$(uci -q get "${DNSMASQ_UCI}.noresolv")"; then
@@ -4656,7 +4763,7 @@ set_dnsmasq_upstream() {
 	# Publish DHCP only after the rollback marker is durable. A pre-publication
 	# failure has no DHCP changes to revert.
 	if ! refresh_managed_config_snapshot || ! memory_durability_barrier ||
-	   ! dns_revision_matches "$PLUGIN_CONFIG" "$plugin_revision" ||
+	   ! uci_revision_matches "$PLUGIN_CONFIG" "$plugin_revision" ||
 	   ! dns_edit_config dhcp "$dhcp_revision" write_dnsmasq_upstream "$upstream" "$owner"; then
 		clear_dnsmasq_recovery_marker "$plugin_revision" || true
 		return 1
@@ -4664,8 +4771,8 @@ set_dnsmasq_upstream() {
 	dhcp_revision="$DNS_APPLIED_REVISION"
 	if ! reload_service_if_present /etc/init.d/dnsmasq restart ||
 	   ! wait_for_dnsmasq_frontend ||
-	   ! dns_revision_matches dhcp "$dhcp_revision" ||
-	   ! dns_revision_matches "$PLUGIN_CONFIG" "$plugin_revision"; then
+	   ! uci_revision_matches dhcp "$dhcp_revision" ||
+	   ! uci_revision_matches "$PLUGIN_CONFIG" "$plugin_revision"; then
 		clear_managed_dnsmasq_upstream || true
 		return 1
 	fi
@@ -4723,13 +4830,13 @@ dnsmasq_recover_registered() {
 	[ -n "$owner" ] && uci_guard_no_delta "$PLUGIN_CONFIG" &&
 		[ "$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.$MANAGED_DNSMASQ_OWNER")" = "$owner" ] &&
 		[ "$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.$MANAGED_DNSMASQ_UPSTREAM")" = "$dns_port" ] &&
-		revision="$(dns_config_revision dhcp)" &&
+		revision="$(uci_config_revision dhcp)" &&
 		[ "$(uci -q get "$DNSMASQ_UCI.$DNSMASQ_OWNER_OPTION")" = "$owner" ] || return 1
 	passwall_dns_idle && dnsmasq_retry_allowed dnsmasq-retries "$owner" &&
-		dns_revision_matches dhcp "$revision" &&
+		uci_revision_matches dhcp "$revision" &&
 		[ "$(ubus -t 2 -S call service list '{"name":"dnsmasq"}' 2>/dev/null)" = "$services" ] &&
 		reload_service_if_present /etc/init.d/dnsmasq restart &&
-		wait_for_dnsmasq_frontend && dns_revision_matches dhcp "$revision" || return 1
+		wait_for_dnsmasq_frontend && uci_revision_matches dhcp "$revision" || return 1
 	ADGUARDHOME_LOG_SILENT=0 log_error "Recovered managed dnsmasq instance $DNSMASQ_SECTION after crash"
 }
 
@@ -4776,43 +4883,43 @@ dnsmasq_integration_matches() (
 
 write_firewall_redirect() {
 	local section="firewall.${FIREWALL_SECTION}" owner family="$1"
-	if dns_uci get "$section" >/dev/null 2>&1; then
-		owner="$(dns_uci get "${section}.${FIREWALL_OWNER_OPTION}")" || owner=""
+	if uci_private get "$section" >/dev/null 2>&1; then
+		owner="$(uci_private get "${section}.${FIREWALL_OWNER_OPTION}")" || owner=""
 		if [ "$owner" != "$FIREWALL_OWNER_VALUE" ]; then
 			log_error "Refusing to overwrite the existing firewall.${FIREWALL_SECTION} section"
 			return 1
 		fi
-		dns_uci delete "$section" || return 1
+		uci_private delete "$section" || return 1
 	fi
-	dns_uci set "${section}=redirect" &&
-		dns_uci set "${section}.${FIREWALL_OWNER_OPTION}=${FIREWALL_OWNER_VALUE}" &&
-		dns_uci set "${section}.src=lan" &&
-		dns_uci set "${section}.proto=tcp udp" &&
-		dns_uci set "${section}.src_dport=53" &&
-		dns_uci set "${section}.dest_port=${dns_port}" &&
-		dns_uci set "${section}.target=DNAT" &&
-		dns_uci set "${section}.family=${family}" &&
-		dns_uci set "${section}.reflection=0"
+	uci_private set "${section}=redirect" &&
+		uci_private set "${section}.${FIREWALL_OWNER_OPTION}=${FIREWALL_OWNER_VALUE}" &&
+		uci_private set "${section}.src=lan" &&
+		uci_private set "${section}.proto=tcp udp" &&
+		uci_private set "${section}.src_dport=53" &&
+		uci_private set "${section}.dest_port=${dns_port}" &&
+		uci_private set "${section}.target=DNAT" &&
+		uci_private set "${section}.family=${family}" &&
+		uci_private set "${section}.reflection=0"
 }
 
 set_firewall_redirect() {
 	local revision family=ipv4
-	revision="$(dns_config_revision firewall)" || return 1
+	revision="$(uci_config_revision firewall)" || return 1
 	# Keep IPv6 with dnsmasq unless the supervised core owns its socket.
 	dns_ipv6_listening && family=any
 	dns_edit_config firewall "$revision" write_firewall_redirect "$family" || return 1
 	revision="$DNS_APPLIED_REVISION"
 	reload_service_if_present /etc/init.d/firewall reload &&
-		dns_revision_matches firewall "$revision"
+		uci_revision_matches firewall "$revision"
 }
 
 withdraw_firewall_rule() {
 	local section="firewall.${FIREWALL_SECTION}"
-	[ "$(dns_uci get "${section}.${FIREWALL_OWNER_OPTION}")" = "$FIREWALL_OWNER_VALUE" ] || return 1
+	[ "$(uci_private get "${section}.${FIREWALL_OWNER_OPTION}")" = "$FIREWALL_OWNER_VALUE" ] || return 1
 	if [ "$1" = disable ]; then
-		dns_uci set "${section}.enabled=0"
+		uci_private set "${section}.enabled=0"
 	else
-		[ "$(dns_uci get "${section}.enabled")" = 0 ] && dns_uci delete "$section"
+		[ "$(uci_private get "${section}.enabled")" = 0 ] && uci_private delete "$section"
 	fi
 }
 
@@ -4825,7 +4932,7 @@ clear_firewall_redirect() {
 		return 0
 	}
 	[ "$owner" = "$FIREWALL_OWNER_VALUE" ] || return 0
-	revision="$(dns_config_revision firewall)" || return 1
+	revision="$(uci_config_revision firewall)" || return 1
 	if [ "${1:-}" = pending ]; then
 		pending_dns_unavailable || return 0
 	fi
@@ -5555,6 +5662,19 @@ migrate_yaml_stage() (
 	printf '%s\n' "$normalized_hash"
 )
 
+# A committed redirect or timer edit can arrive while the core starts.
+# Finish the handoff once with those options, without cycling the writer.
+finish_core_start() {
+	local options_retried=0
+	while ! wait_for_core_ready "$dns_port" "$redirect_mode" "$work_dir" ||
+	      ! apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir"; do
+		[ "${1:-}" = orchestrate ] || [ "${SETTINGS_APPLY_ACTIVE:-0}" = 1 ] || return 1
+		clear_recorded_integration_locked >/dev/null 2>&1 || return 1
+		[ "$options_retried" = 0 ] && settings_refresh_options || return 1
+		options_retried=1
+	done
+}
+
 resume_core_and_dns() {
 	local started=0 runtime_fingerprint=""
 	local status=0
@@ -5565,15 +5685,23 @@ resume_core_and_dns() {
 		start_official_core || return 1
 		started=1
 	fi
-	wait_for_core_ready "$dns_port" "$redirect_mode" "$work_dir" || return 1
-	apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir" || return 1
+	finish_core_start || return 1
 	[ "$started" != 1 ] || record_ready_core_runtime "$runtime_fingerprint"
 }
 
 resume_yaml_runtime() {
 	local was_running="$1"
 	[ "$was_running" = 1 ] || return 0
-	load_settings || return 1
+	if [ -n "${2:-}" ]; then
+		# Only a compatible, fully committed configuration may resume
+		# the retained generation. Never start through a pending edit.
+		read_settings full && [ "$service_enabled:$memory_requested:$MEMORY_ACTIVE" = 1:1:1 ] &&
+			[ "$persistent_work_dir" = "$2" ] && [ "$MEMORY_BACKING_WORK_DIR" = "$2" ] &&
+			[ "$verbose" = "$3" ] && settings_persistent_matches 1 "$2" "$3" \
+				"$redirect_mode" 1 "$memory_writeback_interval" || return 1
+	else
+		load_settings || return 1
+	fi
 	[ "$service_enabled" = 1 ] || return 0
 	load_runtime_dns_port || return 1
 	sync_official_uci || return 1
@@ -6109,11 +6237,11 @@ yaml_update_job() {
 
 replace_tls_fingerprint() {
 	local value="$1" option="${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_TLS_FINGERPRINT}"
-	[ "$(dns_uci get "$option")" = "$2" ] || return 1
+	[ "$(uci_private get "$option")" = "$2" ] || return 1
 	if [ -n "$value" ]; then
-		dns_uci set "${option}=${value}"
+		uci_private set "${option}=${value}"
 	else
-		dns_uci delete "$option"
+		uci_private delete "$option"
 	fi
 }
 
@@ -6122,7 +6250,7 @@ restore_tls_fingerprint() {
 	# A CLI edit can arrive while the new core is waiting for its sockets.
 	# Use the same private-copy compare and rename as DNS recovery, and only
 	# replace the fingerprint originally published by this renewal.
-	if [ "$1" != "$2" ] && revision="$(dns_config_revision "$PLUGIN_CONFIG")" &&
+	if [ "$1" != "$2" ] && revision="$(uci_config_revision "$PLUGIN_CONFIG")" &&
 	   dns_edit_config "$PLUGIN_CONFIG" "$revision" replace_tls_fingerprint "$1" "$2" &&
 	   refresh_managed_config_snapshot; then
 		return 0
@@ -7047,6 +7175,11 @@ disable_official_if_linked() {
 # A committed third configuration, like an uncommitted edit, belongs to the
 # user. Only replace values that still belong to this transaction.
 settings_restore_config() {
+	local SETTINGS_FILE_REVISION
+	SETTINGS_FILE_REVISION="$(uci_config_revision "$OFFICIAL_CONFIG")" || {
+		SETTINGS_CONFLICT=1
+		return 1
+	}
 	if ! settings_persistent_matches "$old_enabled" "$old_work_dir" "$old_verbose" \
 		"$old_redirect" "$old_memory" "$old_interval"; then
 		settings_persistent_matches "$requested_enabled" "$requested_work_dir" "$requested_verbose" \
@@ -7055,11 +7188,15 @@ settings_restore_config() {
 			log_error "Settings changed during apply; leaving the new configuration intact"
 			return 1
 		}
-		memory_run_with_official_path_guard settings_commit_persistent \
+		settings_commit_persistent \
 			"$old_enabled" "$old_work_dir" "$old_verbose" \
 			"$old_redirect" "$old_memory" "$old_interval" || return 1
 	fi
-	refresh_managed_config_snapshot
+	refresh_managed_config_snapshot &&
+		[ "$(uci_config_revision "$OFFICIAL_CONFIG")" = "$SETTINGS_FILE_REVISION" ] || {
+		SETTINGS_CONFLICT=1
+		return 1
+	}
 }
 
 settings_update_locked() {
@@ -7067,9 +7204,9 @@ settings_update_locked() {
 	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
 	local expected_revision="$7" force_restart="${8:-0}" current_revision
 	local old_enabled old_work_dir old_verbose old_redirect old_memory old_interval fast_apply=0
-	local settings_unchanged=0 OFFICIAL_SOCKET_SNAPSHOT_READY=0
+	local settings_unchanged=0 OFFICIAL_SOCKET_SNAPSHOT_READY=0 SETTINGS_FILE_REVISION
 	local apply_action=orchestrate_core_locked MEMORY_STOP_REJECTED=0
-	local SETTINGS_RAM_ROLLBACK="" preview_rc=0 SETTINGS_APPLY_ACTIVE=0
+	local SETTINGS_RAM_ROLLBACK="" preview_rc=0 SETTINGS_APPLY_ACTIVE=0 monitors_attempted=0
 	case "$force_restart" in
 		0) ;;
 		1) apply_action=restart_wrapper_locked ;;
@@ -7080,6 +7217,9 @@ settings_update_locked() {
 	# that can commit UCI disabled until this second, authoritative CAS succeeds.
 	# Settings need state/mount identities; data lifecycle boundaries retain
 	# full tree validation when orchestration or write-back actually runs.
+	# Take the byte-level baseline before reading even the first field.
+	# The canonical settings revision omits aliases and unrelated options.
+	SETTINGS_FILE_REVISION="$(uci_config_revision "$OFFICIAL_CONFIG")" || return 1
 	SETTINGS_CAS_GUARD=1
 	if ! load_settings light; then
 		SETTINGS_CAS_GUARD=0
@@ -7131,10 +7271,11 @@ settings_update_locked() {
 		settings_unchanged=1
 	fi
 	if ! { [ "$settings_unchanged" = 1 ] ||
-	   memory_run_with_official_path_guard settings_commit_persistent \
+	   settings_commit_persistent \
 		"$requested_enabled" "$requested_work_dir" "$requested_verbose" \
 		"$requested_redirect" "$requested_memory" "$requested_interval"; } ||
 	   ! refresh_managed_config_snapshot; then
+		[ "$SETTINGS_CONFLICT" = 0 ] || return 1
 		if settings_restore_config; then
 			log_error "Unable to save the new AdGuard Home settings; previous settings were restored"
 			return 1
@@ -7142,20 +7283,28 @@ settings_update_locked() {
 		log_error "Unable to prove that the previous AdGuard Home settings were restored"
 		return 2
 	fi
+	if [ "$(uci_config_revision "$OFFICIAL_CONFIG")" != "$SETTINGS_FILE_REVISION" ]; then
+		SETTINGS_CONFLICT=1
+		log_error "Settings changed before apply; leaving the current service intact"
+		return 1
+	fi
 	SETTINGS_APPLY_ACTIVE=1
 	# Applying settings is also the explicit recovery action for an
 	# unverified log directory, even if the YAML and core PID are unchanged.
-	# Mark the fast path verified before touching DNS. A later integration
-	# failure cannot be handled as a preflight rejection with DNS intact.
+	# A healthy writer already passed startup stabilization. When only the
+	# DNS route needs repair, recheck its identity and inputs instead of
+	# imposing the new-process delay. apply_integration_locked rereads the
+	# settings and owned listeners on both sides of the change.
 	if [ "$fast_apply" = 1 ] &&
 	   [ ! -e "$NORMALIZER_RUNTIME_DIR/querylog-paused" ] && querylog_writer_current &&
 	   { [ "$settings_unchanged" = 1 ] || load_settings light; } &&
 	   load_runtime_dns_port && core_runtime_matches && official_socket_snapshot &&
 	   OFFICIAL_SOCKET_SNAPSHOT_READY=1 && dns_port_listening &&
-	   fast_apply=verified &&
-	   { integration_status_locked "$dns_port" "$redirect_mode" ||
+	   { { integration_status_locked "$dns_port" "$redirect_mode" && fast_apply=verified; } ||
 	     { OFFICIAL_SOCKET_SNAPSHOT_READY=0
-	       wait_for_core_ready "$dns_port" "$redirect_mode" "$work_dir" &&
+	       querylog_writer_current && core_runtime_matches &&
+	       { [ "$MEMORY_ACTIVE" != 1 ] || memory_paths_verified; } &&
+	       fast_apply=verified &&
 	       apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir" &&
 	       core_runtime_matches && dns_port_listening; }; } &&
 	   OFFICIAL_SOCKET_SNAPSHOT_READY=0 &&
@@ -7177,8 +7326,8 @@ settings_update_locked() {
 		if [ "$fast_apply" = 1 ]; then
 			memory_restart_space || preview_rc=$?
 			if [ "$preview_rc" != 0 ]; then
-				[ "$preview_rc" = 3 ] && settings_restore_config || return 2
-				return 3
+				case "$preview_rc" in 3|5) settings_restore_config || return 2 ;; *) return 2 ;; esac
+				return "$preview_rc"
 			fi
 		fi
 		SETTINGS_RAM_ROLLBACK=armed
@@ -7200,11 +7349,16 @@ settings_update_locked() {
 		# The stopped copy failed despite the preview. Restore UCI *before*
 		# starting from the retained generation. A second full orchestration
 		# would stop that same writer and retry the failed copy immediately.
-		if settings_restore_config && resume_yaml_runtime 1 &&
+		if { settings_restore_config || [ "$SETTINGS_CONFLICT" = 1 ]; } &&
+		   resume_yaml_runtime 1 "$old_work_dir" "$old_verbose" &&
 		   [ "$MEMORY_ACTIVE" = 1 ] && [ "$MEMORY_BACKING_WORK_DIR" = "$old_work_dir" ] &&
-		   sync_monitor_instance && official_running && monitors_running &&
-		   settings_persistent_matches "$old_enabled" "$old_work_dir" "$old_verbose" \
-			"$old_redirect" "$old_memory" "$old_interval"; then
+		   monitors_attempted=1 && sync_monitor_instance && official_running && monitors_running; then
+			if [ "$SETTINGS_CONFLICT" = 1 ] ||
+			   ! settings_persistent_matches "$old_enabled" "$old_work_dir" "$old_verbose" \
+				"$old_redirect" "$old_memory" "$old_interval"; then
+				log_error "RAM writer resumed; settings changed during recovery"
+				return 2
+			fi
 			log_error "RAM write-back failed; restored the previous settings and running RAM data"
 			return 4
 		fi
@@ -7216,7 +7370,9 @@ settings_update_locked() {
 	# A concurrent edit can prevent rollback after Force Apply removed the
 	# coordinator. Keep a surviving writer supervised. This does not start
 	# an idle writer or commit an edit pending in another session.
-	if [ "$force_restart:$SETTINGS_CONFLICT" = 1:1 ] && official_running && ! monitors_running; then
+	if [ "$force_restart:$monitors_attempted" = 1:0 ] &&
+	   { [ "$SETTINGS_CONFLICT" = 1 ] || [ "$SETTINGS_RAM_ROLLBACK" = resume ]; } &&
+	   official_running && ! monitors_running; then
 		service_enabled=1 sync_monitor_instance ||
 			log_error "Unable to restore the monitors for the running AdGuard Home core"
 	fi
@@ -7290,6 +7446,7 @@ settings_update_job_locked() {
 		1) terminal="failure:${expected_revision}:${candidate_revision}" ;;
 		3) terminal="failure:${expected_revision}:${candidate_revision}:capacity" ;;
 		4) terminal="failure:${expected_revision}:${candidate_revision}:resumed" ;;
+		5) terminal="failure:${expected_revision}:${candidate_revision}:readonly" ;;
 		*) terminal="indeterminate:${expected_revision}:${candidate_revision}" ;;
 	esac
 	# Even a rejection during preview can coincide with another commit.
@@ -7322,7 +7479,6 @@ official_unregistered() {
 
 orchestrate_core_locked() {
 	local runtime_fingerprint="" validation=full
-	local options_retried=0
 	# Force Apply has already checked and stopped the writer under this lock.
 	# The stopped checkpoint still validates its source and destination.
 	if [ "${2:-}" = stopped ]; then
@@ -7416,19 +7572,39 @@ orchestrate_core_locked() {
 		clear_recorded_integration_locked >/dev/null 2>&1 || true
 		return 1
 	fi
-	# If only routing or scheduling changed during startup, finish the
-	# handoff once under those settings without stopping the new core.
-	while ! wait_for_core_ready "$dns_port" "$redirect_mode" "$work_dir" ||
-	      ! apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir"; do
-		clear_recorded_integration_locked >/dev/null 2>&1 || return 1
-		[ "$options_retried" = 0 ] && [ "${SETTINGS_APPLY_ACTIVE:-0}" = 1 ] &&
-			settings_refresh_options || return 1
-		options_retried=1
-	done
+	finish_core_start orchestrate || return 1
 	# A forced Apply recreates both monitors. Publish the ready writer
 	# first so the new guard cannot mistake the old binding for this core.
 	record_ready_core_runtime "$runtime_fingerprint"
 	sync_monitor_instance
+}
+
+# This is a read-only exception. A YAML edit can precede an unsuccessful
+# reload. Never install a route here or reuse a snapshot filtered for the
+# proposed port. Return 2 for an inconclusive service lookup.
+recorded_dns_listener() {
+	local proposed="${1:-}" dns_port="" OFFICIAL_SOCKET_SNAPSHOT_READY=0
+	local AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML
+	case "$redirect_mode" in
+		dnsmasq-upstream)
+			dns_port="$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_UPSTREAM}")" || return 1
+			;;
+		redirect)
+			dns_port="$(uci -q get "firewall.${FIREWALL_SECTION}.dest_port")" || return 1
+			;;
+		*) return 1 ;;
+	esac
+	case "$dns_port" in 0*|53) return 1 ;; esac
+	[ "$dns_port" != "$proposed" ] && is_valid_port "$dns_port" || return 1
+	official_socket_snapshot || return $?
+	if [ -n "$proposed" ]; then
+		# Require the single previously bound writer, including its start time.
+		# shellcheck disable=SC2086
+		set -- $OFFICIAL_SOCKET_PIDS
+		[ "$#" = 1 ] && querylog_load_binding "$1" || return 1
+	fi
+	OFFICIAL_SOCKET_SNAPSHOT_READY=1
+	dns_port_listening && integration_matches_desired || return 1
 }
 
 reconcile_core_locked() {
@@ -7495,26 +7671,8 @@ reconcile_core_locked() {
 	fi
 	load_runtime_dns_port || {
 		if [ "$?" = 2 ]; then
-			# A read failure cannot authorize a new route. Retain only an
-			# existing, owned route to the original live TCP+UDP listener.
-			case "$redirect_mode" in
-				dnsmasq-upstream)
-					dns_port="$(uci -q get "${PLUGIN_CONFIG}.${PLUGIN_SECTION}.${MANAGED_DNSMASQ_UPSTREAM}")" || dns_port=""
-					;;
-				redirect)
-					dns_port="$(uci -q get "firewall.${FIREWALL_SECTION}.dest_port")" || dns_port=""
-					;;
-				*) dns_port="" ;;
-			esac
-			case "$dns_port" in 0*|53) dns_port="" ;; esac
-			if is_valid_port "$dns_port"; then
-				official_socket_snapshot || snapshot_rc=$?
-				[ "$snapshot_rc" != 2 ] || return 1
-				if [ "$snapshot_rc" = 0 ] && OFFICIAL_SOCKET_SNAPSHOT_READY=1 dns_port_listening &&
-				   OFFICIAL_SOCKET_SNAPSHOT_READY=1 integration_matches_desired; then
-					return 1
-				fi
-			fi
+			recorded_dns_listener && return 1
+			[ "$?" != 2 ] || return 1
 			if [ "${1:-}" != retried ] && core_respawn_pending; then
 				sleep 6 || return 1
 				reconcile_core_locked retried
@@ -7529,6 +7687,10 @@ reconcile_core_locked() {
 	official_socket_snapshot || snapshot_rc=$?
 	[ "$snapshot_rc" != 2 ] || return 1
 	if [ "$snapshot_rc" != 0 ] || ! OFFICIAL_SOCKET_SNAPSHOT_READY=1 dns_port_listening; then
+		if [ "$snapshot_rc" = 0 ]; then
+			recorded_dns_listener "$dns_port" && return 1
+			[ "$?" != 2 ] || return 1
+		fi
 		# Keep the owned route during procd's short respawn window. Start
 		# this pass over just once with a fresh settings and socket snapshot.
 		if [ "${1:-}" != retried ] && core_respawn_pending; then

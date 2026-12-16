@@ -76,7 +76,7 @@ wait_for_release() {
 [ "$mode" != exit ] || exit 0
 if [ "$mode" = failure ]; then
 	result="failure:$expected:$candidate"
-elif [ "$mode" = capacity ] || [ "$mode" = resumed ]; then
+elif [ "$mode" = capacity ] || [ "$mode" = resumed ] || [ "$mode" = readonly ]; then
 	result="failure:$expected:$candidate:$mode"
 elif [ "$mode" = mismatch ] || [ "$mode" = mismatch-full ]; then
 	result="success:$expected:0:$candidate:$expected"

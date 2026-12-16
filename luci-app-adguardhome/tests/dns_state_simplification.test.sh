@@ -121,8 +121,8 @@ refresh_managed_config_snapshot() { printf 'snapshot\n' >>"$uci_log"; }
 memory_durability_barrier() { printf 'barrier\n' >>"$uci_log"; }
 reload_service_if_present() { printf 'reload:%s:%s\n' "$1" "$2" >>"$uci_log"; }
 dnsmasq_restored_state_matches() { :; }
-dns_config_revision() { printf 'fixture\n'; }
-dns_uci() { uci -q "$@"; }
+uci_config_revision() { printf 'fixture\n'; }
+uci_private() { uci -q "$@"; }
 dns_edit_config() {
 	local package="$1"
 	shift 2
@@ -263,8 +263,8 @@ wait_for_dnsmasq_frontend() { :; }
 	mock_time=100
 	monotonic_seconds() { echo "$mock_time"; }
 	uci_guard_no_delta() { :; }
-	dns_config_revision() { echo fixture; }
-	dns_revision_matches() { [ "$*" = 'dhcp fixture' ]; }
+	uci_config_revision() { echo fixture; }
+	uci_revision_matches() { [ "$*" = 'dhcp fixture' ]; }
 	uci() {
 		case "$3" in
 			*managed_dnsmasq_upstream) echo 53335 ;;

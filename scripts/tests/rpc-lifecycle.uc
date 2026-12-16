@@ -102,7 +102,7 @@ for (let count in counts)
 	check(int(count) <= 5, `Unexpected live process count during the read: ${count}`);
 printf('RPC_LOG_BATCH_OK requests=48 readers=3 processes=%s timeout=recovered\n', join(',', counts));
 let previous = null;
-for (let mode in ['success', 'failure', 'capacity', 'resumed', 'success', 'exit', 'success', 'handoff']) {
+for (let mode in ['success', 'failure', 'capacity', 'readonly', 'resumed', 'success', 'exit', 'success', 'handoff']) {
 	writefile('/tmp/worker-mode', mode);
 	let submit = call('set_settings', settings);
 	if (mode == 'handoff') {
@@ -124,6 +124,8 @@ for (let mode in ['success', 'failure', 'capacity', 'resumed', 'success', 'exit'
 	check(!!result.indeterminate == (mode == 'exit'), `${mode}: incorrect recovery`);
 	if (mode == 'capacity')
 		check(index(result.error, 'inodes') >= 0, 'Lost RAM capacity failure');
+	if (mode == 'readonly')
+		check(index(result.error, 'read-only') >= 0, 'Lost read-only storage failure');
 	if (mode == 'resumed')
 		check(index(result.error, 'restored') >= 0, 'Lost confirmed RAM recovery');
 	check(sprintf('%J', call('get_settings_update', { token: submit.token })) == sprintf('%J', result),

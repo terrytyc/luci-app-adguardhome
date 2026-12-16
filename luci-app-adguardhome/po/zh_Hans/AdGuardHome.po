@@ -534,13 +534,19 @@ msgstr "本地模式（下次启动使用内存模式）"
 
 #. Fixed rpcd messages translated by the views at the point of display.
 msgid "Settings changed since the page was loaded"
-msgstr "页面载入后设置已变更。请刷新页面后重试。"
+msgstr "页面打开后，设置已被修改。请先记下要保留的改动，再点“重置”读取最新设置。"
+
+msgid "Local mode requires writable data. Check the read-only jail_mount entry in adguardhome.config."
+msgstr "本地模式需要写入数据目录，请检查 adguardhome.config 中将该目录设为只读的 jail_mount 项。"
 
 msgid "Settings were rejected or changed concurrently"
 msgstr "设置未通过校验，或已被其他操作修改。"
 
 msgid "Settings were not applied. Free persistent storage space or inodes for RAM write-back, then retry."
 msgstr "设置未应用。持久盘可用空间或文件节点不足，无法完成内存数据回写。请释放空间或清理多余文件后重试。"
+
+msgid "Settings were not applied. Persistent storage is read-only. Restore write access before retrying RAM write-back."
+msgstr "设置未应用。持久盘当前只读，请恢复写入权限后重试内存数据回写。"
 
 msgid "RAM write-back failed. The previous settings and service were restored. Check the log and retry write-back before rebooting."
 msgstr "内存数据回写失败，已恢复原设置和服务。请检查日志，重新回写成功后再重启设备。"
