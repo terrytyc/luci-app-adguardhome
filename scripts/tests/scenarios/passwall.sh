@@ -483,4 +483,11 @@ uci commit dhcp
 sed -i 's/127\.0\.0\.8#10553/127.0.0.1#53334/g' "$pw/var"
 run_changed_default
 [ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] || fail 'Restarted while user retained the old endpoint'
+# A leading space would leave PassWall with an empty automatic address.
+uci delete 'dhcp.@dnsmasq[0].server'
+uci add_list 'dhcp.@dnsmasq[0].server= 127.0.0.1#53335'
+uci commit dhcp
+run_changed_default
+[ "$(wc -l </tmp/pw.calls)" = "$((calls + 1))" ] &&
+	grep -Fq '127.0.0.1#53334' "$pw/var" || fail 'Reloaded with an empty automatic address'
 echo "ok - $app respects a changed DHCP default even with a matching owner"

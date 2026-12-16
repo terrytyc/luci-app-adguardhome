@@ -40,6 +40,7 @@ stale_direct() {
 
 # 0 = stale, 1 = no action, 2 = temporarily unsafe, 3 = unverified result.
 # 4 = an actual saved UCI delta prevents the helper from committing safely.
+# 5 = PassWall would select an empty automatic resolver.
 # Never start a disabled, stopped, ACL-only or manually pinned service.
 needs_refresh() {
 	local mode transaction result=0
@@ -110,16 +111,26 @@ config_allows_refresh() {
 		function first_server(servers) {
 			for (let item in type(servers) == "array" ? servers : [servers])
 				for (let server in split(item, " "))
-					if (length(server) && index(server, "/") < 0)
+					if (index(server, "/") < 0)
 						return server;
-			return "";
+			return null;
 		}
-		let first = first_server(u.get("dhcp", "@dnsmasq[0]", "server") ?? "");
-		let local = match(first, /^127\.0\.0\.1(#([0-9]+))?(,|$)/);
+		let first = first_server(u.get("dhcp", "@dnsmasq[0]", "server") ?? []);
+		// No default lets PassWall fall back normally. A leading space
+		// instead produces an empty first field, even before a valid IP.
+		if (first !== null && (!length(first) || index(first, ",") == 0)) {
+			print("empty");
+			exit(0);
+		}
+		let local = match(first ?? "", /^127\.0\.0\.1(#([0-9]+))?(,|$)/);
 		let port = local ? (local[2] ?? "53") : "";
 		print("auto:", port, ":", owner);
 	' "$pw" "$option")" || return 2
-	case "$allowed" in auto:*:*) allowed="${allowed#auto:}" ;; *) return 1 ;; esac
+	case "$allowed" in
+		auto:*:*) allowed="${allowed#auto:}" ;;
+		empty) return 5 ;;
+		*) return 1 ;;
+	esac
 	first="${allowed%%:*}"
 	owner="${allowed#*:}"
 	if [ -n "$owner" ]; then
@@ -221,6 +232,9 @@ sync_direct() {
 			1) return 0 ;;
 			2) continue ;;
 			3) return 1 ;;
+			5)
+				logger -t AdGuardHome "Skipped $pw restart: empty automatic DNS address. Check spacing in dhcp.@dnsmasq[0].server." 7>&-
+				return 0 ;;
 		esac
 		attempts=$((attempts + 1))
 		"$service" restart 7>&- || rc=$?

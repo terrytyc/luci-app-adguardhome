@@ -57,6 +57,7 @@ ucode() {
 		superseded) if [ -s "$box/events" ]; then echo auto::other; return; fi ;;
 		replaced) echo auto::other; return ;;
 		user_default) echo auto::token; return ;;
+		empty_field) echo empty; return ;;
 		retained) echo "auto:53335:${target_port:+token}"; return ;;
 	esac
 	late_edit
@@ -183,6 +184,8 @@ check() {
 		locked|pending|pending_pw|edit|late_pending|late_dhcp_pending|read_failed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15\n30\n60\n120\n240')" ] ;;
 		transient|late_cache|stale_cache|missing|disable|stopped|superseded|late_disable|late_manual|late_commit|late_dhcp)
 			[ "$(cat "$box/delays")" = "$(printf '1\n5')" ] ;;
+		empty_field) [ "$(grep -c 'empty automatic DNS address' "$box/log")" = 1 ] &&
+			[ "$(cat "$box/delays")" = 1 ] || exit 1 ;;
 		failed_fresh) grep -q 'restart returned 1' "$box/log"; [ "$(cat "$box/delays")" = 1 ] ;;
 	esac
 	case "$scenario" in
@@ -201,6 +204,7 @@ for app in passwall passwall2; do
 	check port_change 53335 53336 "$agh" restart
 	check user_default 53335 53336 "$agh" restart
 	check user_default 53335 53336 "$isp"
+	check empty_field 53335 53336 "$agh"
 	check retained 53335 53336 "$agh"
 	check retained 53335 '' "$agh"
 	check unchanged 53335 53335 "$agh"
