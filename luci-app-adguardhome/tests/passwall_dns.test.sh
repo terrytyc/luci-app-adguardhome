@@ -52,13 +52,15 @@ ucode() {
 		disabled|manual|smartdns) return 0 ;;
 		disable) [ ! -s "$box/events" ] || return 0 ;;
 		late_disable|late_manual) [ ! -f "$box/edited" ] || return 0 ;;
-		read_failed) echo auto:; return 2 ;;
+		read_failed) echo auto::; return 2 ;;
 		stop_during_check) rm -f "$box/tmp/etc/$app/var" ;;
-		superseded) if [ -s "$box/events" ]; then echo auto:other; return; fi ;;
-		replaced) echo auto:other; return ;;
+		superseded) if [ -s "$box/events" ]; then echo auto::other; return; fi ;;
+		replaced) echo auto::other; return ;;
+		user_default) echo auto::token; return ;;
+		retained) echo "auto:53335:${target_port:+token}"; return ;;
 	esac
 	late_edit
-	echo "auto:${target_port:+token}"
+	echo "auto:$target_port:${target_port:+token}"
 }
 # Both PassWall variants use sed -i even for unrelated runtime fields.
 # Change the file while the worker has the previous inode open.
@@ -157,7 +159,11 @@ check() {
 	: >"$box/log"
 	cache "$4" >"$box/tmp/etc/$app/var"
 	if [ "$scenario" = acl ]; then sed -i '/ENABLED_DEFAULT_ACL/d' "$box/tmp/etc/$app/var"; fi
-	if [ -n "$target_port" ]; then cache "127.0.0.1#$target_port"; else cache "$isp"; fi >"$box/fresh"
+	if [ -n "$target_port" ] && [ "$scenario" != user_default ]; then
+		cache "127.0.0.1#$target_port"
+	else
+		cache "$isp"
+	fi >"$box/fresh"
 	if [ "$scenario" = concurrent ] || [ "$scenario" = concurrent_failure ]; then
 		busybox ash "$box/worker" "$2" "$3" &
 		first=$!
@@ -193,6 +199,10 @@ for app in passwall passwall2; do
 	check start '' 53335 "$isp" restart
 	check stop 53335 '' "$agh" restart
 	check port_change 53335 53336 "$agh" restart
+	check user_default 53335 53336 "$agh" restart
+	check user_default 53335 53336 "$isp"
+	check retained 53335 53336 "$agh"
+	check retained 53335 '' "$agh"
 	check unchanged 53335 53335 "$agh"
 	check heal 53335 53335 "$isp" restart
 	check immediate_stop 53335 53336 "$agh" restart
