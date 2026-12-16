@@ -10,7 +10,7 @@ trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
-for name in official_stopped record_ready_core_runtime service_started stop_service wait_for_core_stopped settings_update_locked \
+for name in official_stopped record_ready_core_runtime service_started stop_service wait_for_core_stopped settings_restore_config settings_update_locked \
 	tls_refresh_locked start_official_core; do
 	eval "$(function_body "$init_file" "$name")"
 done
@@ -104,6 +104,10 @@ load_settings() {
 	memory_requested=0
 	memory_writeback_interval=60
 }
+# The injected commit failure occurs after writing the requested values.
+settings_persistent_matches() {
+	[ "$*" = '1 /etc/AdGuardHome 1 dnsmasq-upstream 1 120' ] && [ "$COMMIT_CALLS" = 1 ]
+}
 settings_current_revision() { printf '%s\n' "$revision"; }
 memory_run_with_official_path_guard() {
 	COMMIT_CALLS=$((COMMIT_CALLS + 1))
@@ -120,7 +124,7 @@ expect_log 'Applied AdGuard Home settings (enabled 1->1, DNS none->dnsmasq-upstr
 COMMIT_CALLS=0 COMMIT_FAIL_FIRST=1
 rc=0
 settings_update_locked 1 /etc/AdGuardHome 1 dnsmasq-upstream 1 120 "$revision" || rc=$?
-[ "$rc" = 1 ]
+[ "$rc" = 1 ] && [ "$COMMIT_CALLS" = 2 ]
 expect_log 'Unable to save the new AdGuard Home settings; previous settings were restored'
 
 copy_body="$(function_body "$init_file" memory_copy_live_data_locked)"

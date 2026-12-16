@@ -1822,14 +1822,34 @@ memory_verify_running_mount() (
 # it computes a bounded plan. No second shell pipeline or timer is needed.
 memory_writeback_plan() {
 	local AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML=""
-	local AGH_QUERYLOG_DATA="$1"
+	local AGH_QUERYLOG_DATA="$1" limit=120
 	export AGH_QUERYLOG_DATA
 	querylog_load_binding || AGH_QUERYLOG_BINDING=unverified
 	export AGH_QUERYLOG_BINDING AGH_QUERYLOG_STOPPED_YAML
-	run_bounded 120 2 \
+	[ "$3" != preview ] || limit=10
+	run_bounded "$limit" 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHDataPlan -x /usr/bin/ucode -- \
 		/usr/share/luci-app-adguardhome/querylog.uc plan "$MEMORY_BACKING_WORK_DIR" "$2" "$1" "$3" "${scheduled_previous:-}"
+}
+
+# Advisory only. An inconclusive preview cannot replace the authoritative
+# stopped check. Never run this for explicit stop, shutdown or package hooks.
+memory_restart_space() {
+	local verdict revision
+	querylog_writer_current || return 0
+	case "${QUERYLOG_PROCESS_STATE:-}" in T|t|Z|X) return 0 ;; esac
+	# The integration lock cannot block a user committing directly via UCI.
+	# Revalidate even on a timeout, before the caller can write new settings.
+	revision="$(dns_config_revision "$OFFICIAL_CONFIG")" || return 1
+	verdict="$(memory_writeback_plan "$MEMORY_DATA_DIR" "$MEMORY_BACKING_WORK_DIR/data" preview 2>/dev/null)" || verdict=""
+	dns_revision_matches "$OFFICIAL_CONFIG" "$revision" || {
+		SETTINGS_CONFLICT=1
+		return 1
+	}
+	[ "$verdict" = shortfall ] && querylog_writer_current || return 0
+	memory_stop_error "insufficient persistent space or inodes for RAM write-back; free space before retrying" || :
+	return 3
 }
 
 memory_copy_live_data_locked() (
@@ -3828,7 +3848,31 @@ sync_official_uci_persistent() {
 	sync_memory_data_jail_access_persistent
 }
 
+# A slow core check or startup may overlap a direct UCI commit. Only
+# redirect and the timer are independent of the inputs already checked.
+# Accept a new pair only with a complete matching snapshot and no overlay.
+settings_refresh_options() {
+	local mode interval
+	[ "${SETTINGS_APPLY_ACTIVE:-0}" = 1 ] || return 1
+	mode="$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.redirect")" &&
+		interval="$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.memory_writeback_interval")" || return 1
+	case "$mode" in none|redirect|dnsmasq-upstream) ;; *) return 1 ;; esac
+	[ "$mode:$interval" != "$redirect_mode:$memory_writeback_interval" ] &&
+		[ "$(normalize_memory_writeback_interval "$interval")" = "$interval" ] &&
+		settings_persistent_matches "$service_enabled" "$persistent_work_dir" "$verbose" \
+			"$mode" "$memory_requested" "$interval" || return 1
+	redirect_mode="$mode"
+	memory_writeback_interval="$interval"
+}
+
 sync_official_uci() {
+	# Do not enter the repair transaction with stale managed values. Its
+	# compensating file restore would itself be a write on failure.
+	if [ "${SETTINGS_APPLY_ACTIVE:-0}" = 1 ]; then
+		managed_fields_match "$service_enabled" "$persistent_work_dir" "$verbose" \
+			"$redirect_mode" "$memory_requested" "$memory_writeback_interval" ||
+			settings_refresh_options || return 1
+	fi
 	memory_run_with_official_path_guard sync_official_uci_persistent || return 1
 	refresh_managed_config_snapshot
 }
@@ -6212,6 +6256,7 @@ memory_deactivate_locked() {
 	[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped ||
 		log_error "Unable to check stopped RAM query log space"
 	memory_copy_stopped_data_locked || {
+		[ "${SETTINGS_RAM_ROLLBACK:-}" != armed ] || SETTINGS_RAM_ROLLBACK=resume
 		memory_stop_error "write-back, pruning or sync failed"
 		return 1
 	}
@@ -6998,6 +7043,25 @@ disable_official_if_linked() {
 	"$OFFICIAL_SERVICE" disable >/dev/null 2>&1
 }
 
+# Called under settings_update_locked with its original and proposed values.
+# A committed third configuration, like an uncommitted edit, belongs to the
+# user. Only replace values that still belong to this transaction.
+settings_restore_config() {
+	if ! settings_persistent_matches "$old_enabled" "$old_work_dir" "$old_verbose" \
+		"$old_redirect" "$old_memory" "$old_interval"; then
+		settings_persistent_matches "$requested_enabled" "$requested_work_dir" "$requested_verbose" \
+			"$requested_redirect" "$requested_memory" "$requested_interval" || {
+			SETTINGS_CONFLICT=1
+			log_error "Settings changed during apply; leaving the new configuration intact"
+			return 1
+		}
+		memory_run_with_official_path_guard settings_commit_persistent \
+			"$old_enabled" "$old_work_dir" "$old_verbose" \
+			"$old_redirect" "$old_memory" "$old_interval" || return 1
+	fi
+	refresh_managed_config_snapshot
+}
+
 settings_update_locked() {
 	local requested_enabled="$1" requested_work_dir="${2%/}" requested_verbose="$3"
 	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
@@ -7005,12 +7069,13 @@ settings_update_locked() {
 	local old_enabled old_work_dir old_verbose old_redirect old_memory old_interval fast_apply=0
 	local settings_unchanged=0 OFFICIAL_SOCKET_SNAPSHOT_READY=0
 	local apply_action=orchestrate_core_locked MEMORY_STOP_REJECTED=0
+	local SETTINGS_RAM_ROLLBACK="" preview_rc=0 SETTINGS_APPLY_ACTIVE=0
 	case "$force_restart" in
 		0) ;;
 		1) apply_action=restart_wrapper_locked ;;
 		*) return 1 ;;
 	esac
-	SETTINGS_CORE_RESTARTED=1
+	SETTINGS_CORE_RESTARTED=1 SETTINGS_CONFLICT=0
 	# run_locked() has acquired the integration lock.  Keep every recovery path
 	# that can commit UCI disabled until this second, authoritative CAS succeeds.
 	# Settings need state/mount identities; data lifecycle boundaries retain
@@ -7048,6 +7113,11 @@ settings_update_locked() {
 	   validate_work_dir_mount_dependency "$persistent_work_dir"; then
 		fast_apply=1
 	fi
+	# Check before writing UCI or withdrawing the working DNS route. The
+	# active generation may belong to a different path than the requested one.
+	if [ "$fast_apply:${MEMORY_ACTIVE:-0}:${MEMORY_STATE_VALIDATED:-0}" = 0:1:1 ]; then
+		memory_restart_space || return $?
+	fi
 	# Canonical values alone can conceal missing fields or aliases such as
 	# enabled=yes. Only exact persisted values may skip the write transaction.
 	if [ "$old_enabled" = "$requested_enabled" ] &&
@@ -7065,23 +7135,24 @@ settings_update_locked() {
 		"$requested_enabled" "$requested_work_dir" "$requested_verbose" \
 		"$requested_redirect" "$requested_memory" "$requested_interval"; } ||
 	   ! refresh_managed_config_snapshot; then
-		if memory_run_with_official_path_guard settings_commit_persistent \
-			"$old_enabled" "$old_work_dir" "$old_verbose" \
-			"$old_redirect" "$old_memory" "$old_interval" >/dev/null 2>&1 &&
-		   refresh_managed_config_snapshot >/dev/null 2>&1; then
+		if settings_restore_config; then
 			log_error "Unable to save the new AdGuard Home settings; previous settings were restored"
 			return 1
 		fi
 		log_error "Unable to prove that the previous AdGuard Home settings were restored"
 		return 2
 	fi
+	SETTINGS_APPLY_ACTIVE=1
 	# Applying settings is also the explicit recovery action for an
 	# unverified log directory, even if the YAML and core PID are unchanged.
+	# Mark the fast path verified before touching DNS. A later integration
+	# failure cannot be handled as a preflight rejection with DNS intact.
 	if [ "$fast_apply" = 1 ] &&
 	   [ ! -e "$NORMALIZER_RUNTIME_DIR/querylog-paused" ] && querylog_writer_current &&
 	   { [ "$settings_unchanged" = 1 ] || load_settings light; } &&
 	   load_runtime_dns_port && core_runtime_matches && official_socket_snapshot &&
 	   OFFICIAL_SOCKET_SNAPSHOT_READY=1 && dns_port_listening &&
+	   fast_apply=verified &&
 	   { integration_status_locked "$dns_port" "$redirect_mode" ||
 	     { OFFICIAL_SOCKET_SNAPSHOT_READY=0
 	       wait_for_core_ready "$dns_port" "$redirect_mode" "$work_dir" &&
@@ -7095,6 +7166,23 @@ settings_update_locked() {
 		return 0
 	fi
 	OFFICIAL_SOCKET_SNAPSHOT_READY=0
+	# A procd respawn may precede refresh of the log binding. It still
+	# needs one rollback, but cannot authorize log cleanup or bypass
+	# the verified RAM path and writer checks at the stop boundary.
+	if [ "$old_enabled:$old_memory:${MEMORY_ACTIVE:-0}:${MEMORY_STATE_VALIDATED:-0}" = 1:1:1:1 ] &&
+	   [ "$old_work_dir" = "$MEMORY_BACKING_WORK_DIR" ] &&
+	   { querylog_writer_current || official_running; }; then
+		# The fast path was considered, but a changed YAML or startup input
+		# requires a restart. DNS and monitors have not been touched yet.
+		if [ "$fast_apply" = 1 ]; then
+			memory_restart_space || preview_rc=$?
+			if [ "$preview_rc" != 0 ]; then
+				[ "$preview_rc" = 3 ] && settings_restore_config || return 2
+				return 3
+			fi
+		fi
+		SETTINGS_RAM_ROLLBACK=armed
+	fi
 	if "$apply_action" "$old_work_dir"; then
 		if [ "$force_restart" = 1 ]; then
 			if [ "$requested_enabled" = 1 ]; then
@@ -7108,17 +7196,32 @@ settings_update_locked() {
 		return 0
 	fi
 	log_error "Unable to apply the new AdGuard Home settings; restoring the previous settings"
-	if memory_run_with_official_path_guard settings_commit_persistent \
-		"$old_enabled" "$old_work_dir" "$old_verbose" \
-		"$old_redirect" "$old_memory" "$old_interval" &&
-	   refresh_managed_config_snapshot &&
+	if [ "$SETTINGS_RAM_ROLLBACK" = resume ]; then
+		# The stopped copy failed despite the preview. Restore UCI *before*
+		# starting from the retained generation. A second full orchestration
+		# would stop that same writer and retry the failed copy immediately.
+		if settings_restore_config && resume_yaml_runtime 1 &&
+		   [ "$MEMORY_ACTIVE" = 1 ] && [ "$MEMORY_BACKING_WORK_DIR" = "$old_work_dir" ] &&
+		   sync_monitor_instance && official_running && monitors_running &&
+		   settings_persistent_matches "$old_enabled" "$old_work_dir" "$old_verbose" \
+			"$old_redirect" "$old_memory" "$old_interval"; then
+			log_error "RAM write-back failed; restored the previous settings and running RAM data"
+			return 4
+		fi
+	elif settings_restore_config &&
 	   { [ "$MEMORY_STOP_REJECTED" = 1 ] || orchestrate_core_locked; }; then
 		log_error "Restored the previous AdGuard Home settings after apply failed"
 		return 1
-	else
-		log_error "Unable to fully restore the previous AdGuard Home settings"
-		return 2
 	fi
+	# A concurrent edit can prevent rollback after Force Apply removed the
+	# coordinator. Keep a surviving writer supervised. This does not start
+	# an idle writer or commit an edit pending in another session.
+	if [ "$force_restart:$SETTINGS_CONFLICT" = 1:1 ] && official_running && ! monitors_running; then
+		service_enabled=1 sync_monitor_instance ||
+			log_error "Unable to restore the monitors for the running AdGuard Home core"
+	fi
+	log_error "Unable to fully restore the previous AdGuard Home settings"
+	return 2
 }
 
 settings_update_job_locked() {
@@ -7127,8 +7230,8 @@ settings_update_job_locked() {
 	local requested_redirect="$4" requested_memory="$5" requested_interval="$6"
 	local expected_revision="$7" token="$8" candidate_revision="$9"
 	local force_restart="${10:-0}"
-	local calculated_revision current_revision restarted=0 settings_rc terminal
-	local SETTINGS_CORE_RESTARTED=1
+	local calculated_revision current_revision="" restarted=0 settings_rc terminal
+	local SETTINGS_CORE_RESTARTED=1 SETTINGS_CONFLICT=0
 
 	case "$force_restart" in 0|1) ;; *) return 1 ;; esac
 	yaml_job_hash_valid "$expected_revision" || return 1
@@ -7185,8 +7288,20 @@ settings_update_job_locked() {
 			terminal="indeterminate:${expected_revision}:${candidate_revision}"
 			;;
 		1) terminal="failure:${expected_revision}:${candidate_revision}" ;;
+		3) terminal="failure:${expected_revision}:${candidate_revision}:capacity" ;;
+		4) terminal="failure:${expected_revision}:${candidate_revision}:resumed" ;;
 		*) terminal="indeterminate:${expected_revision}:${candidate_revision}" ;;
 	esac
+	# Even a rejection during preview can coincide with another commit.
+	# Update the recovery copy only from a fresh, complete saved config.
+	# Never commit a staged edit or reapply the superseded request.
+	if { [ "$SETTINGS_CONFLICT" = 1 ] || [ "$settings_rc" = 2 ] ||
+	     { [ -n "$current_revision" ] && [ "$current_revision" != "$candidate_revision" ]; }; } &&
+	   read_settings && settings_persistent_matches "$service_enabled" "$persistent_work_dir" \
+		"$verbose" "$redirect_mode" "$memory_requested" "$memory_writeback_interval"; then
+		refresh_managed_config_snapshot ||
+			log_error "Unable to update the recovery copy after a concurrent settings change"
+	fi
 	write_yaml_job_state "$token" "$terminal" >/dev/null 2>&1 || true
 	return 1
 }
@@ -7207,6 +7322,7 @@ official_unregistered() {
 
 orchestrate_core_locked() {
 	local runtime_fingerprint="" validation=full
+	local options_retried=0
 	# Force Apply has already checked and stopped the writer under this lock.
 	# The stopped checkpoint still validates its source and destination.
 	if [ "${2:-}" = stopped ]; then
@@ -7231,6 +7347,9 @@ orchestrate_core_locked() {
 	# In particular an out-of-band YAML edit must not turn a healthy
 	# RAM service into a stopped generation that cannot be restarted.
 	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_paths_verified || return 1
+	if [ "${2:-}" = reload ] && [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
+		memory_restart_space || return 1
+	fi
 	disable_official_if_linked || return 1
 	clear_recorded_integration_locked || return 1
 	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
@@ -7251,6 +7370,10 @@ orchestrate_core_locked() {
 		   memory_resume_checkpoint; then
 			log_error "Verified stopped RAM checkpoint from package upgrade"
 		elif ! memory_copy_stopped_data_locked; then
+			if [ "${SETTINGS_RAM_ROLLBACK:-}" = armed ]; then
+				SETTINGS_RAM_ROLLBACK=resume
+				return 1
+			fi
 			# Force Apply may already have removed both procd monitors.
 			resume_yaml_runtime 1 >/dev/null 2>&1 && sync_monitor_instance ||
 				log_error "Unable to restore AdGuard Home and its monitors after RAM write-back failure"
@@ -7293,14 +7416,15 @@ orchestrate_core_locked() {
 		clear_recorded_integration_locked >/dev/null 2>&1 || true
 		return 1
 	fi
-	if ! wait_for_core_ready "$dns_port" "$redirect_mode" "$work_dir"; then
-		clear_recorded_integration_locked >/dev/null 2>&1 || true
-		return 1
-	fi
-	if ! apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir"; then
-		clear_recorded_integration_locked >/dev/null 2>&1 || true
-		return 1
-	fi
+	# If only routing or scheduling changed during startup, finish the
+	# handoff once under those settings without stopping the new core.
+	while ! wait_for_core_ready "$dns_port" "$redirect_mode" "$work_dir" ||
+	      ! apply_integration_locked "$dns_port" "$redirect_mode" "$work_dir"; do
+		clear_recorded_integration_locked >/dev/null 2>&1 || return 1
+		[ "$options_retried" = 0 ] && [ "${SETTINGS_APPLY_ACTIVE:-0}" = 1 ] &&
+			settings_refresh_options || return 1
+		options_retried=1
+	done
 	# A forced Apply recreates both monitors. Publish the ready writer
 	# first so the new guard cannot mistake the old binding for this core.
 	record_ready_core_runtime "$runtime_fingerprint"
@@ -8242,7 +8366,7 @@ stop_service() {
 }
 
 reload_service() {
-	run_locked orchestrate_core_locked
+	run_locked orchestrate_core_locked "" reload
 }
 
 restart() {

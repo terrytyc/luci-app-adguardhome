@@ -850,6 +850,23 @@ assert.equal(writeSandbox.api.replace_yaml_job(token, 'invalid'), false);
 assert.equal(writeFixture.entries.size, 0, 'invalid state bytes must be rejected before staging');
 console.log('shared atomic job writer creation/replacement policy tests passed');
 
+// Report the operation holding the shared lock, even across different views.
+resetWrites();
+writeFixture.busy = true;
+const tryWrite = kind => writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, kind);
+assert.equal(tryWrite('settings').error, 'The plugin is busy. Try again shortly.');
+for (const [ holder, caller, label ] of [
+	[ 'settings', 'writeback', 'A settings update' ],
+	[ 'writeback', 'settings', 'RAM write-back' ],
+	[ 'yaml', 'settings', 'A YAML update' ],
+]) {
+	const record = `pending:${expectedHash}:${candidateHash}:${holder}\n`;
+	writeFixture.entries.set(jobPath, record);
+	assert.equal(tryWrite(caller).error, `${label} is in progress. Try again shortly.`);
+	assert.equal(tryWrite(holder).token, token);
+	assert.equal(writeFixture.entries.get(jobPath), record);
+}
+
 resetWrites();
 writeFixture.entries.set(jobPath, pending);
 writeFixture.busy = true;
@@ -880,10 +897,10 @@ for (const state of [ 'pending', 'running:123' ]) {
 	writeFixture.busy = true;
 	for (const method of [ false, true, 'writeback' ])
 		assert.match(writeSandbox.api.update_job_status(token, method).error, /unavailable/);
-	assert.match(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml').error, /in progress/);
+	assert.equal(tryWrite('yaml').error, 'Another operation is in progress. Try again shortly.');
 	assert.equal(writeFixture.entries.get(jobPath), legacy);
 	writeFixture.busy = false;
-	assert.match(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml').error, /interrupted/);
+	assert.equal(tryWrite('yaml').error, 'A previous operation was interrupted. Reload the page before trying again.');
 	assert.match(writeFixture.entries.get(jobPath), /^indeterminate:/);
 	assert.equal(writeSandbox.api.prepare_yaml_job('5'.repeat(32), expectedHash, candidateHash, 'yaml').reused, false);
 	assert.match(writeSandbox.api.update_job_status(token, false).error, /unavailable/);

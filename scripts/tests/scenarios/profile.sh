@@ -81,7 +81,7 @@ for mode do
 	# Use a normalized YAML baseline and verify actual procd process IDs.
 	if [ "${AGH_PROFILE_DNS:-0}" = 1 ]; then
 		for force in false true; do
-			old_core=$(pidof AdGuardHome)
+			old_core=$(core_pid)
 			old=$(ubus -S call service list '{"name":"AdGuardHome"}')
 			case "$force" in
 				false) label=apply limit=360 ;;
@@ -97,7 +97,7 @@ for mode do
 			for name in core monitor querylog_monitor; do
 				if [ "$name" = core ]; then
 					previous="$old_core"
-					current=$(pidof AdGuardHome)
+					current=$(core_pid)
 				else
 					key="@.AdGuardHome.instances.$name.pid"
 					previous=$(jsonfilter -s "$old" -e "$key")

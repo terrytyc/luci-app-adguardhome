@@ -164,7 +164,7 @@ check_route initial "$direct"
 # The discarded monitor must neither delay deletion nor change DNS on release.
 (
 	pid=$(ubus -S call service list '{"name":"AdGuardHome"}' | jsonfilter -e '@.AdGuardHome.instances.monitor.pid')
-	core=$(pidof AdGuardHome)
+	core=$(core_pid)
 	[ -n "$pid" ] && [ -n "$core" ] && [ "/proc/$core/exe" -ef /usr/bin/AdGuardHome ] || fail 'Missing supervised processes'
 	exec 9>/var/lock/AdGuardHome-integration.lock
 	/usr/bin/flock -x 9
@@ -298,13 +298,13 @@ check_core_loss separate- "$standalone"
 
 # A frozen core still owns its sockets. Stop only the real executable,
 # not its supervising jail, and require recovery without replacing the PID.
-frozen=$(pidof AdGuardHome)
+frozen=$(core_pid)
 [ -n "$frozen" ] && [ "/proc/$frozen/exe" -ef /usr/bin/AdGuardHome ] || fail 'Expected one real core'
 kill -STOP "$frozen"
 check_route frozen "$isp" "$standalone"
 kill -CONT "$frozen"
 check_route thawed "$direct" "$standalone"
-[ "$(pidof AdGuardHome)" = "$frozen" ] || fail 'Replaced the paused core'
+[ "$(core_pid)" = "$frozen" ] || fail 'Replaced the paused core'
 
 # Hold the real advisory lock through the first early check. A single
 # bounded follow-up must repair the handoff without manual reconciliation.
@@ -332,7 +332,7 @@ kill -CONT "$frozen"
 uci revert adguardhome
 "$coordinator" reconcile || fail 'Reconciliation after discarding a staged edit'
 check_route pending-restored "$direct" "$standalone"
-[ "$(pidof AdGuardHome)" = "$frozen" ] || fail 'Replaced the writer after staged edit'
+[ "$(core_pid)" = "$frozen" ] || fail 'Replaced the writer after staged edit'
 
 "$coordinator" stop || fail 'AGH stop with separate listener'
 check_route separate-stop "$isp" "$standalone"

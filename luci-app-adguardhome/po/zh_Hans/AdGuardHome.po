@@ -539,6 +539,12 @@ msgstr "页面载入后设置已变更。请刷新页面后重试。"
 msgid "Settings were rejected or changed concurrently"
 msgstr "设置未通过校验，或已被其他操作修改。"
 
+msgid "Settings were not applied. Free persistent storage space or inodes for RAM write-back, then retry."
+msgstr "设置未应用。持久盘可用空间或文件节点不足，无法完成内存数据回写。请释放空间或清理多余文件后重试。"
+
+msgid "RAM write-back failed. The previous settings and service were restored. Check the log and retry write-back before rebooting."
+msgstr "内存数据回写失败，已恢复原设置和服务。请检查日志，重新回写成功后再重启设备。"
+
 msgid "The settings update was interrupted; reload the current settings before editing them again"
 msgstr "设置更新已中断。请重新载入当前设置后再编辑。"
 
@@ -593,17 +599,29 @@ msgstr "随软件包提供的 YAML 模板不可用或未通过安全检查。"
 msgid "Invalid YAML content"
 msgstr "YAML 内容无效。"
 
-msgid "YAML updates are temporarily unavailable during package maintenance"
-msgstr "软件包维护期间暂时无法更新 YAML。"
+msgid "Configuration changes and RAM write-back are unavailable during package maintenance"
+msgstr "软件包维护期间暂时无法保存设置、更新 YAML 或回写内存数据。"
 
-msgid "Another YAML update is already in progress"
-msgstr "已有 YAML 更新任务正在运行。"
+msgid "A settings update is in progress. Try again shortly."
+msgstr "正在应用设置。请稍后重试。"
 
-msgid "Another YAML update is still finishing"
-msgstr "上一次 YAML 更新尚未完成。"
+msgid "RAM write-back is in progress. Try again shortly."
+msgstr "正在回写内存数据。请稍后重试。"
 
-msgid "A previous YAML update was interrupted; reload the YAML before editing it again"
-msgstr "上一次 YAML 更新已中断。请重新载入 YAML 后再编辑。"
+msgid "A YAML update is in progress. Try again shortly."
+msgstr "正在更新 YAML。请稍后重试。"
+
+msgid "Another operation is in progress. Try again shortly."
+msgstr "其他操作正在进行。请稍后重试。"
+
+msgid "The plugin is busy. Try again shortly."
+msgstr "插件正忙。请稍后重试。"
+
+msgid "Unable to recover the interrupted operation record"
+msgstr "无法恢复已中断的操作记录。"
+
+msgid "A previous operation was interrupted. Reload the page before trying again."
+msgstr "上一次操作已中断。请刷新页面后重试。"
 
 msgid "YAML update job is unavailable"
 msgstr "无法获取 YAML 更新任务。"
@@ -644,35 +662,35 @@ msgstr "浏览器不支持 Web Crypto 的 getRandomValues()，无法为 BCrypt �
 msgid "Invalid or missing YAML revision"
 msgstr "YAML 的版本标识无效或缺失。"
 
-msgid "YAML update state is unavailable"
-msgstr "无法访问 YAML 更新任务的状态记录。"
+msgid "Operation records are unavailable"
+msgstr "无法访问操作记录。"
 
-msgid "YAML update state is unsafe"
-msgstr "YAML 更新任务的状态记录未通过安全检查。"
+msgid "Operation records failed validation"
+msgstr "操作记录未通过安全检查。"
 
-msgid "YAML update maintenance marker is unsafe"
-msgstr "YAML 更新维护标记未通过安全检查。"
+msgid "The package maintenance marker failed validation"
+msgstr "软件包维护标记未通过安全检查。"
 
-msgid "YAML update lock is unavailable"
-msgstr "无法访问 YAML 更新锁文件。"
+msgid "The shared operation lock is unavailable"
+msgstr "无法访问共享操作锁文件。"
 
-msgid "YAML update lock is unsafe"
-msgstr "YAML 更新锁文件未通过安全检查。"
+msgid "The shared operation lock failed validation"
+msgstr "共享操作锁文件未通过安全检查。"
 
-msgid "Unable to secure YAML update lock"
-msgstr "无法为 YAML 更新锁文件设置所有者或访问权限。"
+msgid "Unable to secure the shared operation lock"
+msgstr "无法为共享操作锁文件设置所有者或访问权限。"
 
-msgid "YAML update lock failed"
-msgstr "获取 YAML 更新锁失败。"
+msgid "Unable to acquire the shared operation lock"
+msgstr "无法获取共享操作锁。"
 
-msgid "Unable to create YAML update state"
-msgstr "无法为 YAML 更新任务创建状态记录。"
+msgid "Unable to create an operation record"
+msgstr "无法创建操作记录。"
 
-msgid "Unable to archive completed YAML update state"
-msgstr "无法归档已完成的 YAML 更新任务记录。"
+msgid "Unable to archive the completed operation"
+msgstr "无法归档已完成的操作记录。"
 
-msgid "Unable to clean completed YAML update state"
-msgstr "无法清理已完成的 YAML 更新任务记录。"
+msgid "Unable to remove old operation records"
+msgstr "无法清理旧的操作记录。"
 
 msgid "Unsafe YAML staging path"
 msgstr "YAML 配置临时文件的路径未通过安全检查。"

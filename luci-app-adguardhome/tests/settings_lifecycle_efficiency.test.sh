@@ -273,6 +273,179 @@ done
 	assert_count 0 commit
 )
 
+# A plain save or DNS-only switch must avoid the stopped-copy planner.
+# A failed input comparison falls back to a guarded restart. By then a
+# different interval may already have been committed.
+for change in capacity force-capacity yaml-drift preview-edit preview-pending late-copy late-edit late-monitor late-respawn late-recovery-edit; do (
+	reset_settings_fixture
+	MEMORY_STATE_VALIDATED=1 MEMORY_DATA_DIR=/ram/data
+	revision="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 1 60)"
+	desired=dnsmasq-upstream seconds=60 flag=0
+	case "$change" in
+		capacity) desired=none ;;
+		yaml-drift) seconds=120 BASELINE_OK=0 ;;
+		late-respawn) flag=1 seconds=120; printf '%s:0|stale\n' "$$" >"$NORMALIZER_RUNTIME_DIR/querylog-runtime" ;;
+		*) flag=1 seconds=120 ;;
+	esac
+	candidate="$(settings_values_revision 1 /persistent 0 "$desired" 1 "$seconds")"
+	dns_config_revision() { echo original; }
+	dns_revision_matches() {
+		case "$change" in
+			preview-edit) STORED_MODE=redirect ;;
+			preview-pending) STORED_MODE=redirect PENDING_AT_CHECK=1 ;;
+			*) return 0 ;;
+		esac
+		return 1
+	}
+	memory_writeback_plan() {
+		[ "$1:$2:$3" = /ram/data:/persistent/data:preview ] || exit 9
+		count preview
+		case "$change" in late-*) return 0 ;; esac
+		echo shortfall
+	}
+	memory_stop_error() { return 1; }
+	restart_wrapper_locked() {
+		[ "$SETTINGS_RAM_ROLLBACK" = armed ] || exit 1
+		record stop
+		SETTINGS_RAM_ROLLBACK=resume
+		if [ "$change" = late-edit ]; then STORED_ENABLED=0 RAW_ENABLED=0; fi
+		return 1
+	}
+	resume_yaml_runtime() {
+		[ "$1:$STORED_INTERVAL:$STORED_ENABLED" = 1:60:1 ] || exit 1
+		record resume
+		if [ "$change" = late-recovery-edit ]; then STORED_INTERVAL=180 RAW_INTERVAL=180; fi
+	}
+	monitors_running() { [ "$change" != late-monitor ]; }
+	rc=0
+	settings_update_job_locked 1 /persistent 0 "$desired" 1 "$seconds" \
+		"$revision" "$token" "$candidate" "$flag" || rc=$?
+	result="$(tail -n 1 "$states")"
+	case "$change" in
+		capacity)
+			[ "$rc" = 0 ] && [ "$STORED_MODE" = none ] || exit 1
+			assert_count 0 preview
+			exit 0 ;;
+		force-capacity|yaml-drift)
+			[ "$result" = "failure:$revision:$candidate:capacity" ] && [ ! -s "$events" ] || exit 1
+			[ "$STORED_INTERVAL" = 60 ]
+			[ "$flag" = 0 ] || assert_count 0 commit ;;
+		preview-edit|preview-pending)
+			assert_count 0 commit
+			if [ "$change" = preview-edit ]; then assert_count 1 snapshot; else assert_count 0 snapshot; fi
+			[ "$STORED_MODE" = redirect ] && [ ! -s "$events" ] || exit 1 ;;
+		late-edit)
+			[ "$result" = "indeterminate:$revision:$candidate" ] &&
+				[ "$(cat "$events")" = stop ] && [ "$STORED_ENABLED" = 0 ] || exit 1 ;;
+		late-copy|late-monitor|late-respawn|late-recovery-edit)
+			[ "$(cat "$events")" = "$(printf 'stop\nresume\nmonitor')" ]
+			if [ "$change" = late-copy ] || [ "$change" = late-respawn ]; then
+				[ "$result" = "failure:$revision:$candidate:resumed" ]
+			else
+				[ "$result" = "indeterminate:$revision:$candidate" ]
+			fi ;;
+	esac
+	[ "$rc" = 1 ]
+	if [ "$change" = late-recovery-edit ]; then [ "$STORED_INTERVAL" = 180 ] || exit 1; fi
+	if [ "$change" = late-respawn ]; then assert_count 0 preview; else assert_count 1 preview; fi
+); done
+
+# A concurrent committed edit still belongs to the user if the failure is
+# unrelated to RAM. Neither a failed save nor a failed apply may replace it.
+for fault in save apply; do (
+	reset_settings_fixture
+	STORED_RAM=0 RAW_MEMORY=0 RAM_ACTIVE=0
+	revision="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 0 60)"
+	external_edit() {
+		STORED_ENABLED=0 RAW_ENABLED=0
+		return 1
+	}
+	if [ "$fault" = save ]; then
+		refresh_managed_config_snapshot() { external_edit; }
+	fi
+	restart_wrapper_locked() { record apply; external_edit; }
+	rc=0
+	settings_update_locked 1 /persistent 0 dnsmasq-upstream 0 120 "$revision" 1 || rc=$?
+	[ "$rc" = 2 ] && [ "$STORED_ENABLED:$STORED_INTERVAL" = 0:120 ] || exit 1
+	if [ "$fault" = save ]; then [ ! -s "$events" ]; else [ "$(cat "$events")" = apply ]; fi
+	assert_count 1 commit
+); done
+
+# A core validation may overlap another commit. A new redirect or timer
+# can be adopted in place. Other inputs must not enter a stale write.
+for edit in mode interval staged verbose disabled invalid same; do (
+	reset_settings_fixture
+	STORED_RAM=0 RAW_MEMORY=0 RAM_ACTIVE=0
+	SETTINGS_APPLY_ACTIVE=1
+	load_settings light
+	memory_run_with_official_path_guard() { record "sync:$redirect_mode:$memory_writeback_interval"; }
+	case "$edit" in
+		same) ;;
+		mode) STORED_MODE=none ;;
+		interval) RAW_INTERVAL=120 ;;
+		invalid) RAW_INTERVAL=abc ;;
+		disabled) RAW_ENABLED=0 ;;
+		verbose) STORED_VERBOSE=1 RAW_INTERVAL=120 ;;
+		staged) STORED_MODE=redirect PENDING_AT_CHECK=1 ;;
+	esac
+	rc=0
+	sync_official_uci || rc=$?
+	case "$edit" in
+		same) [ "$rc:$(cat "$events")" = 0:sync:dnsmasq-upstream:60 ] ;;
+		mode) [ "$rc:$(cat "$events")" = 0:sync:none:60 ] ;;
+		interval) [ "$rc:$(cat "$events")" = 0:sync:dnsmasq-upstream:120 ] ;;
+		*) [ "$rc" = 1 ] && [ ! -s "$events" ] || exit 1 ;;
+	esac
+	assert_count 0 commit
+); done
+
+# A failed force operation cannot leave a running writer without monitors,
+# or start it when the user already stopped it.
+for writer in live stopped; do (
+	reset_settings_fixture
+	STORED_RAM=0 RAW_MEMORY=0 RAM_ACTIVE=0
+	revision="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 0 60)"
+	official_running() { [ "$writer" = live ]; }
+	monitors_running() { return 1; }
+	restart_wrapper_locked() { record apply; STORED_VERBOSE=1; return 1; }
+	rc=0
+	settings_update_locked 1 /persistent 0 dnsmasq-upstream 0 120 "$revision" 1 || rc=$?
+	[ "$rc:$STORED_VERBOSE:$STORED_INTERVAL" = 2:1:120 ]
+	if [ "$writer" = live ]; then
+		[ "$(cat "$events")" = "$(printf 'apply\nmonitor')" ]
+	else
+		[ "$(cat "$events")" = apply ]
+	fi
+	assert_count 1 commit
+); done
+
+# An independent commit accepted while the new process is becoming ready
+# must also reach the last-known configuration copy. Never save an overlay.
+for edit in committed snapshot-error pending; do (
+	reset_settings_fixture
+	revision="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 1 60)"
+	candidate="$revision"
+	refresh_managed_config_snapshot() {
+		record "snapshot:$STORED_INTERVAL"
+		[ "$STORED_INTERVAL" != 120 ] || [ "$edit" != snapshot-error ]
+	}
+	restart_wrapper_locked() {
+		record start
+		STORED_INTERVAL=120 RAW_INTERVAL=120
+		if [ "$edit" = pending ]; then PENDING_AT_CHECK=1; fi
+		return 0
+	}
+	if settings_update_job_locked 1 /persistent 0 dnsmasq-upstream 1 60 \
+		"$revision" "$token" "$candidate" 1; then exit 1; fi
+	[ "$(tail -n 1 "$states")" = "indeterminate:${revision}:${candidate}" ]
+	if [ "$edit" = pending ]; then
+		[ "$(cat "$events")" = "$(printf 'snapshot:60\nstart')" ]
+	else
+		[ "$(cat "$events")" = "$(printf 'snapshot:60\nstart\nsnapshot:120')" ]
+	fi
+	assert_count 0 commit
+); done
+
 # A healthy Apply must still repair official autostart if it was re-enabled.
 (
 	reset_settings_fixture

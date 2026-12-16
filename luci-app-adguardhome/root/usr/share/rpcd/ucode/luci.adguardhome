@@ -800,11 +800,11 @@ function open_yaml_job_lock() {
 	let created = false;
 
 	if (!ensure_yaml_job_directory())
-		return { error: 'YAML update state is unavailable' };
+		return { error: 'Operation records are unavailable' };
 
 	metadata = lstat(YAML_JOB_LOCK);
 	if (metadata && !root_private_lock_file(metadata))
-		return { error: 'YAML update lock is unsafe' };
+		return { error: 'The shared operation lock failed validation' };
 
 	try {
 		file = open(YAML_JOB_LOCK, metadata ? 'r+' : 'wx', 0o600);
@@ -815,12 +815,12 @@ function open_yaml_job_lock() {
 				file = open(YAML_JOB_LOCK, 'r+', 0o600);
 		}
 		if (!file)
-			return { error: 'YAML update lock is unavailable' };
+			return { error: 'The shared operation lock is unavailable' };
 
 		if (created &&
 		    (!chown(YAML_JOB_LOCK, 0, 0) || !chmod(YAML_JOB_LOCK, 0o600))) {
 			file.close();
-			return { error: 'Unable to secure YAML update lock' };
+			return { error: 'Unable to secure the shared operation lock' };
 		}
 
 		metadata = lstat(YAML_JOB_LOCK);
@@ -831,7 +831,7 @@ function open_yaml_job_lock() {
 		if (!root_private_lock_file(metadata) || !same_inode(metadata, opened) ||
 		    descriptor < 3 || descriptor == 1000) {
 			file.close();
-			return { error: 'YAML update lock is unsafe' };
+			return { error: 'The shared operation lock failed validation' };
 		}
 
 		if (!file.lock('xn')) {
@@ -844,7 +844,7 @@ function open_yaml_job_lock() {
 			try { file.close(); }
 			catch (close_error) { }
 		}
-		return { error: 'YAML update lock failed' };
+		return { error: 'Unable to acquire the shared operation lock' };
 	}
 
 	return { file, descriptor };
@@ -862,10 +862,12 @@ function parse_yaml_job_state(content) {
 	if (suffix)
 		content = substr(content, 0, length(content) - length(suffix[0])) + '\n';
 	let fields = match(content,
-		/^(pending|failure|indeterminate):([0-9a-f]{64}):([0-9a-f]{64})(:(restored|recovery|unverified))?\n$/);
+		/^(pending|failure|indeterminate):([0-9a-f]{64}):([0-9a-f]{64})(:(restored|recovery|unverified|capacity|resumed))?\n$/);
 	if (fields) {
-		if (fields[5] && !((fields[1] == 'failure' && fields[5] == 'restored') ||
-		    (fields[1] == 'indeterminate' && fields[5] != 'restored')))
+		let reason = fields[5];
+		if (reason && !((fields[1] == 'failure' && reason == 'restored') ||
+		    (fields[1] == 'failure' && kind == 'settings' && (reason == 'capacity' || reason == 'resumed')) ||
+		    (fields[1] == 'indeterminate' && (reason == 'recovery' || reason == 'unverified'))))
 			return null;
 		return {
 			kind,
@@ -1057,18 +1059,18 @@ function remove_yaml_stage(token, original, explicit_stage) {
 
 function scan_yaml_jobs(clean_temporary) {
 	if (!root_private_directory(lstat(YAML_JOB_DIRECTORY)))
-		return { error: 'YAML update state is unavailable' };
+		return { error: 'Operation records are unavailable' };
 
 	let entries = lsdir(YAML_JOB_DIRECTORY);
 	let result = { active: [], terminal: [], archived: [] };
 
 	if (type(entries) != 'array')
-		return { error: 'YAML update state is unavailable' };
+		return { error: 'Operation records are unavailable' };
 
 	for (let name in entries) {
 		if (name == 'update.lock') {
 			if (!root_private_lock_file(lstat(YAML_JOB_LOCK)))
-				return { error: 'YAML update lock is unsafe' };
+				return { error: 'The shared operation lock failed validation' };
 			continue;
 		}
 		let archived = yaml_archive_entry(name);
@@ -1076,14 +1078,14 @@ function scan_yaml_jobs(clean_temporary) {
 			// Only the next writer needs archive metadata for pruning.
 			if (clean_temporary) {
 				if (!root_private_file(lstat(archived.path)))
-					return { error: 'YAML update state is unsafe' };
+					return { error: 'Operation records failed validation' };
 				push(result.archived, archived);
 			}
 			continue;
 		}
 		if (name == 'removing') {
 			if (!root_private_lock_file(lstat(YAML_MAINTENANCE_MARKER)))
-				return { error: 'YAML update maintenance marker is unsafe' };
+				return { error: 'The package maintenance marker failed validation' };
 			result.maintenance = true;
 			continue;
 		}
@@ -1091,15 +1093,15 @@ function scan_yaml_jobs(clean_temporary) {
 			let temporary = `${YAML_JOB_DIRECTORY}/${name}`;
 			if (!root_private_temporary_file(lstat(temporary)) ||
 			    (clean_temporary && !unlink(temporary)))
-				return { error: 'YAML update state is unsafe' };
+				return { error: 'Operation records failed validation' };
 			continue;
 		}
 		if (!match(name, /^[0-9a-f]{32}$/))
-			return { error: 'YAML update state is unsafe' };
+			return { error: 'Operation records failed validation' };
 
 		let record = read_yaml_job_file(`${YAML_JOB_DIRECTORY}/${name}`);
 		if (!record)
-			return { error: 'YAML update state is unsafe' };
+			return { error: 'Operation records failed validation' };
 
 		let item = { token: name, record };
 		if (record.state == 'pending' || record.state == 'running')
@@ -1141,7 +1143,7 @@ function prepare_yaml_job(token, expected_hash, candidate_hash, kind) {
 	}
 	if (jobs.maintenance) {
 		close_yaml_job_lock(lock);
-		return { error: 'YAML updates are temporarily unavailable during package maintenance' };
+		return { error: 'Configuration changes and RAM write-back are unavailable during package maintenance' };
 	}
 
 	let exact_active = null;
@@ -1154,12 +1156,19 @@ function prepare_yaml_job(token, expected_hash, candidate_hash, kind) {
 		if (lock.error)
 			return { error: lock.error };
 		if (!lock.busy)
-			return { error: 'YAML update lock is unavailable' };
+			return { error: 'The shared operation lock is unavailable' };
 		if (exact_active && length(jobs.active) == 1)
 			return { token: exact_active.token, reused: true };
+		let active = length(jobs.active) == 1 ? jobs.active[0].record.kind : null;
+		if (active == 'settings')
+			return { error: 'A settings update is in progress. Try again shortly.' };
+		if (active == 'writeback')
+			return { error: 'RAM write-back is in progress. Try again shortly.' };
+		if (active == 'yaml')
+			return { error: 'A YAML update is in progress. Try again shortly.' };
 		if (length(jobs.active))
-			return { error: 'Another YAML update is already in progress' };
-		return { error: lock.error || 'Another YAML update is still finishing' };
+			return { error: 'Another operation is in progress. Try again shortly.' };
+		return { error: 'The plugin is busy. Try again shortly.' };
 	}
 
 	if (length(jobs.active)) {
@@ -1169,10 +1178,10 @@ function prepare_yaml_job(token, expected_hash, candidate_hash, kind) {
 				mark_yaml_job_indeterminate(item) && marked;
 		close_yaml_job_lock(lock);
 		if (!marked)
-			return { error: 'Unable to recover interrupted YAML update state' };
+			return { error: 'Unable to recover the interrupted operation record' };
 		if (exact_active && length(jobs.active) == 1)
-			return { token: exact_active.token, reused: true };
-		return { error: 'A previous YAML update was interrupted; reload the YAML before editing it again' };
+			return { token: exact_active.token, reused: true, interrupted: true };
+		return { error: 'A previous operation was interrupted. Reload the page before trying again.' };
 	}
 
 	// A second page can submit before the first polls. Archive the previous
@@ -1183,7 +1192,7 @@ function prepare_yaml_job(token, expected_hash, candidate_hash, kind) {
 	for (let item in jobs.archived) {
 		if (item.token == token) {
 			close_yaml_job_lock(lock);
-			return { error: 'Unable to create YAML update state' };
+			return { error: 'Unable to create an operation record' };
 		}
 		sequence = item.sequence;
 	}
@@ -1195,19 +1204,19 @@ function prepare_yaml_job(token, expected_hash, candidate_hash, kind) {
 		     !remove_yaml_stage(item.token, null)) ||
 		    lstat(archived.path) || !rename(yaml_job_path(item.token), archived.path)) {
 			close_yaml_job_lock(lock);
-			return { error: 'Unable to archive completed YAML update state' };
+			return { error: 'Unable to archive the completed operation' };
 		}
 		push(jobs.archived, archived);
 	}
 	while (length(jobs.archived) > 8)
 		if (!unlink(shift(jobs.archived).path)) {
 			close_yaml_job_lock(lock);
-			return { error: 'Unable to clean completed YAML update state' };
+			return { error: 'Unable to remove old operation records' };
 		}
 
 	if (!write_new_yaml_job(token, expected_hash, candidate_hash, kind)) {
 		close_yaml_job_lock(lock);
-		return { error: 'Unable to create YAML update state' };
+		return { error: 'Unable to create an operation record' };
 	}
 
 	return {
@@ -1301,6 +1310,8 @@ function update_settings(enabled, work_dir, verbose, redirect,
 	let job = prepare_yaml_job(token, expected_revision, candidate.revision, 'settings');
 	if (job.error)
 		return job;
+	if (job.interrupted && force_restart)
+		return { error: 'A previous operation was interrupted. Reload the page before trying again.' };
 	if (job.reused && force_restart)
 		return { error: 'Another operation is already in progress; wait for it to finish before forcing a restart' };
 	if (job.reused)
@@ -1590,6 +1601,10 @@ function update_job_status(token, settings) {
 			ok: false,
 			error: writeback
 				? 'Write-back failed or RAM data is no longer running; check the plugin log'
+				: settings && record.reason == 'capacity'
+				? 'Settings were not applied. Free persistent storage space or inodes for RAM write-back, then retry.'
+				: settings && record.reason == 'resumed'
+				? 'RAM write-back failed. The previous settings and service were restored. Check the log and retry write-back before rebooting.'
 				: settings
 				? 'Settings were rejected or changed concurrently'
 				: record.reason == 'restored'

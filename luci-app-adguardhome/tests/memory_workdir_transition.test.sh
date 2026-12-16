@@ -183,6 +183,7 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 	eval "$orchestrate_body"
 	eval "$values_revision_body"
 	eval "$revision_body"
+	eval "$(function_body "$init_file" settings_restore_config)"
 	eval "$settings_body"
 
 	OFFICIAL_CONFIG=adguardhome
@@ -223,6 +224,10 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 		if [ "$MEMORY_ACTIVE" = 1 ]; then
 			config_file="${MEMORY_BACKING_WORK_DIR}/AdGuardHome.yaml"
 		fi
+	}
+	settings_persistent_matches() {
+		[ "$1:$2:$3" = "$COMMITTED_ENABLED:$COMMITTED_WORK:$COMMITTED_VERBOSE" ] &&
+			[ "$4:$5:$6" = "$COMMITTED_REDIRECT:$COMMITTED_MEMORY:$COMMITTED_INTERVAL" ]
 	}
 	settings_commit_persistent() {
 		COMMITTED_ENABLED="$1"

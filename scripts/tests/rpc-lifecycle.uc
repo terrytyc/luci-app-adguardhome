@@ -16,8 +16,10 @@ function reject_other_methods(token, method) {
 			`${other} accepted a token for ${method}`);
 	}
 }
+let submissions = 0;
 function wait(submit, method, handoff) {
 	check(submit.accepted, sprintf('Submission failed: %J', submit));
+	submissions++;
 	reject_other_methods(submit.token, method);
 	let released = false;
 	for (let i = 0; i < 500; i++) {
@@ -100,14 +102,19 @@ for (let count in counts)
 	check(int(count) <= 5, `Unexpected live process count during the read: ${count}`);
 printf('RPC_LOG_BATCH_OK requests=48 readers=3 processes=%s timeout=recovered\n', join(',', counts));
 let previous = null;
-for (let mode in ['success', 'failure', 'success', 'exit', 'success', 'handoff']) {
+for (let mode in ['success', 'failure', 'capacity', 'resumed', 'success', 'exit', 'success', 'handoff']) {
 	writefile('/tmp/worker-mode', mode);
 	let submit = call('set_settings', settings);
 	if (mode == 'handoff') {
 		let reused = call('set_settings', settings);
 		check(reused.reused && reused.token == submit.token, 'Ordinary Apply did not reuse its active job');
+		settings.verbose = !settings.verbose;
+		check(call('set_settings', settings).error == 'A settings update is in progress. Try again shortly.',
+			'A different settings request misidentified the active writer');
+		settings.verbose = !settings.verbose;
 		settings.force_restart = true;
-		check(!!call('set_settings', settings).error, 'Forced Apply reused an ordinary active job');
+		check(index(call('set_settings', settings).error || '', 'already in progress') >= 0,
+			'Forced Apply must report a matching live worker as busy');
 		settings.force_restart = false;
 		writefile('/tmp/release-pending', '1');
 	}
@@ -115,6 +122,10 @@ for (let mode in ['success', 'failure', 'success', 'exit', 'success', 'handoff']
 	check(readfile('/tmp/worker-force') == '0\n', 'Ordinary Apply did not send the default zero flag');
 	check(result.ok == (mode == 'success' || mode == 'handoff'), `${mode}: incorrect result`);
 	check(!!result.indeterminate == (mode == 'exit'), `${mode}: incorrect recovery`);
+	if (mode == 'capacity')
+		check(index(result.error, 'inodes') >= 0, 'Lost RAM capacity failure');
+	if (mode == 'resumed')
+		check(index(result.error, 'restored') >= 0, 'Lost confirmed RAM recovery');
 	check(sprintf('%J', call('get_settings_update', { token: submit.token })) == sprintf('%J', result),
 		'The current completed result must remain readable');
 	if (previous) check(call('get_settings_update', { token: previous }).state == 'done',
@@ -123,6 +134,18 @@ for (let mode in ['success', 'failure', 'success', 'exit', 'success', 'handoff']
 	check(length(lsdir(JOBS)) <= 10, 'Too many archived results');
 	check(length(lsdir('/proc/self/fd')) == descriptors, `${mode}: leaked descriptor`);
 	previous = submit.token;
+}
+
+// Model a writer that left a matching pending record without holding the lock.
+for (let force in [false, true]) {
+	settings.force_restart = force;
+	writefile(`${JOBS}/${previous}`, `pending:${settings.revision}:${settings.revision}:settings\n`);
+	let recovered = call('set_settings', settings);
+	check(force ? recovered.error == 'A previous operation was interrupted. Reload the page before trying again.'
+		: recovered.reused && recovered.token == previous,
+		'Matching orphan must report interruption on Force Apply and retain the token on ordinary Apply');
+	check(call('get_settings_update', { token: previous }).indeterminate,
+		'The interrupted result must remain readable by its original caller');
 }
 
 writefile('/tmp/worker-mode', 'success');
@@ -158,6 +181,9 @@ check(published, 'YAML worker did not publish');
 sleep(50);
 check(call('get_yaml_update', { token: edit.token }).state == 'running',
 	'YAML status finished before stage cleanup');
+settings.force_restart = false;
+check(call('set_settings', settings).error == 'The plugin is busy. Try again shortly.',
+	'The lock handoff must not identify a completed job as active');
 check(wait(edit, 'get_yaml_update').ok, 'Direct YAML update failed');
 check(length(filter(lsdir('/mnt/adguardhome'), (name) => index(name, '.luci-') >= 0)) == 0,
 	'YAML callback left its staging file');
@@ -195,4 +221,4 @@ uci.commit('adguardhome');
 uci.unload('adguardhome');
 check(!!call('set_yaml', { content: yaml.content, sha256: yaml.sha256, verified_path: yaml.path }).error,
 	'The public YAML method bypassed configured-path validation');
-printf('RPC_LIFECYCLE_OK tasks=15 force=validated handoff=running records=bounded recovery=verified descriptors=stable\n');
+printf('RPC_LIFECYCLE_OK tasks=%d force=validated handoff=running records=bounded recovery=verified descriptors=stable\n', submissions);

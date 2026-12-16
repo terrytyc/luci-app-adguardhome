@@ -70,6 +70,22 @@ wait_for() {
 	done
 }
 
+# rpcd can fork a short-lived child with the same name. The AdGuardHome
+# init script can also match pidof while an overview request is in flight.
+rpcd_pid() {
+	ubus -S call service list '{"name":"rpcd"}' | jsonfilter -e '@.rpcd.instances.*.pid'
+}
+core_pid() {
+	local pid selected=''
+	for pid in $(pidof AdGuardHome || :); do
+		[ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] || continue
+		tr '\0' '\n' <"/proc/$pid/cmdline" | grep -qx -- '--work-dir' || continue
+		[ -z "$selected" ] || return 1
+		selected="$pid"
+	done
+	[ -n "$selected" ] && echo "$selected"
+}
+
 # Both startup and installation may release the lock just before the first
 # monitor tick. Only the documented, transient busy response is retryable.
 check_storage_mode() {
@@ -141,7 +157,7 @@ apk --allow-untrusted --network=no --repositories-file /dev/null \
 if grep -Eq 'exited with error|^ERROR:' /tmp/apk.log; then fail 'APK hook failed'; fi
 /etc/init.d/AdGuardHome install_check || fail 'Post-install check failed'
 wait_for luci.adguardhome
-rpc_pid=$(pidof rpcd)
+rpc_pid=$(rpcd_pid)
 version=$(cat /usr/share/luci-app-adguardhome/version)
 [ -n "$version" ] && [ -d "/proc/$rpc_pid/fd" ] || fail 'Expected one rpcd'
 view=$(jsonfilter -i /usr/share/luci/menu.d/luci-app-adguardhome.json \
@@ -163,6 +179,9 @@ ucode -e '
 	if (!l.load_catalog("zh-cn", "/usr/lib/lua/luci/i18n") || !l.change_catalog("zh-cn") ||
 	    l.translate("Working directory") != "工作目录" ||
 	    l.translate("Run from memory") != "从内存运行" ||
+	    l.translate("RAM write-back is in progress. Try again shortly.") != "正在回写内存数据。请稍后重试。" ||
+	    l.translate("Settings were not applied. Free persistent storage space or inodes for RAM write-back, then retry.") !=
+	        "设置未应用。持久盘可用空间或文件节点不足，无法完成内存数据回写。请释放空间或清理多余文件后重试。" ||
 	    l.translate("Persistent directory") != "持久目录" ||
 	    l.translate("Storage mode") != "运行模式")
 		exit(1);
@@ -296,7 +315,7 @@ restart_rpcd() {
 	/etc/init.d/rpcd start
 	wait_for session
 	wait_for luci.adguardhome
-	rpc_pid=$(pidof rpcd)
+	rpc_pid=$(rpcd_pid)
 	[ "$rpc_pid" != "$previous" ] && [ -d "/proc/$rpc_pid/fd" ] || fail 'rpcd did not restart'
 }
 restart_rpcd

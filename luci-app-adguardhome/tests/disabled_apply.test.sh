@@ -22,8 +22,11 @@ load_settings() {
 	verbose=0 redirect_mode=none memory_requested="$RAM_REQUESTED" memory_writeback_interval=60
 }
 settings_current_revision() { printf '%s\n' "$revision"; }
-# Force the commit path. This fixture uses a synthetic UCI store.
-managed_fields_match() { return 1; }
+# Match the current fields while exercising the full alias repair branch.
+managed_fields_match() {
+	[ "${7:-}" != canonical ] && [ "$1:$2" = "$STORED_ENABLED:${STORED_WORK_DIR:-/etc/AdGuardHome}" ] &&
+		[ "$3:$4:$5:$6" = "0:none:$RAM_REQUESTED:60" ]
+}
 settings_commit_persistent() { STORED_ENABLED="$1" STORED_WORK_DIR="$2"; record "enabled:$1"; }
 memory_run_with_official_path_guard() { "$@"; }
 refresh_managed_config_snapshot() { :; }

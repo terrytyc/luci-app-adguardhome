@@ -155,6 +155,13 @@ function capacity(path) {
 	};
 }
 
+// Resource limits are routine on small volumes. Report one actionable
+// line to the operator and reserve exception traces for unexpected errors.
+function capacity_error(message) {
+	warn(message + '\n');
+	exit(1);
+}
+
 function memory_headroom() {
 	let data = readfile('/proc/meminfo', 8192) || '';
 	let total = match(data, /MemTotal:\s+(\d+)/);
@@ -348,7 +355,7 @@ function verify_sparse_candidates(list, source, backing, key, block, bytes, skip
 				reclaim += (log_stat(dest, name)?.blocks || 0) * 512;
 		}
 		if (free + (reclaim + 1023) / 1024 < (bytes - list.savings + 1023) / 1024)
-			die('Insufficient space even after all eligible sparse file savings\n');
+			capacity_error('Insufficient space even after all eligible sparse file savings');
 	}
 	for (let row in list.rows) {
 		let from = source + '/' + row.name, to = backing + '/' + row.name;
@@ -422,9 +429,44 @@ function walk(source, backing, visit) {
 	}
 }
 
+// A running writer may change the tree at any time. Reject only a clear
+// shortfall and never grant permission to write or unlink from this check.
+// Usually even the entire occupied tmpfs fits, so skip the extra tree walk.
+function preview_needed(source, backing, block) {
+	let ram = statvfs(source), disk = capacity(backing);
+	if (!ram?.files || ram.ffree > ram.files || !ram.frsize || ram.bfree > ram.blocks)
+		return true;
+	let files = ram.files - ram.ffree;
+	let used = (ram.blocks - ram.bfree) * ram.frsize + files * block;
+	return disk.free * 1024 < used || (disk.inodes != null && disk.inodes < files);
+}
+
+function preview_shortfall(backing, key, bytes, entries) {
+	let available = capacity(backing);
+	// Assume the most generous outcome of the real stopped log policy.
+	// Never count holes as reclaimed blocks or an unknown inode total as zero.
+	let dir = key == '.' ? backing : backing + '/' + key;
+	if (key != '/' && directory(dir)) {
+		for (let name in FILES) {
+			let log = log_stat(dir, name);
+			if (!log)
+				continue;
+			available.free += (log.blocks * 512 + 1023) / 1024;
+			if (available.inodes != null)
+				available.inodes++;
+		}
+	}
+	if (available.free < (bytes + 1023) / 1024 ||
+	    (available.inodes != null && available.inodes < entries))
+		print('shortfall\n');
+}
+
 // Only the managed log pair is accounted for separately. A slash cannot be
 // a relative filename. Report a conflict only after a complete, safe walk.
 function plan(source, backing, key, block, phase) {
+	let preview = phase == 'preview';
+	if (preview && !preview_needed(source, backing, block))
+		return;
 	let bytes = 0, conflict = false, sparse = false, creating = 0;
 	let prefix = key == '.' ? '' : key + '/';
 	let online = phase == 'online' || phase == 'verify-online';
@@ -442,6 +484,11 @@ function plan(source, backing, key, block, phase) {
 		if (cache)
 			remember_pair(cache, name, src, dst);
 		if (log)
+			return;
+		// Only the stopped planner can prove these backups obsolete or
+		// compare equal-size sparse files. Give both the benefit of the doubt.
+		if (preview && src.type == 'file' &&
+		    (match(name, /^filters\/[0-9]+\.txt\.old$/) || (dst && src.size == dst.size)))
 			return;
 		if (!dst)
 			creating++;
@@ -465,6 +512,11 @@ function plan(source, backing, key, block, phase) {
 		}
 		bytes += amount;
 	});
+	if (preview) {
+		if (!conflict)
+			preview_shortfall(backing, key, bytes, creating);
+		return;
+	}
 	if (!conflict && candidates)
 		bytes = verify_sparse_candidates(candidates, source, backing, key, block, bytes, skip);
 	// Defer the joint capacity check until save: the free count and the
@@ -486,13 +538,11 @@ function plan(source, backing, key, block, phase) {
 
 function require_space(available, required, entries) {
 	if (available.inodes != null && entries > available.inodes)
-		die('Insufficient free inodes for RAM write-back\n');
+		capacity_error('Insufficient free inodes for RAM write-back');
 	let free = available.free;
-	if (free < required) {
-		warn('Insufficient space for RAM write-back: need ' + required +
-			' KiB growth, ' + free + ' KiB available after reserve\n');
-		exit(1);
-	}
+	if (free < required)
+		capacity_error('Insufficient space for RAM write-back: need ' + required +
+			' KiB growth, short by ' + (required - free) + ' KiB including reserve');
 }
 
 function report_cleanup(file) {
@@ -540,7 +590,7 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 			}
 			missing = max(0, creating - available.inodes);
 			if (missing > eligible)
-				die('Insufficient inodes even after skipping query logs\n');
+				capacity_error('Insufficient inodes even after skipping query logs');
 		}
 		if (!missing && disk >= required && (ram == null || ram >= 0) &&
 		    !(check_inodes && available.inodes === 0 && on_tmp_volume(volume))) {
@@ -568,7 +618,7 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 			for (let j = i; j < length(FILES); j++)
 				reclaim += (log_stat(dir, FILES[j])?.blocks || 0) * 512;
 			if (disk + (reclaim + 1023) / 1024 < required)
-				die('Insufficient space even after reclaiming query log copies\n');
+				capacity_error('Insufficient space even after reclaiming query log copies');
 		}
 		// Never refill the volume from RAM in this same pass, even if
 		// freeing the rotated copy was sufficient.
@@ -618,7 +668,7 @@ function check_live_headroom(data, logs) {
 	free = capacity(data).free;
 	ram = memory_headroom();
 	if (free < 0 || ram == null || ram < 0)
-		die('Insufficient memory for live RAM write-back after query log cleanup\n');
+		capacity_error('Insufficient memory for live RAM write-back after query log cleanup');
 }
 
 function main(mode, work, backing, arg) {
@@ -705,6 +755,8 @@ function main(mode, work, backing, arg) {
 	if (!signature || signature != bound || (stopped && stopped != revision)) {
 		if (live)
 			exit(3);
+		if (mode == 'plan' && ARGV[4] == 'preview')
+			return;
 		path = null;
 	}
 	let internal = path && (path == data || index(path, data + '/') == 0) && directory(path);

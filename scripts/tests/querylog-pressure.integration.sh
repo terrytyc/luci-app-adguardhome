@@ -59,6 +59,59 @@ config ''
 current=querylog.json
 old=querylog.json.1
 
+# When already below reserve, report the actual deficit, not negative free
+# space or a ucode exception trace for an expected refusal.
+write "$data/new-db" 1024
+write "$target/fill" 7680
+if probe save "$(plan stopped)" stopped 2>"$base/space-error"; then exit 1; fi
+[[ $(cat "$base/space-error") == 'Insufficient space for RAM write-back: need 1024 KiB growth, short by 1536 KiB including reserve' ]]
+rm "$target/fill" "$data/new-db"
+
+# Before a requested restart, a forecast must not remove logs or approve a
+# write. Only reject growth that cannot fit even with both logs reclaimed.
+(
+	# With plenty of room even for the occupied source volume, preview
+	# skips traversal. The final stopped check must still find this file.
+	write "$data/private" 1
+	chmod 000 "$data/private"
+	[[ $(plan preview) == '' ]]
+	if plan stopped >/dev/null 2>&1; then exit 1; fi
+	rm "$data/private"
+	write "$data/new-db" 2304
+	write "$target/fill" 5500
+	write "$target/$old" 1024
+	write "$target/$current" 256
+	before=$(sha256sum "$target"/*)
+	[[ $(plan preview) == shortfall ]]
+	[[ $(AGH_QUERYLOG_BINDING=unverified plan preview) == '' ]]
+	[[ $(sha256sum "$target"/*) == "$before" ]]
+	write "$data/new-db" 1024
+	[[ $(plan preview) == '' && $(sha256sum "$target"/*) == "$before" ]]
+	# Obsolete filter backups and equal-length sparse pairs cannot be
+	# decided conclusively until the writer has stopped.
+	mkdir "$data/filters"
+	chown 853:853 "$data/filters"
+	write "$data/filters/7.txt.old" 2500
+	write "$data/sparse" 2048
+	truncate -s 2M "$target/sparse"
+	chown 853:853 "$target/sparse"
+	[[ $(plan preview) == '' ]]
+	rm -f "$data/new-db" "$data/filters/7.txt.old" "$data/sparse" "$target/sparse" \
+		"$target/$old" "$target/$current" "$target/fill"
+	rmdir "$data/filters"
+)
+(
+	mount -t tmpfs -o size=8m,uid=853,gid=853,mode=700,nr_inodes=8 tmpfs "$target"
+	trap 'umount "$target"' EXIT
+	config ''
+	for i in {1..8}; do write "$data/db-$i" 1; done
+	[[ $(plan preview) == shortfall ]]
+	rm "$data/db-8"
+	[[ $(plan preview) == '' ]]
+	rm "$data"/db-{1..7}
+)
+echo 'ok - restart forecast is read-only and respects log, sparse and inode limits'
+
 # Only a successful timed copy can return a reusable signature. Age the two
 # files across the interpreter's second-resolution timestamp boundary.
 timed_plan() {
@@ -178,7 +231,7 @@ echo 'ok - exhausted backing inodes release only the rotation, read-only targets
 	write "$data/stats.db" 4
 	write "$data/rules.txt" 4
 	if probe save "$(plan)" online 2>"$base/inode-error"; then exit 1; fi
-	grep -q 'Insufficient inodes' "$base/inode-error"
+	[[ $(cat "$base/inode-error") == 'Insufficient inodes even after skipping query logs' ]]
 	[[ -s $target/$old ]]
 	rm "$data/stats.db" "$data/rules.txt"
 )
@@ -360,7 +413,7 @@ echo 'ok - independent RAM and disk pressure, config and directory identity, con
 	truncate -s 9M "$data/impossible"
 	chown 853:853 "$data/impossible"
 	if plan verify-online 2>"$base/insufficient"; then exit 1; fi
-	grep -q 'Insufficient space even after all eligible sparse file savings' "$base/insufficient"
+	[[ $(cat "$base/insufficient") == 'Insufficient space even after all eligible sparse file savings' ]]
 	rm "$data/impossible"
 	for dir in "$data" "$target"; do rm "$dir"/"$pad"-*.db "$dir/big.db"; done
 )
