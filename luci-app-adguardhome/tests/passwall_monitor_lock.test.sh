@@ -7,10 +7,10 @@ box="$(mktemp -d /tmp/agh-monitor-lock.XXXXXX)"
 trap 'rm -rf "$box"' EXIT HUP INT TERM
 . "$here/lib/function-body.sh"
 init_source "$here/../root/etc/init.d/AdGuardHome" |
-	sed "s|/var/lock/passwall|$box/passwall|g" >"$box/init"
+	sed "s|/var/lock/|$box/|g" >"$box/init"
 for name in run_locked run_locked_body open_integration_lock_descriptor monitor_interval_locked monitor_dns_wait \
 	reconcile_core_locked integration_matches_desired dnsmasq_live_repair_allowed dnsmasq_integration_matches \
-	dnsmasq_recover_registered clear_recorded_integration_locked clear_managed_dnsmasq_upstream passwall_dns_idle; do
+	dnsmasq_repair_lock dnsmasq_recover_registered clear_recorded_integration_locked clear_managed_dnsmasq_upstream passwall_dns_idle; do
 	eval "$(function_body "$box/init" "$name")"
 done
 
@@ -38,6 +38,7 @@ uci() { case "$3" in *.port) echo 53335 ;; *.owner) echo token ;; *) return 1 ;;
 uci_guard_config_file_valid() { :; }
 uci_guard_no_delta() { :; }
 uci_config_revision() { echo revision; }
+uci_revision_matches() { [ "$*" = 'dhcp revision' ]; }
 load_dnsmasq_section() { :; }
 config_get() { case "$1" in noresolv) noresolv=1 ;; current_owner) current_owner=token ;; scalar) scalar=127.0.0.1#53335 ;; esac; }
 config_list_foreach() { [ "$mode" = scalar ] || EXPECTED_UPSTREAM_COUNT=1; }
@@ -91,6 +92,23 @@ for app in passwall passwall2; do
 	exec 7>&-
 done
 echo 'ok - PassWall locks preserve withdrawal, staged RAM state and both dnsmasq repair paths'
+
+# A concurrent dnsmasq action, and a failed lock open, must both defer
+# repair without consuming the retry budget or falling through to takeover.
+for mode in crash shared scalar; do
+	rm -f "$box/reached"
+	exec 8>"$box/procd_dnsmasq.lock"
+	flock -x 8
+	[ "$(run_locked monitor_interval_locked)" = 13 ] &&
+		[ ! -e "$box/reached" ] && [ ! -e "$box/reapply" ] || exit 1
+	exec 8>&-
+	rm "$box/procd_dnsmasq.lock"
+	mkdir "$box/procd_dnsmasq.lock"
+	[ "$(run_locked monitor_interval_locked 2>/dev/null)" = 13 ] &&
+		[ ! -e "$box/reached" ] && [ ! -e "$box/reapply" ] || exit 1
+	rmdir "$box/procd_dnsmasq.lock"
+done
+echo 'ok - an unavailable dnsmasq lock defers automatic repair'
 
 # Force Apply deletes the current procd instance under this lock. Neither
 # monitor command may queue a job which could outlive that instance.

@@ -262,6 +262,7 @@ wait_for_dnsmasq_frontend() { :; }
 	NORMALIZER_RUNTIME_DIR="$test_tmp"
 	DNSMASQ_SECTION=main DNSMASQ_UCI=dhcp.main dns_port=53335
 	mock_time=100
+	dnsmasq_repair_lock() { :; }
 	monotonic_seconds() { echo "$mock_time"; }
 	uci_guard_no_delta() { :; }
 	uci_config_revision() { echo fixture; }
@@ -301,6 +302,20 @@ wait_for_dnsmasq_frontend() { :; }
 	mock_time=600
 	if dnsmasq_recover_registered token; then exit 1; fi
 	[ "$(wc -l <"$test_tmp/restarts")" = 3 ]
+	# An exhausted, still-registered instance may need both repairs.
+	# Restore the saved list first and restart exactly once.
+	mock_time=3700
+	repaired=0
+	dns_edit_config() {
+		[ "$*" = 'dhcp fixture dnsmasq_list_managed_server token' ] || return 1
+		DNS_APPLIED_REVISION=fixture
+	}
+	memory_durability_barrier() { :; }
+	reload_service_if_present() {
+		[ "$repaired" = 1 ] && echo restart >>"$test_tmp/restarts"
+	}
+	dnsmasq_recover_registered token '127.0.0.1#53335'
+	[ "$(wc -l <"$test_tmp/restarts")" = 4 ]
 )
 TEST_SERVERS='/example.test/192.0.2.53'
 load_dnsmasq_section

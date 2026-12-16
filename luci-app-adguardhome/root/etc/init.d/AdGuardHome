@@ -4836,6 +4836,13 @@ dnsmasq_retry_allowed() {
 	dnsmasq_record "$name" "$owner $since $attempts $next"
 }
 
+# Only inside the integration check subshell. Use procd's inherited lock
+# descriptor so a manual stop either wins first or runs last. Redirect the
+# group so an open failure cannot exit ash and trigger a full reapply.
+dnsmasq_repair_lock() {
+	{ exec 1000>&9; } 9>/var/lock/procd_dnsmasq.lock && /usr/bin/flock -x -n 1000
+}
+
 # A stopped procd service has no instance. An instance awaiting procd's own
 # retry retains its respawn policy. Only the exhausted, failed registration
 # can be restarted here, after rechecking the exact committed owner and port.
@@ -4863,24 +4870,44 @@ dnsmasq_recover_registered() {
 		[ "$(uci -q get "$PLUGIN_CONFIG.$PLUGIN_SECTION.$MANAGED_DNSMASQ_UPSTREAM")" = "$dns_port" ] &&
 		revision="$(uci_config_revision dhcp)" &&
 		[ "$(uci -q get "$DNSMASQ_UCI.$DNSMASQ_OWNER_OPTION")" = "$owner" ] || return 1
-	passwall_dns_idle && dnsmasq_retry_allowed dnsmasq-retries "$owner" &&
-		uci_revision_matches dhcp "$revision" &&
+	dnsmasq_repair_lock && passwall_dns_idle && uci_revision_matches dhcp "$revision" &&
 		[ "$(ubus -t 2 -S call service list '{"name":"dnsmasq"}' 2>/dev/null)" = "$services" ] &&
-		reload_service_if_present /etc/init.d/dnsmasq restart &&
+		dnsmasq_retry_allowed dnsmasq-retries "$owner" || return 1
+	# Repair an ignored default before restarting the exhausted instance.
+	if [ -n "${2:-}" ]; then
+		dnsmasq_restore_list "$owner" "$revision" || return 1
+		revision="$DNS_APPLIED_REVISION"
+	fi
+	reload_service_if_present /etc/init.d/dnsmasq restart &&
 		wait_for_dnsmasq_frontend && uci_revision_matches dhcp "$revision" || return 1
 	ADGUARDHOME_LOG_SILENT=0 log_error "Recovered managed dnsmasq instance $DNSMASQ_SECTION after crash"
 }
 
-# A missing server and a conflicting default share the same retry budget.
+# Only edit a private copy that still describes the same managed default.
+dnsmasq_list_managed_server() {
+	[ "$(uci_private get "$DNSMASQ_UCI.$DNSMASQ_OWNER_OPTION")" = "$1" ] &&
+		[ "$(uci_private get "$DNSMASQ_UCI.noresolv")" = 1 ] &&
+		[ "$(uci_private get "$DNSMASQ_UCI.server")" = "$EXPECTED_UPSTREAM" ] &&
+		uci_private delete "$DNSMASQ_UCI.server" &&
+		uci_private add_list "$DNSMASQ_UCI.server=$EXPECTED_UPSTREAM"
+}
+
+dnsmasq_restore_list() {
+	# Never withdraw and reapply just to change the storage type.
+	dns_edit_config dhcp "$2" dnsmasq_list_managed_server "$1" &&
+		memory_durability_barrier && uci_revision_matches dhcp "$DNS_APPLIED_REVISION" || return 1
+	repaired=1
+}
+
 dnsmasq_live_repair_allowed() {
-	[ "${DNSMASQ_MONITOR:-0}" = 1 ] && [ -n "$1" ] &&
+	[ "${DNSMASQ_MONITOR:-0}" = 1 ] && [ -n "$1" ] && dnsmasq_repair_lock &&
 		uci_guard_no_delta "$PLUGIN_CONFIG" && uci_guard_no_delta dhcp &&
 		dnsmasq_frontend_listening && passwall_dns_idle &&
 		dnsmasq_retry_allowed dnsmasq-shared-retries "$1"
 }
 
 dnsmasq_integration_matches() (
-	local noresolv owner current_owner scalar PW_DNS_DEFERRED=""
+	local noresolv owner current_owner scalar="" revision repaired=0 PW_DNS_DEFERRED=""
 	EXPECTED_UPSTREAM="127.0.0.1#${dns_port}"
 	EXPECTED_UPSTREAM_COUNT=0
 	UNEXPECTED_GENERIC_SERVER=0
@@ -4896,31 +4923,40 @@ dnsmasq_integration_matches() (
 	# dnsmasq reads only list entries. Recognize scalars during cleanup
 	# but never report an ignored server as a working default route.
 	config_list_foreach "$DNSMASQ_SECTION" server inspect_active_server || return 1
-	if [ "$EXPECTED_UPSTREAM_COUNT" = 0 ] && [ "${DNSMASQ_MONITOR:-0}" = 1 ]; then
+	if [ "$EXPECTED_UPSTREAM_COUNT" = 0 ]; then
 		config_get scalar "$DNSMASQ_SECTION" server
-		# A scalar needs a normal reapply, but never wake a stopped resolver
-		# or loop through a failed withdrawal and rollback every interval.
-		if [ "$scalar" = "$EXPECTED_UPSTREAM" ]; then
-			dnsmasq_live_repair_allowed "$owner" || exit "${PW_DNS_DEFERRED:-3}"
-		fi
+		[ "$scalar" = "$EXPECTED_UPSTREAM" ] || exit 1
+	else
+		[ "$EXPECTED_UPSTREAM_COUNT" = 1 ] && [ "$UNEXPECTED_GENERIC_SERVER" = 0 ] || exit 1
 	fi
-	[ "$EXPECTED_UPSTREAM_COUNT" = 1 ] && [ "$UNEXPECTED_GENERIC_SERVER" = 0 ] || exit 1
 	# A failed crash repair must not be retried by the takeover path.
 	if [ "${DNSMASQ_MONITOR:-0}" = 1 ]; then
-		dnsmasq_recover_registered "$owner" || exit "${PW_DNS_DEFERRED:-3}"
+		dnsmasq_recover_registered "$owner" "$scalar" || exit "${PW_DNS_DEFERRED:-3}"
+	fi
+	if [ -n "$scalar" ] && [ "$repaired" = 0 ]; then
+		dnsmasq_live_repair_allowed "$owner" && revision="$(uci_config_revision dhcp)" &&
+			dnsmasq_restore_list "$owner" "$revision" || exit "${PW_DNS_DEFERRED:-3}"
 	fi
 	# Detect both a duplicate after an external restart and a missing default
 	# if PassWall removed its fragment but failed to restore dnsmasq.
 	local PW_CONF_DIR="" PW_SHARED=""
 	passwall_shared_dns || [ "$?" = 1 ] || exit 3
+	# A successful UCI edit may outlive a failed restart without PassWall.
+	# Recheck the generated default until the outstanding repair is verified.
+	local retry="$NORMALIZER_RUNTIME_DIR/dnsmasq-shared-retries"
+	if [ -z "$PW_CONF_DIR" ] && { [ "$repaired" = 1 ] || [ -s "$retry" ]; }; then
+		config_get PW_CONF_DIR "$DNSMASQ_SECTION" confdir "/tmp/dnsmasq.$DNSMASQ_SECTION.d"
+	fi
 	if [ -n "$PW_CONF_DIR" ]; then
 		dnsmasq_generated_matches "$dns_port" || {
-			[ "$?" = 1 ] && dnsmasq_live_repair_allowed "$owner" &&
+			[ "$?" = 1 ] && { [ "$repaired" = 1 ] || dnsmasq_live_repair_allowed "$owner"; } &&
 				reload_service_if_present /etc/init.d/dnsmasq restart &&
 				wait_for_dnsmasq_frontend && dnsmasq_generated_matches "$dns_port" ||
 				exit "${PW_DNS_DEFERRED:-3}"
-			rm -f "$NORMALIZER_RUNTIME_DIR/dnsmasq-shared-retries"
 		}
+		if [ "${DNSMASQ_MONITOR:-0}" = 1 ] && [ -s "$retry" ]; then
+			dnsmasq_frontend_listening && rm -f "$retry" || exit 3
+		fi
 	fi
 	[ "${DNSMASQ_REQUIRE_LISTENER:-0}" != 1 ] || dnsmasq_frontend_listening
 )

@@ -73,14 +73,26 @@ conf=$(echo /var/etc/dnsmasq.conf.*)
 # Before either splitter starts, the system dnsmasq must actually use
 # the saved endpoint. A scalar server disappears from its generated file.
 core=$(core_pid)
+owner=$(uci get 'dhcp.@dnsmasq[0].luci_adguardhome_owner')
+# Exclude the periodic repair during setup. Keep the procd service lock
+# until both the passive status and a blocked repair have been observed.
+exec 8>/var/lock/AdGuardHome-integration.lock
+flock -x 8
 uci set "dhcp.@dnsmasq[0].server=$direct"
 uci commit dhcp
-/etc/init.d/dnsmasq restart
+/etc/init.d/dnsmasq restart 8>&-
+exec 9>/var/lock/procd_dnsmasq.lock
+flock -x 9
+exec 8>&-
 if grep -Fqx "server=$direct" "$conf"; then fail 'Expected ignored scalar upstream'; fi
+if "$coordinator" reconcile 9>&-; then fail 'Repaired during a dnsmasq action'; fi
+uci export dhcp | grep -q '^[[:space:]]*option server ' || fail 'Changed locked dnsmasq'
 status=$(ubus -t 5 -S call luci.adguardhome get_overview | jsonfilter -e '@.status.dns_integration')
 [ -n "$status" ] && [ "$status" != ready ] || fail 'Missing default reported as ready'
+exec 9>&-
 "$coordinator" reconcile || fail 'Repair of scalar upstream'
 [ -n "$core" ] && [ "$core" = "$(core_pid)" ] && grep -Fqx "server=$direct" "$conf" &&
+	[ -n "$owner" ] && [ "$owner" = "$(uci get 'dhcp.@dnsmasq[0].luci_adguardhome_owner')" ] &&
 	uci export dhcp | grep -q '^[[:space:]]*list server ' &&
 	check_answer scalar.example.org 127.0.0.1 192.0.2.9 || fail 'Lost DNS or restarted core repairing scalar'
 echo "ok - $app: scalar default recovered before splitter startup without restarting AGH"
