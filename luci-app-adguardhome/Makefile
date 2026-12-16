@@ -273,9 +273,7 @@ stop_coordinator() {
 	# old service's stop sequence. Supply the fixed timer and a compatible
 	# RAM checkpoint inside rc.common for this invocation only. Never edit it.
 	if [ -f /etc/rc.common ] && grep -q '^stop_wrapper_locked()' /etc/init.d/AdGuardHome &&
-	   { grep -q 'bounded_sleeper=' /etc/init.d/AdGuardHome ||
-	     { { [ -s /tmp/etc/passwall/var ] || [ -s /tmp/etc/passwall2/var ]; } &&
-	       grep -q '^notify_passwall()' /etc/init.d/AdGuardHome; } ||
+	   { grep -q -e 'bounded_sleeper=' -e '^notify_passwall()' /etc/init.d/AdGuardHome ||
 	     { [ "$${PKG_UPGRADE:-}" = 1 ] && [ -f /tmp/luci-app-adguardhome-memory/state ]; }; }; then
 		stop_reason=adapter
 		adapter="$$(mktemp "$$yaml_job_runtime/.upgrade-stop.XXXXXX")" || return 1
@@ -286,7 +284,8 @@ initscript=/etc/init.d/AdGuardHome
 $(AdGuardHome/RunBounded)
 $(AdGuardHome/RamPaths)
 
-# Record the actual withdrawal under the writer lock. A worker started by
+# The cache can disappear while the service restarts. Inspect it only at
+# the actual withdrawal under the writer lock. A worker started by
 # the old code could outlive APK and ignore a newly saved opt-out.
 notify_passwall() {
 	[ -n "$$PW_DNS_OLD" ] && [ "$${passwall_sync:-1}" = 1 ] || return 0
