@@ -76,12 +76,9 @@ exec 9>"/var/lock/${0##*/}.lock"
 echo "$1" >>/tmp/pw.calls
 pw=/tmp/etc/${0##*/}
 saved=$(uci -q get 'dhcp.@dnsmasq[0].server' || :)
-dns=
-for entry in $saved; do
-	case "$entry" in */*) continue ;; esac
-	dns="$entry"
-	break
-done
+# UCI quotes list items containing spaces. Both native selectors remove
+# those quotes before splitting the list and skipping domain-only entries.
+dns=$(printf '%s\n' "$saved" | tr -d "'" | tr ' ' '\n' | grep -v / | head -n 1)
 dns=${dns:-$(awk '/^nameserver / {print $2 "#53"; exit}' /tmp/resolv.conf.d/resolv.conf.auto)}
 [ -n "$dns" ] || exit 1
 echo "server=/direct.example.org/$dns" >/tmp/direct.conf
