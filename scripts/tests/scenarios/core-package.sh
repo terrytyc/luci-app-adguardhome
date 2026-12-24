@@ -309,19 +309,22 @@ op auto_off ok
 [ "$(cat "$disk")" = before ] && [ "$(cat "$live")" = before ] &&
 	echo "$state" | grep -q '"previous":"1.0.1"' || fail "No rollback or checkpoint: $state"
 [ "$(cat "$base/previous/data/upgrade-sentinel")" = before ] || fail 'Stale snapshot'
-# 1.0.3 may normalize YAML once on first load.
+# A different selected version can be refreshed. A broken snapshot or a
+# changed backing volume cannot, and must be rejected before stopping RAM.
+original=$(writer)
+op rollback stale 1.0.0
 cp -p "$base/previous/data/upgrade-sentinel" /test/clean
 cp -p "$base/previous/sums" /test/sums
 printf corrupt >"$base/previous/data/upgrade-sentinel"
-op rollback stale 1.0.1
+op rollback snapshot 1.0.1
 head -n 7 /test/sums >"$base/previous/sums"
-op rollback stale 1.0.1
+op rollback snapshot 1.0.1
 cp -p /test/clean "$base/previous/data/upgrade-sentinel"
 cat /test/sums /test/sums >"$base/previous/sums"
-op rollback stale 1.0.1
+op rollback snapshot 1.0.1
 cp -p /test/sums "$base/previous/sums"
 echo unrelated >"$base/previous/data/extra"
-op rollback stale 1.0.1
+op rollback snapshot 1.0.1
 rm "$base/previous/data/extra"
 # The original writer has started, but completion of its manager was lost.
 # Reconcile the healthy RAM writer in place, even before the snapshot rename.
@@ -340,13 +343,16 @@ chown 853:853 "$marker"
 if ucode "$anchor" anchor "$wd" "$live_id" >/dev/null; then
 	fail 'An unchanged inode with a different storage generation was accepted'
 fi
+op rollback snapshot 1.0.1
 mv /test/marker "$marker"
+[ "$(writer)" = "$original" ] && [ "$(cat "$live")" = before ] && [ ! -e "$base/transaction" ] ||
+	fail 'Rejected rollback interrupted the running core or started a transaction'
+echo 'ok - RPC distinguishes stale choices from unusable snapshots without stopping the RAM writer'
 ucode "$anchor" anchor "$wd" "$fingerprint:prior-boot:1" >/dev/null ||
 	fail 'Stable volume did not survive a simulated boot'
 if ucode "$anchor" anchor "$wd" "different:prior-boot:1" >/dev/null; then
 	fail 'Accepted an unrelated volume from a prior boot'
 fi
-original=$(writer)
 mv "$base/previous" "$base/pending"
 echo "switching 1 1.0.1 1.0.3 $live_id $tx" >"$base/transaction"
 /bin/sh "$cmd" recover && [ ! -e "$base/transaction" ] &&

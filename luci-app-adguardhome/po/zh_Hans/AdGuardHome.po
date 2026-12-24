@@ -309,6 +309,9 @@ msgstr "可用空间不足。"
 msgid "The selected version has changed. Check for updates again."
 msgstr "所选版本已变更。请重新检查更新。"
 
+msgid "Rollback snapshot verification failed. Check the original persistent directory and the plugin log."
+msgstr "回滚快照校验失败。请确认原持久目录是否可用，并查看插件日志。"
+
 msgid "Configuration validation failed. Check the plugin log."
 msgstr "配置校验失败。请查看插件日志。"
 

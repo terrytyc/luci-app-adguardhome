@@ -11,7 +11,9 @@ command -v nft >/dev/null || exit 1
 # Serialize across a killed coordinator and its successor. The deadline
 # process inherits the lock until both directions are inactive.
 exec 9>>/var/lock/AdGuardHome-dns-retry.lock
-/usr/bin/flock -n -x 9 || exit 1
+# A second restart can arrive while the last replies are draining. The
+# caller still has a running core here. Never wait behind a stuck helper.
+/usr/bin/flock -w 1 -x 9 || exit 1
 listen=$((20000 + $$ % 10000))
 source=$((listen + 1))
 [ "$port" != "$listen" ] && [ "$port" != "$source" ] || exit 1
@@ -95,6 +97,14 @@ EOF
 printf 'armed\n' >&7
 printf '%s\n' "$dir"
 exec >/dev/null
-# A successful start already includes multiple stable listener samples.
-# The FIFO also bounds cleanup if the invoking job is killed.
-IFS= read -r -t 7 ignored <&8 || :
+# Listener readiness does not imply that upstream replies have arrived.
+# Stop redirecting new requests, but let the old socket and reply mapping
+# drain asynchronously within the original seven-second kernel lifetime.
+if IFS= read -r -t 6 state <&8 && [ "$state" = done ]; then
+	# The request element may already have expired after 2.5 seconds.
+	nft delete element ip "$table" ports "{ $port }" 9>&- 2>/dev/null || :
+	IFS= read -r -t 1 ignored <&8 || :
+else
+	# No coordinator, or a late signal. Keep the last second of replies.
+	sleep 1
+fi

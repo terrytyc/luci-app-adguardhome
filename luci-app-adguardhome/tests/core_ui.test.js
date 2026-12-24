@@ -238,6 +238,23 @@ async function main() {
 		]);
 	}
 
+	for (const [ override, expected ] of [
+		[ {}, /Schedule saved\./ ],
+		[ { update_time: '06:30' }, /Schedule saved\./ ],
+		[ { auto_check: true }, /differs/ ],
+	]) {
+		const result = { ...upgrade, action: 'auto_off', auto_check: false, ...override };
+		const { page, writes } = await loadPage([ upgrade, result ]);
+		page.updateTime.value = '12:45';
+		page.updateTime.change();
+		page.policy.value = 'auto_off';
+		page.policy.change();
+		await page.saveSchedule.click();
+		assert.match(page.scheduleMessage.textContent, expected, 'disabling only changes the policy');
+		assert.deepEqual(writes(), [ [ 'core_action', 'auto_off', '', upgrade.update_time ] ]);
+		assert.equal(page.updateTime.value, result.update_time);
+	}
+
 	{
 		const { page } = await loadPage([ upgrade, { ...upgrade, action: 'auto_on' } ]);
 		page.updateTime.value = '12:45';
@@ -283,6 +300,17 @@ async function main() {
 		await modals[0].confirm.click();
 		assert.equal(page.scheduleMessage.textContent, 'Schedule saved.');
 		assert.match(page.values.operation.textContent, /installation.*previous state was restored/);
+	}
+
+	for (const [ result, message ] of [
+		[ 'snapshot', /snapshot.*persistent directory.*plugin log/i ],
+		[ 'stale', /selected version has changed/i ],
+	]) {
+		const { page, modals } = await loadPage([ current, { ...current, action: 'rollback', result } ]);
+		page.rollback.click();
+		await modals[0].confirm.click();
+		assert.match(page.values.operation.textContent, message);
+		assert.equal(page.values.installed.textContent, current.installed);
 	}
 
 	{

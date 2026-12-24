@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome-manager
 LUCI_BASENAME:=adguardhome-manager
-PKG_VERSION:=4.0.5
+PKG_VERSION:=4.0.6
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -224,7 +224,7 @@ keep_writer=0
 rm -f "$$live" "$$yaml_job_runtime/live-ram" || exit 1
 if [ "$${PKG_UPGRADE:-0}" = 1 ] && [ -f /usr/share/luci-app-adguardhome/version ] &&
    [ -f "$$worker" ] && [ ! -L "$$worker" ] &&
-   grep -Fxq -e 4.0.1 -e 4.0.2 -e 4.0.3 -e 4.0.4 -e 4.0.5 /usr/share/luci-app-adguardhome/version &&
+   grep -Fxq -e 4.0.1 -e 4.0.2 -e 4.0.3 -e 4.0.4 -e 4.0.5 -e 4.0.6 /usr/share/luci-app-adguardhome/version &&
    [ "$$(uci -q get aghmanager.config.enabled)" = 1 ] &&
    [ ! -e /etc/luci-app-adguardhome-core/transaction ] &&
    root_private_directory "$$runtime" && bounded_private_file "$$runtime/querylog-runtime" &&

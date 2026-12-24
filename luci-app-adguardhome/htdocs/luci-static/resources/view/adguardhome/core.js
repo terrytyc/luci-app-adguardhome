@@ -50,6 +50,7 @@ const RESULTS = new Map([
 	[ 'signature', _('Release verification failed.') ],
 	[ 'space', _('Insufficient free space.') ],
 	[ 'stale', _('The selected version has changed. Check for updates again.') ],
+	[ 'snapshot', _('Rollback snapshot verification failed. Check the original persistent directory and the plugin log.') ],
 	[ 'config', _('Configuration validation failed. Check the plugin log.') ],
 	[ 'failed', _('Operation failed. Check the plugin log.') ],
 	[ 'recovered', _('Operation failed. The previous state was restored.') ],
@@ -69,6 +70,10 @@ function validVersion(value) {
 
 function savedPolicy(state) {
 	return !state ? '' : state.auto_update ? 'auto_update' : state.auto_check ? 'auto_on' : 'auto_off';
+}
+
+function scheduleMatches(state, policy, time) {
+	return savedPolicy(state) === policy && (policy === 'auto_off' || state.update_time === time);
 }
 
 async function readCoreState() {
@@ -239,7 +244,7 @@ return view.extend({
 		const notes = [];
 		if (state) {
 			if (!this.working)
-				this.scheduleDirty = policy !== savedPolicy(state) || (!off && this.updateTime.value !== state.update_time);
+				this.scheduleDirty = !scheduleMatches(state, policy, this.updateTime.value);
 			if (unavailable)
 				notes.push(_('The schedule is inactive. Check the system cron service and save the schedule again.'));
 			if (state.auto_update && state.held_version && (!state.latest || state.latest === state.held_version))
@@ -356,7 +361,8 @@ return view.extend({
 			return;
 
 		this.dismissConfirmation?.();
-		const time = !schedule ? '' : TIME.test(this.updateTime.value) ? this.updateTime.value : this.state.update_time;
+		// Disabling preserves the saved clock for next time. Ignore any pending time edit.
+		const time = !schedule ? '' : action === 'auto_off' ? this.state.update_time : this.updateTime.value;
 		this.working = true;
 		this.update(this.state, null, action);
 		let warning, state, token, outcome;
@@ -393,8 +399,7 @@ return view.extend({
 				warning = UNCONFIRMED;
 			else if (token && outcome === 'busy')
 				warning = RESULTS.get('busy');
-			else if (token && schedule && outcome === 'ok' &&
-			         (savedPolicy(state) !== action || state.update_time !== time))
+			else if (token && schedule && outcome === 'ok' && !scheduleMatches(state, action, time))
 				warning = _('The saved schedule differs from your request. Check the current settings.');
 		} catch (error) {
 			if (operation.isPageInactiveError(error))

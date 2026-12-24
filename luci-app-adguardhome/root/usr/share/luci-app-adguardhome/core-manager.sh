@@ -430,8 +430,9 @@ switch_core() {
 	paths || fail config
 	case "$ACTION" in
 		rollback)
-			snapshot_ok "$PREV" &&
-				[ "$(cat "$PREV/version")" = "$WANT" ] || fail stale ;;
+			local previous
+			snapshot_ok "$PREV" && read -r previous <"$PREV/version" || fail snapshot
+			[ "$previous" = "$WANT" ] || fail stale ;;
 		install)
 			install_candidate "$OLD" || fail stale ;;
 	esac
