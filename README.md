@@ -12,11 +12,14 @@
 
 ## DNS 集成模式
 
-- **作为 dnsmasq 上游（默认）**　由 dnsmasq 将默认查询转给 AdGuard Home。使用 PassWall / PassWall2 时，直连 DNS 选「自动」，勾选「Passwall直连DNS联动」。
+- **作为 dnsmasq 上游（默认）**　dnsmasq 将默认查询转给 AdGuard Home。
+
+  使用 PassWall / PassWall2 时，将直连 DNS 设为「自动」，并在本插件勾选「Passwall直连DNS联动」。直连查询交给 AdGuard Home 过滤和解析。停用服务或检测到核心故障时，分流插件按原有逻辑自动选择直连 DNS，核心恢复后再切回。代理 DNS 不变。
+
 - **重定向 53 端口**　将局域网 TCP/UDP 53 请求转给 AdGuard Home，可能与分流规则冲突。
 - **无**　自行配置 DNS，插件不改动 dnsmasq 和防火墙。
 
 ## 运行模式
 
 - **本地（默认）**　直接读写磁盘，占用内存较少。
-- **内存**　将 `data` 放入内存，支持定时、手动和正常停机回写。断电会丢失未回写的改动。
+- **内存**　启动时将 `data` 复制到内存，可定时或手动回写到持久目录下的 `data`。正常停止或重启服务时也会回写。断电会丢失未回写的改动。
