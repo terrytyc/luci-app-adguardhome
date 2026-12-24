@@ -141,3 +141,17 @@ echo 'ok - monitor cannot block its own replacement behind an integration lock'
 		[ "$(cat "$box/reached")" = withdraw ] || exit 1
 )
 echo 'ok - procd respawn releases the integration lock before waiting'
+
+(
+	monitor_timer_open() { :; }
+	stop_wrapper_locked() { :; }
+	orchestrate_core_locked() { PW_DNS_NEW=53335; }
+	notify_passwall() { echo "${1:-event}" >>"$box/dispatch"; }
+	echo '53335 0' >"$box/passwall-pending"
+	AGH_CORE_TRANSACTION=1 run_locked stop_wrapper_locked
+	[ ! -e "$box/dispatch" ]
+	AGH_CORE_TRANSACTION=1 run_locked orchestrate_core_locked
+	run_locked stop_wrapper_locked
+	[ "$(cat "$box/dispatch")" = "$(printf 'event\nretry')" ]
+)
+echo 'ok - internal stops keep the switch grace period without suppressing new events or manual retries'

@@ -336,7 +336,9 @@ run_locked_body() {
 			settings_update_job_locked|apk_reconcile_locked|reconcile_core_locked|stop_wrapper_locked|orchestrate_core_locked)
 				if [ -s "$NORMALIZER_RUNTIME_DIR/passwall-pending" ] ||
 				   [ -s "$NORMALIZER_RUNTIME_DIR/passwall2-pending" ]; then
-					notify_passwall retry
+					# A failed candidate can cause another internal stop. Its
+					# retry must not overtake the pending switch's grace period.
+					[ "${AGH_CORE_TRANSACTION:-0}" = 1 ] || notify_passwall retry
 				fi ;;
 		esac
 	fi
