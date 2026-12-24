@@ -8,7 +8,9 @@
 
 1. 将[签名公钥](https://terrytyc.github.io/luci-app-adguardhome/public-key.pem)保存到路由器的 `/etc/apk/keys/terrytyc-adguardhome.pem`。
 2. 下载[完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/latest)（`*-full.apk`，含核心和中文），在 LuCI 软件包管理器上传安装。
-3. 打开 **服务 → AdGuard Home**，设置管理密码，选择模式并启用。
+3. 打开 **服务 → AdGuard Home**，选择运行模式和 DNS 集成模式。
+
+首次使用默认模板时，AdGuard Home 管理界面的用户名和密码均为 `admin`。请先在 LuCI 中修改密码，再启用服务。已有配置沿用原账号和密码。
 
 [软件源安装](docs/install.md) · [离线安装](scripts/offline/README.md)
 
