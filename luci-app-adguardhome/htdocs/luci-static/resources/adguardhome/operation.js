@@ -9,6 +9,65 @@ const DEFAULT_RESULT_DISPLAY_SECONDS = 3;
 const JOB_POLL_INTERVAL = 2000;
 const JOB_POLL_LIMIT = 180;
 
+// LuCI themes may switch views in the same document. Intercept ordinary
+// navigation links while dirty, and leave reloads and tab closes to the browser.
+// Keep only a dirty bit, never a second copy of an editor or credential field.
+function guardDraft(scope) {
+	let dismiss;
+	const beforeUnload = event => {
+		if (scope.active()) {
+			event.preventDefault();
+			event.returnValue = true;
+		}
+	};
+	const follow = event => {
+		if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey ||
+		    event.shiftKey || event.altKey || !scope.active())
+			return;
+		const link = event.target.closest?.('a[href]');
+		const raw = link?.getAttribute('href');
+		if (!raw || raw.startsWith('#') || (link.target && link.target !== '_self') ||
+		    link.hasAttribute('download') || !/^https?:$/.test(link.protocol) ||
+		    link.origin !== window.location.origin)
+			return;
+		event.preventDefault();
+		event.stopImmediatePropagation();
+		dismiss?.();
+		const href = link.href;
+		const close = () => {
+			if (dismiss !== close)
+				return false;
+			dismiss = null;
+			const visible = buttons.isConnected && (!buttons.closest('#modal_overlay') || buttons.closest('.modal-overlay-active'));
+			buttons.remove();
+			if (visible)
+				ui.hideModal();
+			return visible;
+		};
+		const buttons = E('div', { class: 'right' }, [
+			E('button', { class: 'cbi-button', type: 'button', click: close }, _('Cancel')),
+			' ', E('button', {
+				class: 'cbi-button cbi-button-negative', type: 'button',
+				click: () => {
+					if (close() && scope.active()) {
+						scope.setDraft(false);
+						window.location.assign(href);
+					}
+				},
+			}, _('Discard and leave')),
+		]);
+		dismiss = close;
+		ui.showModal(_('Discard unsaved changes?'), [ buttons ]);
+	};
+	window.addEventListener('beforeunload', beforeUnload);
+	window.addEventListener('click', follow, true);
+	return () => {
+		window.removeEventListener('beforeunload', beforeUnload);
+		window.removeEventListener('click', follow, true);
+		dismiss?.();
+	};
+}
+
 return baseclass.extend({
 	_timer: null,
 	_feedback: null,
@@ -21,7 +80,7 @@ return baseclass.extend({
 	_bfcacheReloading: false,
 
 	stylesheet() {
-		return L.resource('adguardhome/style.css') + '?v=d3f9740d6742';
+		return L.resource('adguardhome/style.css') + '?v=caba5c87cb4f';
 	},
 
 	_installPageShowGuard() {
@@ -59,8 +118,18 @@ return baseclass.extend({
 		let dispose = null;
 		let awaitingMount = false;
 		let mountFrame = null;
+		let releaseDraft = null;
 
 		const scope = {
+			setDraft(dirty) {
+				if (dirty && !releaseDraft && scope.active())
+					releaseDraft = guardDraft(scope);
+				else if (!dirty && releaseDraft) {
+					releaseDraft();
+					releaseDraft = null;
+				}
+			},
+
 			attach(node, cleanup) {
 				root = node;
 				dispose = cleanup;
@@ -104,6 +173,7 @@ return baseclass.extend({
 				return;
 			hidden = true;
 			root = null;
+			scope.setDraft(false);
 			if (mountFrame != null) {
 				window.cancelAnimationFrame(mountFrame);
 				mountFrame = null;

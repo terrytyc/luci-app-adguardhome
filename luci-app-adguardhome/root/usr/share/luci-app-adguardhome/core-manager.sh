@@ -9,6 +9,7 @@ BASE=/etc/luci-app-adguardhome-core
 RUN=/var/run/luci-app-adguardhome-core
 JOBS=/var/run/luci-app-adguardhome-yaml
 RELEASE=/usr/share/luci-app-adguardhome/core-release.sh
+CRON=/usr/share/luci-app-adguardhome/core-cron.sh
 APP=/etc/init.d/AdGuardHome
 BIN=/usr/libexec/agh-manager/AdGuardHome
 RAM=/tmp/luci-app-adguardhome-memory
@@ -21,6 +22,8 @@ SEED=""
 IN_SWITCH=0
 ACTION="$1"
 WANT="$2"
+AT="${3:-04:00}"
+WINDOW=""
 STAGE=""
 RESUME=0
 RESULT=failed
@@ -339,7 +342,32 @@ activate() {
 }
 commit() {
 	[ ! -e "$PREV" ] || mv "$PREV" "$BASE/retired" || return 1
-	mv "$NEXT" "$PREV" && complete
+	mv "$NEXT" "$PREV" && complete || return 1
+	if [ -f "$BASE/hold" ] && read -r held <"$BASE/hold" && [ "$held" = "$WANT" ]; then
+		rm -f "$BASE/hold" || :
+	fi
+	return 0
+}
+
+install_candidate() {
+	local held
+	newer "$WANT" "$1" || return 1
+	if [ -n "$WINDOW" ] && [ -e "$BASE/hold" ]; then
+		read -r held <"$BASE/hold" && version_ok "$held" && newer "$WANT" "$held" || return 1
+	fi
+}
+
+# Keep the rejected release across restarts. Mark it before the durable
+# switch journal, including a manual rollback away from this release.
+hold_release() {
+	local rejected="$WANT" held
+	if [ "$ACTION" = rollback ]; then
+		newer "$OLD" "$WANT" || return 0
+		rejected=$OLD
+	fi
+	if [ -f "$BASE/hold" ] && read -r held <"$BASE/hold" && version_ok "$held" &&
+	   ! newer "$rejected" "$held"; then return 0; fi
+	publish "$BASE/hold" "$rejected"
 }
 
 switch_core() {
@@ -348,11 +376,16 @@ switch_core() {
 	writer_lock || fail busy
 	clean_config || fail pending
 	[ ! -e "$MARK" ] || fail recovery_required
+	if [ -n "$WINDOW" ]; then
+		# A download can outlast the maintenance window or a policy change.
+		[ "$WINDOW" = "$(/bin/sh "$CRON" window)" ] || fail stale
+	fi
 	if [ -e "$BIN" ] || [ -L "$BIN" ]; then
 		if ! OLD=$(trust); then
 			# A first install can be interrupted between the binary rename
 			# and receipt creation. Only the verified identical file may be
 			# registered. Never replace an unknown binary or an invalid receipt.
+			[ -z "$WINDOW" ] || fail unmanaged
 			if [ -n "$SEED" ]; then
 				[ ! -e "$BASE/active" ] && [ ! -L "$BASE/active" ] || fail unmanaged
 			fi
@@ -371,7 +404,7 @@ switch_core() {
 	else
 		# No previous writer or core to roll back. Publish without opening
 		# the user's work directory, even if the data disk is not mounted.
-		[ "$ACTION" = install ] || fail stale
+		[ "$ACTION" = install ] && [ -z "$WINDOW" ] || fail stale
 		stopped || fail recovery_required
 		mv -f "$STAGE/AdGuardHome" "$BIN" && register "$WANT" || fail failed
 		RESULT=ok
@@ -383,7 +416,7 @@ switch_core() {
 			snapshot_ok "$PREV" &&
 				[ "$(cat "$PREV/version")" = "$WANT" ] || fail stale ;;
 		install)
-			newer "$WANT" "$OLD" || fail stale ;;
+			install_candidate "$OLD" || fail stale ;;
 	esac
 	local rc=0
 	svc isrunning || rc=$?
@@ -412,7 +445,7 @@ switch_core() {
 			fail failed
 		fi
 	fi
-	if ! paths || ! capture || ! snapshot_ok "$NEXT" || ! journal switching; then
+	if ! paths || ! capture || ! snapshot_ok "$NEXT" || ! hold_release || ! journal switching; then
 		recover_switch || fail recovery_required
 		fail space
 	fi
@@ -427,7 +460,10 @@ switch_core() {
 }
 
 case "$ACTION" in
-	check|auto_on|auto_off|recover|scheduled) ;;
+	check|auto_on|auto_off|auto_update|recover) ;;
+	scheduled)
+		[ ! -e "$BASE/no-auto" ] && [ ! -e "$JOBS/removing" ] &&
+			[ ! -e "$JOBS/install-incomplete" ] && [ ! -e "$MARK" ] || exit 0 ;;
 	seed)
 		case "$WANT" in /*) SEED="$WANT" ;; *) exit 1 ;; esac
 		# Reinstalling the plugin must not contend with a read-only
@@ -443,12 +479,9 @@ private "$RUN" || exit 1
 exec 9>>"$RUN/worker.lock"
 flock -xn 9 || exit 75
 if [ "$ACTION" = scheduled ]; then
-	[ ! -e "$BASE/no-auto" ] || exit 0
-	if read -r when _ <"$RUN/check" 2>/dev/null; then
-		case "$when" in
-			''|*[!0-9]*|0*|???????????*) ;;
-			*) age=$(($(date +%s)-when)); [ "$age" -lt 0 ] || [ "$age" -ge 86400 ] || exit 0 ;;
-		esac
+	WINDOW=$(/bin/sh "$CRON" window) || exit 0
+	if [ -f "$RUN/scheduled" ] && read -r done_window <"$RUN/scheduled" && [ "$done_window" = "$WINDOW" ]; then
+		exit 0
 	fi
 	ACTION=check
 fi
@@ -467,13 +500,22 @@ if [ "$ACTION" = recover ]; then
 fi
 [ ! -e "$MARK" ] || fail recovery_required
 case "$ACTION" in
-	auto_on) rm -f "$BASE/no-auto" && RESULT=ok ;;
-	auto_off) publish "$BASE/no-auto" 1 && RESULT=ok ;;
+	auto_on|auto_off|auto_update)
+		writer_lock || fail busy
+		/bin/sh "$CRON" set "$ACTION" "$AT" && RESULT=ok ;;
 	check)
 		phase checking || fail failed
 		TAG=-
 		if release check; then RESULT=ok; fi
-		publish "$RUN/check" "$(date +%s) $RESULT $TAG" || fail failed ;;
+		publish "$RUN/check" "$(date +%s) $RESULT $TAG" || fail failed
+		[ "$RESULT" = ok ] && [ -n "$WINDOW" ] || exit 0
+		publish "$RUN/scheduled" "$WINDOW" || fail failed
+		[ "${WINDOW%% *}" = auto_update ] || exit 0
+		WANT=$TAG
+		current=$(trust) && install_candidate "$current" || exit 0
+		ACTION=install RESULT=failed ;;
+esac
+case "$ACTION" in
 	install)
 		if [ -n "$SEED" ]; then
 			if [ -e "$BIN" ] && trust >/dev/null; then
@@ -496,7 +538,15 @@ case "$ACTION" in
 		if [ -n "$SEED" ]; then
 			release offline "v$WANT" "$STAGE" "$SEED" || exit 1
 		else
-			release stage "v$WANT" "$STAGE" || exit 1
+			if ! release stage "v$WANT" "$STAGE"; then
+				if [ -n "$WINDOW" ]; then
+					case "$RESULT" in
+						network) rm -f "$RUN/scheduled" ;;
+						signature|config) publish "$BASE/hold" "$WANT" || fail space ;;
+					esac
+				fi
+				exit 1
+			fi
 		fi
 		phase verifying || fail failed
 		[ "$TAG" = "$WANT" ] && [ "$(version_of "$STAGE/AdGuardHome")" = "$WANT" ] || fail signature

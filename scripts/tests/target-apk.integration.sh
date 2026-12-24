@@ -87,7 +87,10 @@ cat >"$root/test/run" <<'DRIVER'
 #!/bin/sh
 set -eu
 set -o pipefail
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+# BusyBox crond inherits SHELL from procd. A host /bin/bash is not
+# installed in this root and can silently prevent every scheduled job.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin SHELL=/bin/sh LANG=C LC_ALL=C
+unset TZ
 fail() {
 	printf 'FAIL: %s\n' "$*" >&2
 	cat /tmp/*.log >&2 || true

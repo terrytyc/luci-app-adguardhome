@@ -165,9 +165,25 @@
 	box-shadow: none;
 }
 
-.adguardhome-view .adguardhome-yaml-draft {
+.adguardhome-view .adguardhome-warning,
+.adguardhome-view .adguardhome-draft {
 	color: var(--warn-color-high, var(--warning, #b45309));
 	font-size: 13px;
+	overflow-wrap: anywhere;
+}
+
+/* Argon positions generic alert-message elements outside the content flow. */
+.adguardhome-view .adguardhome-warning {
+	margin: 0 var(--section-inset, 1rem) 1rem;
+	padding: .5rem .75rem;
+	border-inline-start: 3px solid currentColor;
+	line-height: 1.5;
+}
+
+.adguardhome-view .adguardhome-warning[hidden],
+.adguardhome-view .adguardhome-draft[hidden],
+.adguardhome-view .adguardhome-help[hidden] {
+	display: none;
 }
 
 .adguardhome-view .adguardhome-yaml-path {
@@ -385,7 +401,21 @@
 	padding: 0 var(--section-inset, 1rem) 1.25rem;
 }
 
-.adguardhome-view .adguardhome-core label,
+.adguardhome-view .adguardhome-schedule .cbi-input-select,
+.adguardhome-view .adguardhome-schedule .cbi-input-text {
+	box-sizing: border-box;
+	width: min(100%, 22rem);
+	min-width: 0;
+	min-height: 40px;
+	margin: 0;
+}
+
+.adguardhome-view .adguardhome-schedule .adguardhome-help {
+	max-width: 52rem;
+	margin: 0;
+	padding: .375rem 0 0;
+}
+
 .adguardhome-view .adguardhome-log-toolbar label {
 	display: inline-flex;
 	align-items: center;
@@ -403,7 +433,6 @@
 	min-width: 6.5rem;
 }
 
-.adguardhome-view .adguardhome-core label > input[type="checkbox"],
 .adguardhome-view .adguardhome-log-toolbar label > input[type="checkbox"] {
 	position: static;
 	margin: 0;
@@ -446,6 +475,7 @@
 		justify-content: start;
 	}
 
+	.adguardhome-view .adguardhome-schedule .adguardhome-status-grid > div,
 	.adguardhome-view #cbi-json-config > .cbi-value:not([data-widget="CBI.FlagValue"]) {
 		grid-template-columns: minmax(0, 1fr);
 	}

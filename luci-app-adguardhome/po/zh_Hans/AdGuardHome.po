@@ -1,7 +1,7 @@
 msgid ""
 msgstr ""
-"Project-Id-Version: luci-app-adguardhome-manager 4.0.2\n"
-"PO-Revision-Date: 2026-12-24 12:00+0800\n"
+"Project-Id-Version: luci-app-adguardhome-manager 4.0.3\n"
+"PO-Revision-Date: 2026-12-24 17:00+0800\n"
 "Last-Translator: terrytyc\n"
 "Language-Team: Chinese (Simplified)\n"
 "MIME-Version: 1.0\n"
@@ -11,6 +11,12 @@ msgstr ""
 
 msgid "AdGuard Home"
 msgstr "AdGuard Home"
+
+msgid "Disabled, DNS not managed"
+msgstr "已停用，未接管 DNS"
+
+msgid "Discard and leave"
+msgstr "放弃更改并离开"
 
 msgid "Pending UCI changes detected. This page uses committed settings. DNS status may be unavailable until pending changes are applied or reverted."
 msgstr "检测到暂存的 UCI 更改。此页面显示已提交的设置。应用或撤销暂存更改前，DNS 接管状态可能无法确认。"
@@ -117,8 +123,8 @@ msgstr "无效的核心操作。"
 msgid "Another operation is in progress"
 msgstr "其他操作正在进行中。"
 
-msgid "The plugin manages /usr/libexec/agh-manager/AdGuardHome using official stable releases from GitHub. Installation and updates require confirmation. Keep any separately packaged AdGuard Home service disabled."
-msgstr "插件从 GitHub 获取官方稳定版，管理 /usr/libexec/agh-manager/AdGuardHome。安装和更新核心均需手动确认。如已安装系统软件源中的 AdGuard Home，请保持其服务停用。"
+msgid "The plugin manages /usr/libexec/agh-manager/AdGuardHome using official stable releases from GitHub. Keep any separately packaged AdGuard Home service disabled."
+msgstr "插件从 GitHub 获取官方稳定版，管理 /usr/libexec/agh-manager/AdGuardHome。如已安装系统软件源中的 AdGuard Home，请保持其服务停用。"
 
 msgid "Installed version"
 msgstr "已安装版本"
@@ -132,8 +138,8 @@ msgstr "最新稳定版"
 msgid "Rollback version"
 msgstr "可回滚版本"
 
-msgid "Last check (local time)"
-msgstr "上次检查时间（本地时间）"
+msgid "Last check (browser time)"
+msgstr "上次检查时间（浏览器时间）"
 
 msgid "Check result"
 msgstr "检查结果"
@@ -141,11 +147,56 @@ msgstr "检查结果"
 msgid "Last operation"
 msgstr "最近操作"
 
-msgid "Automatic checks"
-msgstr "自动检查"
+msgid "Core schedule"
+msgstr "核心计划任务"
 
-msgid "Check once a day"
-msgstr "每天检查一次"
+msgid "Update policy"
+msgstr "更新策略"
+
+msgid "Off"
+msgstr "关闭"
+
+msgid "Daily checks only"
+msgstr "每日仅检查"
+
+msgid "Check and update daily"
+msgstr "每日检查并自动更新"
+
+msgid "Router local time"
+msgstr "执行时间（路由器本地时间）"
+
+msgid "Enter a valid time (HH:MM)."
+msgstr "请输入有效的时间（时:分）。"
+
+msgid "System cron runs this schedule even when AdGuard Home is disabled."
+msgstr "任务由系统 cron 独立执行，停用 AdGuard Home 不影响计划任务。"
+
+msgid "Updates can start within one hour of the scheduled time. Only an installed, verified core is updated. A running service restarts briefly. A stopped service stays stopped."
+msgstr "从设定时间起的一小时内，插件可自动更新已安装并通过校验的核心。更新时会短暂重启运行中的服务，已停止的服务保持停止。"
+
+msgid "Save schedule"
+msgstr "保存计划"
+
+msgid "Saving schedule…"
+msgstr "正在保存计划…"
+
+msgid "Schedule saved."
+msgstr "计划已保存。"
+
+msgid "The saved schedule differs from your request. Check the current settings."
+msgstr "实际保存的计划与提交的设置不一致，请核对当前计划。"
+
+msgid "Enable automatic updates"
+msgstr "启用自动更新"
+
+msgid "Automatically install new stable releases starting at %s each day (router local time)?"
+msgstr "确认每天从路由器本地时间 %s 起自动安装新的稳定版核心吗？"
+
+msgid "The schedule is inactive. Check the system cron service and save the schedule again."
+msgstr "计划任务未生效。请检查系统 cron 服务后重新保存计划。"
+
+msgid "Automatic updates skip version %s after a rollback or failure. You can install it manually."
+msgstr "因回滚或更新失败，自动更新将跳过 %s 版本。如需重试，请手动更新。"
 
 msgid "Check now"
 msgstr "立即检查"
@@ -207,11 +258,14 @@ msgstr "校验不会修改或启动现有核心。文件不一致时，插件不
 msgid "The plugin could not adopt the existing core. The file was left unchanged. If it differs from the official release, back up and remove it before installing."
 msgstr "插件无法接管现有核心，原文件已保留。如文件与官方稳定版不一致，请先备份并手动移除原文件，再安装官方核心。"
 
-msgid "Enable daily checks"
-msgstr "开启每日检查"
+msgid "Save daily checks"
+msgstr "保存每日检查计划"
 
-msgid "Disable daily checks"
-msgstr "关闭每日检查"
+msgid "Disable schedule"
+msgstr "关闭计划任务"
+
+msgid "Save automatic updates"
+msgstr "保存自动更新计划"
 
 msgid "In progress"
 msgstr "正在处理…"
@@ -456,6 +510,9 @@ msgstr "修改密码"
 msgid "Changes apply to the saved YAML file. Unsaved settings are ignored."
 msgstr "本次修改将写入已保存的 YAML 文件，设置页中尚未保存的更改不会生效。"
 
+msgid "Saving account changes restarts a running service and may briefly interrupt DNS."
+msgstr "保存账号更改会重启运行中的服务，DNS 解析可能短暂中断。"
+
 msgid "Multiple accounts are configured. Only the admin password can be changed here. Enter at least 8 characters and no more than 72 UTF-8 bytes."
 msgstr "已配置多个账号，此处只能修改 admin 的密码。新密码至少需要 8 个字符，按 UTF-8 编码不得超过 72 字节。"
 
@@ -555,8 +612,8 @@ msgstr "YAML 不能为空或包含 NUL 字符，按 UTF-8 编码后不能超过 
 msgid "Edit the active AdGuard Home configuration file directly."
 msgstr "直接编辑当前生效的 AdGuard Home 配置文件。"
 
-msgid "Saving validates and atomically applies the YAML. A running service is restarted; a disabled service remains stopped."
-msgstr "保存时会校验并原子应用 YAML；服务原本运行时会重启，原本停用时会保持停用。"
+msgid "Saving validates and atomically applies the YAML. A running service may restart. A disabled service stays stopped."
+msgstr "保存时会校验并一次性应用 YAML。运行中的服务可能重启，已停用的服务保持停用。"
 
 msgid "Validate, Save & Apply"
 msgstr "校验、保存并应用"
@@ -576,8 +633,8 @@ msgstr "YAML 配置不可用。"
 msgid "Save YAML Configuration"
 msgstr "保存 YAML 配置"
 
-msgid "The configuration will be validated and applied atomically. A running service will restart; a disabled service will remain stopped. Continue?"
-msgstr "配置将接受校验并原子应用；服务原本运行时会重启，原本停用时会保持停用。是否继续？"
+msgid "Validate and apply the configuration? A running service may restart and briefly interrupt DNS. A disabled service stays stopped."
+msgstr "确认校验并应用配置吗？运行中的服务可能重启并短暂中断 DNS 解析，已停用的服务保持停用。"
 
 msgid "Cancel"
 msgstr "取消"

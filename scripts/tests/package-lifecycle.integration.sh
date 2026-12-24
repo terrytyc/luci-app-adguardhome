@@ -748,8 +748,14 @@ chmod 0600 "$ram/lifecycle-sentinel"
 [[ ! -e $backing/lifecycle-sentinel ]] || fail 'sentinel was not written to RAM'
 printf 'keep-adjacent\n' > "$root/etc/AdGuardHome/adjacent"
 sha256sum "$root/etc/AdGuardHome/AdGuardHome.yaml" "$root/etc/AdGuardHome/adjacent" > "$temporary/user.sha256"
-sha256sum "$bin" "$base/active" "$base/no-auto" > "$temporary/managed.sha256"
+printf '%s\n' '15 6 * * * /bin/true # managed elsewhere' >> /etc/crontabs/root
+run /bin/sh /usr/share/luci-app-adguardhome/core-manager.sh auto_on '' 23:49
+grep -Fq '49,9,29 23,0 * * * /bin/sh /usr/share/luci-app-adguardhome/core-manager.sh scheduled' /etc/crontabs/root ||
+	fail 'no custom daily schedule before uninstall'
+sha256sum "$bin" "$base/active" "$base/schedule" > "$temporary/managed.sha256"
 run_apk del luci-app-adguardhome-manager
+grep -Fqx '15 6 * * * /bin/true # managed elsewhere' /etc/crontabs/root &&
+	! grep -Fq 'core-manager.sh scheduled' /etc/crontabs/root || fail 'bad crontab after uninstall'
 sha256sum -c "$temporary/managed.sha256" >/dev/null || fail 'uninstall lost the managed executable or trust state'
 [[ ! -e $keep ]] || fail 'uninstall left the manager keep list'
 [[ -z $(core_pid) && -x $bin ]] || fail 'uninstall left a core running or removed the firmware seed'

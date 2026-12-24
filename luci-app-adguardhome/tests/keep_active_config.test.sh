@@ -21,7 +21,7 @@ snapshot=/root/.luci-app-adguardhome
 first=/etc/AdGuardHome/AdGuardHome.yaml
 second=/mnt/disk/AdGuardHome/AdGuardHome.yaml
 expected_keep() {
-	printf '%s\n%s/\n/etc/config/aghmanager\n/etc/luci-app-adguardhome-core/no-auto\n' "$1" "$snapshot"
+	printf '%s\n%s/\n/etc/config/aghmanager\n/etc/luci-app-adguardhome-core/no-auto\n/etc/luci-app-adguardhome-core/schedule\n/etc/luci-app-adguardhome-core/hold\n' "$1" "$snapshot"
 }
 keep_active_config "$first" "$snapshot"
 [ "$(cat "$KEEP_FILE")" = "$(expected_keep "$first")" ]

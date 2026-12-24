@@ -279,16 +279,8 @@ return view.extend({
 				this.checkYamlAlignment();
 			});
 		};
-		const beforeUnload = event => {
-			if (!operation.isPageActive(pageScope) || !this.hasDraft())
-				return;
-			event.preventDefault();
-			event.returnValue = '';
-		};
-		this.yamlBeforeUnload = beforeUnload;
 		const dispose = () => {
 			this.dismissYamlConfirmation?.();
-			window.removeEventListener('beforeunload', beforeUnload);
 			window.removeEventListener('resize', checkLayout);
 			window.removeEventListener('orientationchange', checkLayout);
 			window.document?.fonts?.removeEventListener('loadingdone', checkLayout);
@@ -304,8 +296,8 @@ return view.extend({
 		window.addEventListener('resize', checkLayout);
 		window.addEventListener('orientationchange', checkLayout);
 		window.document?.fonts?.addEventListener('loadingdone', checkLayout);
-		this.editorNotice = E('p', { class: 'alert-message error', role: 'status', hidden: true });
-		this.draftStatus = E('span', { class: 'adguardhome-yaml-draft', role: 'status', hidden: true }, _('Unsaved changes'));
+		this.editorNotice = E('p', { class: 'adguardhome-warning', role: 'status', hidden: true });
+		this.draftStatus = E('span', { class: 'adguardhome-draft', role: 'status', hidden: true }, _('Unsaved changes'));
 		this.highlightNotice = E('span', { hidden: true }, [
 			_('Syntax highlighting is off for large files or very long lines. Editing and validation remain available.'), ' ',
 		]);
@@ -419,7 +411,7 @@ return view.extend({
 			E('div', { class: 'cbi-map-descr' }, [
 				_('Edit the active AdGuard Home configuration file directly.'),
 				' ',
-				_('Saving validates and atomically applies the YAML. A running service is restarted; a disabled service remains stopped.'),
+				_('Saving validates and atomically applies the YAML. A running service may restart. A disabled service stays stopped.'),
 			]),
 			E('div', { class: 'cbi-section' }, [
 				E('div', { class: 'adguardhome-yaml-heading' }, [
@@ -535,12 +527,7 @@ return view.extend({
 		if (this.draftStatus.hidden === !dirty)
 			return;
 		this.draftStatus.hidden = !dirty;
-		if (this.yamlBeforeUnload) {
-			if (dirty)
-				window.addEventListener('beforeunload', this.yamlBeforeUnload);
-			else
-				window.removeEventListener('beforeunload', this.yamlBeforeUnload);
-		}
+		this.pageScope.setDraft(dirty);
 	},
 
 	scheduleYamlEditorRefresh() {
@@ -789,7 +776,7 @@ return view.extend({
 		if (!this.yamlHash || this.operationBusy || !operation.isPageActive(this.pageScope) || !L.hasViewPermission())
 			return;
 		this.confirmYaml(_('Save YAML Configuration'),
-			_('The configuration will be validated and applied atomically. A running service will restart; a disabled service will remain stopped. Continue?'),
+			_('Validate and apply the configuration? A running service may restart and briefly interrupt DNS. A disabled service stays stopped.'),
 			_('Validate, Save & Apply'), () => this.saveYaml(), 'positive');
 	},
 

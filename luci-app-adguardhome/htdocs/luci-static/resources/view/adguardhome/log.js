@@ -121,6 +121,7 @@ return view.extend({
 		};
 		this.lineSelect = E('select', {
 			class: 'cbi-input-select',
+			change: () => this.handleRefresh(),
 		}, VALID_LINE_COUNTS.map((lines) => E('option', {
 			value: String(lines),
 			selected: lines === DEFAULT_LINES ? 'selected' : null,

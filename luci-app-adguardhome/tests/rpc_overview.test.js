@@ -35,7 +35,7 @@ function monitors() {
 function reset() {
 	Object.assign(fixture, {
 		workDir: '/etc/AdGuardHome', configFile: '/etc/AdGuardHome/AdGuardHome.yaml',
-		requested: '0', active: false, running: true, locked: false,
+		enabled: '1', pendingPath: '', requested: '0', active: false, running: true, locked: false,
 		redirect: 'dnsmasq-upstream', integration: 0, integrationProbes: [],
 		busy: false, unsafeLock: false, closeSucceeds: true, throwRead: false,
 		jobEntries: [], jobRecords: {}, temporaryMetadata: null,
@@ -63,6 +63,7 @@ const sandbox = {
 	MANAGER_DIR: '/etc/luci-app-adguardhome-core',
 	MAX_VERSION_LENGTH: 256, VERSION_CACHE_DIR: '/var/run/luci-app-adguardhome-version',
 	VERSION_CACHE_FILE: '/var/run/luci-app-adguardhome-version/core',
+	MEMORY_STATE_PATH: '/tmp/luci-app-adguardhome-memory/state',
 	MEMORY_WORK_DIRECTORY: '/tmp/luci-app-adguardhome-memory/work',
 	active_reads: {}, MAX_READ_WAITERS: 16, overview_cache: null,
 	index: (value, text) => value.indexOf(text), rindex: (value, text) => value.lastIndexOf(text),
@@ -101,7 +102,7 @@ const sandbox = {
 			load: name => name === '/etc/config/aghmanager',
 			get(_config, section, option) {
 				return {
-					'config.work_dir': fixture.workDir, 'config.config_file': fixture.configFile,
+					'config.enabled': fixture.enabled, 'config.work_dir': fixture.workDir, 'config.config_file': fixture.configFile,
 					'luci.run_from_memory': fixture.requested,
 					'luci.redirect': fixture.redirect,
 				}[`${section}.${option}`];
@@ -133,6 +134,7 @@ const sandbox = {
 	},
 	config_path: () => fixture.configFile,
 	lstat(pathname) {
+		if (pathname === fixture.pendingPath) return metadata();
 		if (pathname === fixture.configFile)
 			return metadata();
 		if (pathname === '/var/run/luci-app-adguardhome-yaml')
@@ -941,6 +943,19 @@ fixture.busy = false;
 fixture.jobEntries = [ 'removing' ];
 assert.equal(sandbox.overview().status.dns_integration, 'unknown',
 	'none must not probe during package maintenance');
+reset();
+fixture.running = false;
+assert.equal(sandbox.overview().status.dns_integration, 'unknown', 'unexpected stop');
+fixture.enabled = '0';
+assert.equal(sandbox.overview().status.dns_integration, 'disabled');
+for (const pending of [ sandbox.MEMORY_STATE_PATH, '/etc/luci-app-adguardhome-core/transaction',
+	'/var/run/luci-app-adguardhome/passwall-pending', '/var/run/luci-app-adguardhome/passwall2-pending' ]) {
+	fixture.pendingPath = pending;
+	assert.equal(sandbox.overview().status.dns_integration, 'unknown', pending);
+}
+fixture.pendingPath = '';
+fixture.busy = true;
+assert.equal(sandbox.overview().status.dns_integration, 'unknown');
 for (const unavailable of [ 'connectionUnavailable', 'serviceFailure' ]) {
 	reset();
 	fixture[unavailable] = true;

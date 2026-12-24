@@ -248,6 +248,8 @@ async function main() {
 	assert.equal(cancelled.events.some(Array.isArray), false);
 
 	const success = await readyDialog();
+	assert.ok(success.nodes.some(node => node.tag === 'p' && /restarts.*interrupt DNS/.test(String(node.children))),
+		'the account dialog warns before submission');
 	const [ username, password, confirmation ] = success.inputs();
 	username.value = 'operator';
 	password.value = confirmation.value = 'eight-characters';
@@ -281,8 +283,9 @@ async function main() {
 		const state = await readyDialog();
 		state.inputs()[1].value = state.inputs()[2].value = value;
 		await state.submit();
-		const error = state.nodes.find(node => node.tag === 'p' && node.className === 'alert-message error');
+		const error = state.nodes.find(node => node.tag === 'p' && node.attrs.role === 'alert');
 		assert.equal(error?.attrs.role, 'alert', 'credential validation errors must be announced');
+		assert.equal(error.style.display, '', 'the validation reason must be visible');
 		assert.equal(String(error?.textContent).includes(expected), true);
 		assert.equal(state.events.some(Array.isArray), false, 'invalid passwords must not hash or submit');
 		assert.equal(state.events.includes('require-bcrypt'), false, 'invalid passwords must not load bcrypt');

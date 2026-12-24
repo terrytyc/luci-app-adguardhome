@@ -4,7 +4,9 @@ set -eu
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 init_file="$script_dir/../root/etc/init.d/AdGuardHome"
 . "$script_dir/lib/function-body.sh"
-eval "$(init_source "$init_file")"
+# The fake binary has no trusted version. Never invoke a host manager
+# or accept a version-specific serialization exception in this fixture.
+eval "$(init_source "$init_file" | sed 's|/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh version|echo unknown|g')"
 temporary="$(mktemp -d /tmp/agh-baseline-lifecycle.XXXXXX)"
 work_dir="$temporary/work"
 config_file="$work_dir/AdGuardHome.yaml"
@@ -151,6 +153,18 @@ printf '# not loaded by the live core\n' >>"$config_file"
 resume_core_and_dns
 [ "$(cat "$NORMALIZER_RUNTIME_DIR/applied-runtime")" = "$record_before" ]
 ! core_runtime_matches
+# Identical editor text after a CLI edit is not proof of a live apply.
+# Exercise an actual stale-baseline save before the readiness fault tests.
+initial_pid="$current_pid"
+expected_hash="$(yaml_file_hash "$config_file")"
+cp "$config_file" "$stage"
+exec 9<"$stage"
+yaml_update_locked "$expected_hash" "$expected_hash" "$stage" 9
+trap cleanup EXIT
+exec 9<&-
+[ "$current_pid" != "$initial_pid" ]
+core_runtime_matches
+record_before="$(cat "$NORMALIZER_RUNTIME_DIR/applied-runtime")"
 
 # Failures before readiness or DNS completion cannot publish a new baseline.
 for failure in ready dns; do

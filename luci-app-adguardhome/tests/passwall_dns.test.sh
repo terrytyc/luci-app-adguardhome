@@ -52,6 +52,7 @@ late_edit() {
 # The installed-package scenario exercises the real ucode decision.
 ucode() {
 	local sync=1
+	if [ "$#" = 2 ] && [ "$2" = 'sleep(180);' ]; then command sleep 0.18; return; fi
 	IFS= read -r sync <"$box/etc/config/aghmanager" || return 2
 	[ "$sync" = 1 ] || return 0
 	case "$3:$4" in
@@ -194,13 +195,17 @@ check() {
 		busybox ash "$box/worker" "$2" "$3" &
 		first=$!
 	fi
-	busybox ash "$box/worker" "$2" "$3"
+	busybox ash "$box/worker" "$2" "$3" "${6:-}"
 	if [ "$scenario" = concurrent ] || [ "$scenario" = concurrent_failure ]; then wait "$first"; fi
 	[ ! -e "$box/evaluated" ] || { echo 'PassWall cache executed as code' >&2; exit 1; }
 	case "${5:-}" in '') expected=0 ;; restart) expected=1 ;; *) expected=$5 ;; esac
 	if [ "$(wc -l <"$box/events")" != "$expected" ] || grep -Fvxq "$app restart" "$box/events"; then
 		echo "Unexpected $app calls for $scenario: $(cat "$box/events")" >&2
 		exit 1
+	fi
+	if [ "${6:-}" = handoff ]; then
+		[ ! -s "$box/delays" ] || [ "$(cat "$box/delays")" = 1 ] || exit 1
+		return 0
 	fi
 	case "$scenario" in
 		cache_first|cache_last|cache_fresh)
@@ -228,6 +233,19 @@ for app in passwall passwall2; do
 	check start '' 53335 "$isp" restart
 	check partial 53335 '' "$agh" restart
 	check stop 53335 '' "$agh" restart
+	# A planned stop holds the integration lock. Never recursively wait
+	# for it, or for a worker which itself could be waiting on this lock.
+	(
+		exec 8>"$box/var/lock/AdGuardHome-integration.lock"
+		/usr/bin/flock -xn 8
+		check stop 53335 '' "$agh" restart handoff 8>&-
+		for skip in off manual pending partial late_off disabled acl; do
+			check "$skip" 53335 '' "$agh" 0 handoff 8>&-
+		done
+		exec 9>"$box/var/lock/AdGuardHome-passwall.lock"
+		/usr/bin/flock -xn 9
+		check stop 53335 '' "$agh" 0 handoff 8>&- 9>&-
+	)
 	check off '' 53335 "$isp"
 	check off 53335 53335 "$isp"
 	check off 53335 53336 "$isp"

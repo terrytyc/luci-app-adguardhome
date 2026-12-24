@@ -9,12 +9,14 @@ trap 'rm -rf "$temp"' EXIT
 mkdir -p "$temp/work" "$temp/private" "$temp/etc/config" "$temp/etc/init.d" "$temp/tmp" "$temp/run"
 firmware="$temp/etc/init.d/adguardhome"
 chmod 0700 "$temp/private" "$temp/run"
+printf 'test "$1" = install\n' > "$temp/core-cron.sh"
 cp "$package_dir/root/etc/config/aghmanager" "$temp/etc/config/aghmanager"
 cp "$package_dir/root/usr/share/luci-app-adguardhome/default.yaml" "$temp/work/AdGuardHome.yaml"
 cp "$temp/etc/config/aghmanager" "$temp/before"
 cp "$temp/work/AdGuardHome.yaml" "$temp/yaml"
 awk -v helper_dir="$package_dir/scripts" -f "$package_dir/scripts/expand-helpers.awk" "$defaults" |
-	sed -e "s|/etc/config/|$temp/etc/config/|g" -e "s|/etc/init.d/adguardhome|$firmware|g" \
+	sed -e "s|/usr/share/luci-app-adguardhome/core-cron.sh|$temp/core-cron.sh|g" \
+	-e "s|/etc/config/|$temp/etc/config/|g" -e "s|/etc/init.d/adguardhome|$firmware|g" \
 	-e "s|/lib/upgrade/keep.d/|$temp/|g" -e "s|/root/.luci-app-adguardhome|$temp/private|g" \
 	-e "s|/var/run/luci-app-adguardhome-yaml|$temp/run|g" \
 	-e "s|/tmp/luci-app-adguardhome-memory|$temp/tmp|g" \
@@ -65,6 +67,9 @@ initialize() (
 initialize fresh
 cmp "$temp/before" "$temp/private/managed-adguardhome.config"
 grep -Fxq "$temp/work/AdGuardHome.yaml" "$temp/luci-app-adguardhome-manager"
+for policy in schedule hold; do
+	grep -Fxq "/etc/luci-app-adguardhome-core/$policy" "$temp/luci-app-adguardhome-manager"
+done
 grep -Fxq '/etc/luci-app-adguardhome-core/no-auto' "$temp/luci-app-adguardhome-manager"
 if grep -Eq '/(libexec/agh-manager|luci-app-adguardhome-core)/(active|previous|pending|AdGuardHome)' "$temp/luci-app-adguardhome-manager"; then exit 1; fi
 for fault in missing root path delta; do

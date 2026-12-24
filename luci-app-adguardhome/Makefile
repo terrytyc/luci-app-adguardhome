@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome-manager
 LUCI_BASENAME:=adguardhome-manager
-PKG_VERSION:=4.0.2
+PKG_VERSION:=4.0.3
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -224,7 +224,7 @@ keep_writer=0
 rm -f "$$live" "$$yaml_job_runtime/live-ram" || exit 1
 if [ "$${PKG_UPGRADE:-0}" = 1 ] && [ -f /usr/share/luci-app-adguardhome/version ] &&
    [ -f "$$worker" ] && [ ! -L "$$worker" ] &&
-   grep -Fxq -e 4.0.1 -e 4.0.2 /usr/share/luci-app-adguardhome/version &&
+   grep -Fxq -e 4.0.1 -e 4.0.2 -e 4.0.3 /usr/share/luci-app-adguardhome/version &&
    [ "$$(uci -q get aghmanager.config.enabled)" = 1 ] &&
    [ ! -e /etc/luci-app-adguardhome-core/transaction ] &&
    root_private_directory "$$runtime" && bounded_private_file "$$runtime/querylog-runtime" &&
@@ -405,6 +405,9 @@ if [ -s "$$runtime_dir/passwall-pending" ] || [ -s "$$runtime_dir/passwall2-pend
 	run_bounded 45 3 /bin/sh /usr/share/luci-app-adguardhome/passwall.sh '' '' remove 191>&- ||
 		echo "Check PassWall direct DNS after removal. Automatic refresh is incomplete." >&2
 fi
+
+/bin/sh /usr/share/luci-app-adguardhome/core-cron.sh remove ||
+	echo "Unable to remove the AdGuard Home core schedule. Check the root crontab." >&2
 
 # Leave the current UCI, YAML and data in place for an explicit reinstall.
 (umask 077; printf '1\n' >"$$remove_state") || exit 1

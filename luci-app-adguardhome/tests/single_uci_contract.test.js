@@ -26,6 +26,7 @@ async function testYamlViewPermissionGuard() {
 	const notifications = [];
 	const scope = {
 		attach(node) { return node; },
+		setDraft(dirty) { assert.equal(dirty, false, 'read-only YAML must not arm a leave prompt'); },
 	};
 	const rpcHandlers = {
 		get_yaml: async () => {

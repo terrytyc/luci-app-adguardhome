@@ -89,10 +89,11 @@ function loadLogView(handler) {
 async function testLogPresentation() {
 	let queries = 0;
 	let refreshed = false;
-	const state = loadLogView(async (method, source) => {
+	const state = loadLogView(async (method, source, lines) => {
 		assert.equal(method, 'get_log');
 		queries++;
 		assert.equal(source, 'both');
+		assert.equal(lines, queries === 3 ? 500 : 100);
 		return {
 			core: { log: refreshed ? 'newest\noldest' : '', source: 'core', lines: 0 },
 			plugin: { log: '', source: 'plugin', lines: 0 },
@@ -134,6 +135,14 @@ async function testLogPresentation() {
 	assert.equal(view.logOutputs.core.rows, 20);
 	assert.equal(view.logOutputs.plugin.rows, 1);
 	assert.equal(view.logOutputs.core.scrollTop, 0);
+	view.lineSelect.value = '500';
+	const selection = view.lineSelect.attrs.change();
+	assert.equal(view.lineSelect.disabled, true);
+	await selection;
+	assert.equal(view.lineSelect.disabled, false);
+	assert.equal(queries, 3, 'selecting a new line count refreshes both logs in one call');
+	for (const summary of Object.values(view.logSummaries))
+		assert.match(String(summary.textContent), /up to 500 lines/);
 }
 
 async function testLogErrorPresentation() {

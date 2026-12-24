@@ -61,6 +61,7 @@ function loadOperation() {
 		setTimeout(callback, delay) { timerDelays.push(delay); return setTimeout(callback, 0); },
 		clearTimeout(id) { clearTimeout(id); },
 		location: {
+			origin: 'https://router.example',
 			reload() { reloads++; },
 		},
 	};
@@ -73,7 +74,8 @@ function loadOperation() {
 	};
 	const LuCIClass = createLuCIClass();
 	const sandbox = {
-		E: (tag, attrs, child) => ({ tag, attrs, text: String(child) }),
+		E: (tag, attrs, child) => ({ tag, attrs, child, text: String(child), isConnected: true,
+			closest() { return null; }, remove() { this.isConnected = false; } }),
 		L: { env: { apply_display: 2, apply_holdoff: 1, apply_rollback: 90 }, resource: value => value },
 		_: translated,
 		window: fakeWindow,
@@ -90,7 +92,7 @@ function loadOperation() {
 	);
 
 	return {
-		operation: new ModuleClass(),
+		operation: Object.assign(new ModuleClass(), { listeners }),
 		window: fakeWindow,
 		listeners,
 		rendered,
@@ -164,14 +166,18 @@ function loadView(name, operation, ui, rpcHandlers = {}) {
 		Object.assign(sandbox, { operation, rpc, ui, view }),
 		{ filename: viewPath },
 	);
-	loadedView.beforeUnloadListenerCount = () => getEventListeners(windowEvents, 'beforeunload').length;
+	loadedView.beforeUnloadListenerCount = () => getEventListeners(windowEvents, 'beforeunload').length +
+		(operation.listeners.get('beforeunload')?.length ?? 0);
 	loadedView.translatedMessages = translatedMessages;
 	loadedView.pageHideListenerCount = () => getEventListeners(windowEvents, 'pagehide').length;
 	loadedView.resizeListenerCount = () => getEventListeners(windowEvents, 'resize').length;
 	loadedView.dispatchWindowEvent = event => {
 		// Node 18 Event has a getter only, unlike browser BeforeUnloadEvent.
-		if (event.type === 'beforeunload')
+		if (event.type === 'beforeunload') {
 			Object.defineProperty(event, 'returnValue', { writable: true, value: '' });
+			for (const listener of operation.listeners.get('beforeunload') || [])
+				listener(event);
+		}
 		return windowEvents.dispatchEvent(event);
 	};
 	loadedView.browserWindow = sandbox.window;
@@ -1351,7 +1357,61 @@ async function testYamlTypography() {
 	}
 }
 
+function testDraftNavigation() {
+	const state = loadOperation();
+	const scope = state.operation.createPageScope();
+	scope.attach({ isConnected: true });
+	const assigned = [];
+	state.window.location.assign = url => assigned.push(url);
+	const link = {
+		href: 'https://router.example/cgi-bin/luci/admin/services/adguardhome/log',
+		getAttribute() { return this.href; },
+		protocol: 'https:', origin: state.window.location.origin, hasAttribute() { return false; },
+	};
+	const click = (props = {}, target = {}) => {
+		const event = {
+			button: 0, ...props, target: { closest: () => ({ ...link, ...target }) },
+			preventDefault() { this.defaultPrevented = true; },
+			stopImmediatePropagation() { this.stopped = true; },
+		};
+		state.dispatch('click', event);
+		assert.equal(event.defaultPrevented, event.stopped);
+		return !!event.stopped;
+	};
+	assert.equal(click(), false);
+	scope.setDraft(true);
+	scope.setDraft(true);
+	assert.equal(state.listeners.get('click').length, 1);
+	assert.equal(click({ ctrlKey: true }), false);
+	assert.equal(click({ button: 1 }), false);
+	assert.equal(click({}, { target: '_blank' }), false);
+	assert.equal(click({}, { href: '#' }), false);
+	assert.equal(click({}, { protocol: 'javascript:' }), false);
+	assert.equal(click({}, { hasAttribute: () => true }), false);
+	assert.equal(state.rendered.length, 0);
+	assert.equal(click(), true, 'an ordinary same-tab LuCI link must wait for confirmation');
+	const cancelled = state.rendered.at(-1).child;
+	cancelled[0].attrs.click();
+	cancelled[2].attrs.click();
+	assert.deepEqual(assigned, []);
+	assert.equal(state.listeners.get('beforeunload').length, 1);
+	assert.equal(click(), true);
+	state.rendered.at(-1).child[2].attrs.click();
+	assert.deepEqual(assigned, [ link.href ]);
+	assert.equal(state.listeners.get('beforeunload').length, 0, 'no double prompt after confirming');
+	assert.equal(click(), false);
+	scope.setDraft(true);
+	assert.equal(click(), true);
+	const obsolete = state.rendered.at(-1).child;
+	state.operation.createPageScope();
+	obsolete[2].attrs.click();
+	assert.deepEqual(assigned, [ link.href ], 'discard buttons retired with their view cannot navigate');
+	assert.equal(state.listeners.get('click').length, 0);
+	assert.equal(state.listeners.get('beforeunload').length, 0);
+}
+
 async function main() {
+	testDraftNavigation();
 	const bfcacheState = loadOperation();
 	const scopes = Array.from({ length: 32 }, () => {
 		const scope = bfcacheState.operation.createPageScope();

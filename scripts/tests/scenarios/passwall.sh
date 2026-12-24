@@ -166,6 +166,12 @@ saved=$(uci -q get 'dhcp.@dnsmasq[0].server' || :)
 dns=$(printf '%s\n' "$saved" | tr -d "'" | tr ' ' '\n' | grep -v / | head -n 1)
 dns=${dns:-$(awk '/^nameserver / {print $2 "#53"; exit}' /tmp/resolv.conf.d/resolv.conf.auto)}
 [ -n "$dns" ] || exit 1
+# A planned shutdown must keep serving the previous automatic endpoint
+# until the splitter has been given its replacement.
+if [ -f /tmp/pw.expect-live ] && [ "$dns" = 127.0.0.3#53 ]; then
+	nslookup -type=A handoff.direct.example.org. 127.0.0.1:53335 2>/dev/null |
+		grep -F 192.0.2.9 >/dev/null && touch /tmp/pw.saw-live
+fi
 echo "server=/direct.example.org/$dns" >/tmp/direct.conf
 kill -HUP "$(cat /tmp/xray.pid)"
 if [ "$(uci get "${0##*/}.@global[0].dns_redirect")" = 0 ]; then
@@ -556,8 +562,16 @@ standalone=127.0.0.1:11400
 "/etc/init.d/$app" start
 sleep 1
 check_route separate "$direct" "$standalone"
+frontend=$(dns_supervisor)
+route=$(sha256sum /etc/config/dhcp)
 "$coordinator" restart || fail 'AGH restart with separate listener'
-sleep 4
+apply_luci_settings true
+[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
+	[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = true ] ||
+	fail 'Force Apply with separate listener'
+[ -n "$frontend" ] && [ "$frontend" = "$(dns_supervisor)" ] &&
+	[ "$route" = "$(sha256sum /etc/config/dhcp)" ] ||
+	fail 'Restart or Force Apply replaced the verified same-port system resolver'
 check_route separate-restart "$direct" "$standalone"
 [ "$(cat /tmp/pw.calls)" = start ] || fail 'Unnecessary PassWall restart in redirect mode'
 check_core_loss separate- "$standalone"
@@ -600,7 +614,10 @@ uci revert aghmanager
 check_route pending-restored "$direct" "$standalone"
 [ "$(core_pid)" = "$frozen" ] || fail 'Replaced the writer after staged edit'
 
+touch /tmp/pw.expect-live
 "$coordinator" stop || fail 'AGH stop with separate listener'
+[ -f /tmp/pw.saw-live ] || fail 'Stopped AGH before handing off direct DNS'
+rm /tmp/pw.expect-live /tmp/pw.saw-live
 check_route separate-stop "$isp" "$standalone"
 "$coordinator" start || fail 'AGH start with separate listener'
 check_route separate-start "$direct" "$standalone"

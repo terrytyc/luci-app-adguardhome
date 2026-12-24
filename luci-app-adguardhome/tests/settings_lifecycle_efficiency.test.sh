@@ -4,7 +4,9 @@ set -eu
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 init_file="$script_dir/../root/etc/init.d/AdGuardHome"
 . "$script_dir/lib/function-body.sh"
-eval "$(init_source "$init_file")"
+# The fake binary has no trusted version. Never invoke a host manager
+# or accept a version-specific serialization exception in this fixture.
+eval "$(init_source "$init_file" | sed 's|/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh version|echo unknown|g')"
 test_tmp="$(mktemp -d)"
 trap 'rm -rf "$test_tmp"' EXIT
 NORMALIZER_RUNTIME_DIR="$test_tmp/runtime"

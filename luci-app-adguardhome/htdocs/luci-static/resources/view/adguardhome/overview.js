@@ -175,7 +175,7 @@ async function getOverview(scope, poll = false) {
 				persistentDir,
 				activeDir: verified ? active : null,
 				dnsIntegration: result?.status?.passwall_pending === true ? 'passwall_pending'
-					: [ 'ready', 'pending', 'none' ].includes(result?.status?.dns_integration)
+					: [ 'ready', 'pending', 'none', 'disabled' ].includes(result?.status?.dns_integration)
 					? result.status.dns_integration : 'unknown',
 			},
 			config: normalizeConfigInfo(result?.config),
@@ -262,6 +262,7 @@ function renderDnsIntegration(status) {
 		return E('span', { class: 'label warning' }, _('PassWall direct DNS refresh pending. If this persists, reapply settings.'));
 	return E('span', {}, status === 'ready' ? _('Ready')
 		: status === 'pending' ? _('Not ready')
+		: status === 'disabled' ? _('Disabled, DNS not managed')
 		: status === 'none' ? _('Not required') : _('Unavailable'));
 }
 
@@ -466,6 +467,16 @@ function updateSettingsMap(map, settings) {
 			map.data.set('json', section, option, data[section][option]);
 }
 
+function hasSettingsDraft(map, committed) {
+	// JSONMap only updates its data on parse. Compare the live controls,
+	// including retained options, without validating or modifying the map.
+	const saved = settingsMapData(committed);
+	return Object.entries({ ...saved.config, ...saved.luci }).some(([key, value]) => {
+		const field = map.lookupOption(key, CORE_SECTION_NAME)?.[0]?.getUIElement(CORE_SECTION_NAME);
+		return field && field.getValue() !== value;
+	});
+}
+
 async function reloadSettingsMap(map, settings, scope) {
 	updateSettingsMap(map, settings);
 	// JSONMap options cache their cfgvalue during load().  Merely replacing the
@@ -534,10 +545,10 @@ return view.extend({
 		const dnsIntegrationContainer = E('span', {}, renderDnsIntegration(displayed.dnsIntegration));
 		const managementContainer = E('span', { class: 'adguardhome-management' },
 			renderManagementLink(displayed.management));
-		const pendingNotice = E('p', { class: 'alert-message warning' },
+		const pendingNotice = E('p', { class: 'adguardhome-warning' },
 			_('Pending UCI changes detected. This page uses committed settings. DNS status may be unavailable until pending changes are applied or reverted.'));
 		pendingNotice.hidden = !displayed.pendingUci;
-		const monitorNotice = E('p', { class: 'alert-message warning', role: 'status' },
+		const monitorNotice = E('p', { class: 'adguardhome-warning', role: 'status' },
 			_('Service monitoring is impaired. Automatic DNS fallback or query log protection may be unavailable. Check the system log.'));
 		monitorNotice.hidden = !displayed.monitorUnavailable;
 
@@ -561,7 +572,7 @@ return view.extend({
 			]))),
 			monitorNotice,
 			pendingNotice,
-			...(settings ? [] : [ E('div', { class: 'alert-message warning' }, [
+			...(settings ? [] : [ E('div', { class: 'adguardhome-warning' }, [
 				E('p', {}, _('Settings unavailable. Saving is disabled.')),
 				E('p', {}, [ settingsError ]),
 				E('button', {
@@ -673,16 +684,28 @@ return view.extend({
 		statusPending = false;
 
 		this.settingsFeedback = E('div', { class: 'adguardhome-feedback', role: 'status' });
-		return pageScope.attach(E('div', { class: 'adguardhome-view' }, [
+		this.settingsDraft = E('span', { class: 'adguardhome-draft', role: 'status', hidden: true }, _('Unsaved changes'));
+		const onEdit = () => {
+			if (!map.readonly && this.committedSettings && operation.isPageActive(pageScope))
+				this.setSettingsDraft(hasSettingsDraft(map, this.committedSettings));
+		};
+		return pageScope.attach(E('div', { class: 'adguardhome-view', input: onEdit, change: onEdit }, [
 			E('link', { rel: 'stylesheet', href: operation.stylesheet() }),
 			rendered,
 			E('p', { class: 'adguardhome-version adguardhome-help' }, [
-				`${_('Plugin version')}: ${versions.plugin} · ${_('Core version')}: ${versions.core}` ]),
+				`${_('Plugin version')}: ${versions.plugin} · ${_('Core version')}: ${versions.core} `, this.settingsDraft ]),
 			this.settingsFeedback,
 		]), () => {
 			removeStatusPoll();
 			this.dismissCredentialsDialog?.();
 		});
+	},
+
+	setSettingsDraft(dirty) {
+		if (this.settingsDraft) {
+			this.settingsDraft.hidden = !dirty;
+			this.pageScope.setDraft(dirty);
+		}
 	},
 
 	addSettingsSection(map) {
@@ -933,7 +956,7 @@ return view.extend({
 			maxlength: '256',
 			style: 'width: 100%; max-width: 100%; min-width: 0; box-sizing: border-box',
 		});
-		const status = E('p', { class: 'alert-message', role: 'alert', style: 'display: none' });
+		const status = E('p', { role: 'alert', style: 'display: none; color: var(--error-color-high, var(--danger, #b42318))' });
 		const submitButton = E('button', {
 			class: 'cbi-button cbi-button-positive',
 			type: 'button',
@@ -970,6 +993,7 @@ return view.extend({
 			...(typeof info.path === 'string' && info.path
 				? [ E('p', { style: 'overflow-wrap: anywhere' }, [ E('code', {}, [ info.path ]) ]) ] : []),
 			E('p', {}, _('Changes apply to the saved YAML file. Unsaved settings are ignored.')),
+			E('p', {}, _('Saving account changes restarts a running service and may briefly interrupt DNS.')),
 			E('p', {}, usernameInput
 				? _('Leave either field empty to keep it unchanged. A new password must contain at least 8 characters and no more than 72 UTF-8 bytes.')
 				: _('Multiple accounts are configured. Only the admin password can be changed here. Enter at least 8 characters and no more than 72 UTF-8 bytes.')),
@@ -994,7 +1018,6 @@ return view.extend({
 		let confirmation = String(confirmationInput.value ?? '');
 		const showError = message => {
 			status.style.display = '';
-			status.className = 'alert-message error';
 			status.textContent = message;
 		};
 
@@ -1195,12 +1218,14 @@ return view.extend({
 				);
 			}
 			this.committedSettings = committed;
+			this.setSettingsDraft(false);
 			operation.success(undefined, operationTicket, this.settingsFeedback);
 		} catch (error) {
 			if (operation.isPageInactiveError(error) || !operation.isPageActive(scope))
 				return;
 			if (error?.settingsUpdateUncertain === true) {
 				this.committedSettings = null;
+				this.setSettingsDraft(false);
 				map.readonly = true;
 				try { await map.reset(); }
 				catch (resetError) { }
@@ -1280,8 +1305,10 @@ return view.extend({
 			if (!operation.isPageActive(scope))
 				return;
 			await reloadSettingsMap(map, settings, scope);
-			if (operation.isPageActive(scope))
+			if (operation.isPageActive(scope)) {
 				this.committedSettings = settings;
+				this.setSettingsDraft(false);
+			}
 		}).catch(error => {
 			if (!operation.isPageInactiveError(error) && operation.isPageActive(scope))
 				operation.failure(_('Unable to reset the settings form: %s').format(errorMessage(error)));

@@ -128,4 +128,7 @@ disable_firmware_service || {
 	echo "Unable to safely stop and disable the firmware AdGuard Home service." >&2
 	exit 1
 }
+# Runs on the router from default_postinst, or on first boot of an image.
+[ -n "${IPKG_INSTROOT:-}" ] || /bin/sh /usr/share/luci-app-adguardhome/core-cron.sh install ||
+	echo "Unable to install the AdGuard Home core schedule. Check the root crontab." >&2
 exit 0

@@ -11,10 +11,13 @@ bin=/usr/libexec/agh-manager/AdGuardHome
 base=/etc/luci-app-adguardhome-core
 run=/var/run/luci-app-adguardhome-core
 release=/usr/share/luci-app-adguardhome/core-release.sh
+cmd=/usr/share/luci-app-adguardhome/core-manager.sh
+cron=/usr/share/luci-app-adguardhome/core-cron.sh
+tab=/etc/crontabs/root
 getstate() { ubus -S call luci.adguardhome get_core_state; }
 op() {
 	local expected="$2" reply n=0
-	reply=$(ubus -S call luci.adguardhome core_action "{\"action\":\"$1\",\"version\":\"${3:-}\"}")
+	reply=$(ubus -S call luci.adguardhome core_action "{\"action\":\"$1\",\"version\":\"${3:-}\",\"update_time\":\"${4:-}\"}")
 	echo "$reply" | grep -q '"accepted":true' || fail "Rejected $1: $reply"
 	while :; do
 		state=$(getstate) || fail 'Cannot read manager state'
@@ -26,6 +29,50 @@ op() {
 	echo "$state" | grep -q "\"result\":\"$expected\"" &&
 		echo "$state" | grep -q "\"action\":\"$1\"" || fail "$1 expected $expected, got $state"
 }
+unchanged_yaml() {
+	local token reply i=0 initial
+	exec 182<"$yaml"
+	initial=$(core_pid || :)
+	# Reuse the browser's revision, not just the digest of file contents.
+	reply=$(ubus -S call luci.adguardhome get_yaml | ucode -e '
+		let y = json(require("fs").stdin.read("all"));
+		print(sprintf("%J", {content:y.content, sha256:y.sha256}));' 2>/dev/null) ||
+		fail "Cannot load YAML for $1"
+	token=$(ubus -S call luci.adguardhome set_yaml "$reply" | jsonfilter -e '@.token')
+	[ -n "$token" ] || fail "YAML rejected for $1"
+	while :; do
+		reply=$(ubus -S call luci.adguardhome get_yaml_update "{\"token\":\"$token\"}")
+		[ "$(jsonfilter -s "$reply" -e '@.state')" != done ] || break
+		i=$((i+1)); [ "$i" -lt 24 ] || fail "YAML timed out for $1"
+		sleep 1
+	done
+	[ "$(jsonfilter -s "$reply" -e '@.ok')" = true ] &&
+		[ "$(jsonfilter -s "$reply" -e '@.restarted')" = false ] &&
+		[ /proc/self/fd/182 -ef "$yaml" ] &&
+		[ "$initial" = "$(core_pid || :)" ] || fail "Unchanged YAML $1: $reply"
+	exec 182<&-
+	echo "ok - unchanged YAML preserved the file and writer ($1)"
+}
+
+scheduled() {
+	local now
+	now=$(date +%H:%M)
+	op "$1" ok '' "$now"
+	[ "$(jsonfilter -s "$state" -e '@.update_time')" = "$now" ] || fail 'Clock preference lost'
+	# Simulate a new day without changing the shared machine clock.
+	rm -f "$run/scheduled"
+	sh "$cmd" scheduled || fail "Scheduled $1 failed"
+	state=$(getstate)
+	[ -s "$run/scheduled" ] || fail "Scheduled $1 did not complete"
+}
+
+grep -Fq "0,20,40 4 * * * /bin/sh $cmd scheduled" "$tab" || fail 'No default schedule'
+echo '15 6 * * * /bin/true # unrelated' >>"$tab"
+sh "$cron" install && sh "$cron" install &&
+	[ "$(grep -Fc "$cmd scheduled" "$tab")" = 1 ] || fail 'Duplicate schedule'
+sh "$cron" remove && grep -q '# unrelated$' "$tab" &&
+	! grep -Fq "$cmd scheduled" "$tab" || fail 'Crontab removal corrupted other entries'
+sh "$cron" install || fail 'Schedule restore'
 # Only the release transport is replaced. Exercise the actual two binaries,
 # manager, RPC, trust receipts, service, RAM writer and DNS integration.
 mv "$bin" /test/release-1.0.3
@@ -44,7 +91,11 @@ echo "v$tag"
 STUB
 cp "$release" /test/staged-release
 op auto_off ok
+if grep -Fq "$cmd scheduled" "$tab"; then fail 'Schedule left on after opt-out'; fi
 echo 1.0.1 >/test/tag
+scheduled auto_update
+[ ! -f "$bin" ] && ! core_pid || fail 'Scheduled check installed a missing core'
+op auto_off ok
 op check ok
 echo "$state" | grep -q '"available":true' || fail 'No first install available'
 op install stale 1.0.0
@@ -62,6 +113,18 @@ rm "$base/active"
 op install ok 1.0.1
 [ -s "$base/active" ] || fail 'Identical verified file was not adopted'
 echo 'ok - empty install, duplicate, untrusted and stale release handling'
+
+echo 1.0.3 >/test/tag
+scheduled auto_on
+grep -q ' 1.0.1$' "$base/active" && ! core_pid || fail 'Check-only installed a core'
+scheduled auto_update
+grep -q ' 1.0.3$' "$base/active" && ! core_pid || fail 'Automatic upgrade started a disabled service'
+op rollback ok 1.0.1
+scheduled auto_update
+grep -q ' 1.0.1$' "$base/active" && ! core_pid && [ "$(cat "$base/hold")" = 1.0.3 ] ||
+	fail 'Rollback not respected by schedule'
+op auto_off ok
+echo 'ok - scheduled check, install, rollback protection with service disabled'
 
 # The workdir and snapshot share a small disk. A snapshot by itself fits,
 # but the preceding RAM checkpoint would consume the space it needs.
@@ -170,6 +233,7 @@ apply_luci_settings false
 [ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] && [ "$original" = "$(writer)" ] ||
 	fail 'Plugin-only reinstall invalidated the startup fingerprint'
 
+unchanged_yaml ram
 echo before >"$live"
 echo error >/test/tag
 op check network
@@ -179,7 +243,13 @@ op check ok
 uci set aghmanager.config.verbose=1
 op install pending 1.0.3
 uci revert aghmanager
-op install ok 1.0.3
+# The earlier failed 1.0.4 and rollback are covered above. Simulate a
+# machine with no hold, and exercise the actual scheduled path in RAM.
+rm -f "$base/hold"
+scheduled auto_update
+[ "$(jsonfilter -s "$state" -e '@.installed')" = 1.0.3 ] || fail "RAM auto update: $state"
+sh "$cmd" scheduled && [ "$(getstate)" = "$state" ] || fail 'Duplicate same-window action'
+op auto_off ok
 [ "$(cat "$disk")" = before ] && [ "$(cat "$live")" = before ] &&
 	echo "$state" | grep -q '"previous":"1.0.1"' || fail "No rollback or checkpoint: $state"
 [ "$(cat "$base/previous/data/upgrade-sentinel")" = before ] || fail 'Stale snapshot'
@@ -199,7 +269,6 @@ op rollback stale 1.0.1
 rm "$base/previous/data/extra"
 # The original writer has started, but completion of its manager was lost.
 # Reconcile the healthy RAM writer in place, even before the snapshot rename.
-cmd=/usr/share/luci-app-adguardhome/core-manager.sh
 wd=/etc/AdGuardHome
 tx=$(cat /proc/sys/kernel/random/uuid)
 live_id=$(cat "$base/previous/target")
@@ -239,12 +308,14 @@ check_running rollback
 	fail 'Rollback missed a generation'
 echo 'ok - live upgrade and rollback restored the matching data and YAML'
 "$coordinator" stop || fail 'Manual stop'
+unchanged_yaml stopped
 op rollback ok 1.0.3
 [ ! -e "$ram" ] && ! core_pid && [ "$(cat "$disk")" = second ] ||
 	fail 'Stopped rollback started a writer or missed its snapshot'
 uci set aghmanager.luci.run_from_memory=0
 uci commit aghmanager
 "$coordinator" start && "$coordinator" install_check || fail 'Local startup'
+unchanged_yaml local
 op rollback ok 1.0.1
 check_storage_mode 0 && [ ! -e "$ram" ] && [ "$(cat "$disk")" = before ] &&
 	nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'Local rollback'

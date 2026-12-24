@@ -6,6 +6,7 @@
 old="$1" new="$2" dispatch="${3:-}"
 case "$dispatch" in
 	'') case "$old$new" in ''|*[!0-9]*) exit 1 ;; esac ;;
+	handoff) [ -z "$new" ] || exit 1; case "$old" in ''|*[!0-9]*) exit 1 ;; esac ;;
 	event|switch|retry|remove|probe) ;;
 	*) exit 1 ;;
 esac
@@ -53,7 +54,7 @@ stale_direct() {
 needs_refresh() {
 	local mode transaction result=0 config=/etc/config/aghmanager
 	target="$new"
-	if [ -n "$dispatch" ] && [ "$dispatch" != probe ]; then
+	if [ -n "$dispatch" ] && [ "$dispatch" != probe ] && [ "$dispatch" != handoff ]; then
 		if [ ! "$receipt" -ef /proc/self/fd/6 ]; then
 			# A sleeping edit owner inherits the merged request. Its
 			# target is determined below from the committed owner.
@@ -278,6 +279,20 @@ sync_direct() {
 		passwall) key=LOCAL_DNS option=direct_dns_mode ;;
 		passwall2) key=DIRECT_DNS option=direct_dns_protocol ;;
 	esac
+	# The caller still owns the write lock and the old listener. Never
+	# queue for the worker lock here: another refresh can be waiting on
+	# that same writer. Authorize once and let a slow restart finish in
+	# the detached session, serialized with the regular receipt worker.
+	if [ "$dispatch" = handoff ]; then
+		[ -s "$cache" ] || return 0
+		exec 7>/var/lock/AdGuardHome-passwall.lock
+		/usr/bin/flock -x -n 7 && needs_refresh || return 0
+		( "$service" restart 7>&-; logger -t AdGuardHome "Requested $pw direct DNS refresh before stop" 7>&- ) &
+		restart_pid=$!
+		/usr/bin/ucode -e 'sleep(180);'
+		if kill -0 "$restart_pid" 2>/dev/null; then sleep 1; fi
+		return 0
+	fi
 	# A one-shot read under the coordinator's existing integration lock.
 	# No writes, waits or service calls, even on an indeterminate read.
 	if [ "$dispatch" = probe ]; then
@@ -378,6 +393,10 @@ refresh_running() {
 }
 
 case "$dispatch" in
+	handoff)
+		sync_direct passwall 7>&-
+		sync_direct passwall2 7>&-
+		exit 0 ;;
 	probe)
 		[ -n "$new" ] || exit 1
 		sync_direct passwall || sync_direct passwall2

@@ -255,7 +255,7 @@ for name in luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn; do
 		printf '# data block\n# payload-version: %s\n' "$version"
 		printf '# payload-conffile: /etc/config/aghmanager\n'
 		printf '# payload-conffile: /etc/AdGuardHome/AdGuardHome.yaml\n# payload-conffile: /root/.luci-app-adguardhome/\n'
-		printf '# runtime: %s\n' aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc core-snapshot.uc
+		printf '# runtime: %s\n' aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-cron.sh core-trust.uc core-snapshot.uc
 		printf '# config: %s\n' etc/config/aghmanager etc/capabilities/aghmanager.json
 		printf '# view: adguardhome/core_%s\n' "${version//./_}"
 		printf '# payload-yaml-gutter: valid\n'
@@ -396,7 +396,7 @@ for file in usr/libexec/agh-manager/AdGuardHome usr/bin/AdGuardHome etc/init.d/a
 done
 check_apk_failure main 'managed configuration: /etc/capabilities/aghmanager.json' '/^# config: .*json$/d'
 check_apk_failure main 'versioned core management page' '/^# view:/d'
-for file in aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc core-snapshot.uc; do
+for file in aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-cron.sh core-trust.uc core-snapshot.uc; do
 	check_apk_failure main "managed runtime file: $file" "/^# runtime: $file$/d"
 done
 check_apk_failure main 'conffile manifest is missing' '/^# payload-conffile:/d'

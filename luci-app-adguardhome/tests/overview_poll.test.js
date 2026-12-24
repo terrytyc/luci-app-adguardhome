@@ -47,7 +47,10 @@ function loadOverview(immediatePoll = false) {
 			revision: 'a'.repeat(64),
 		}),
 	};
-	const scope = { attach(node, cleanup) { this.dispose = cleanup; return node; } };
+	const scope = {
+		setDraft(dirty) { this.dirty = dirty; },
+		attach(node, cleanup) { this.dispose = cleanup; return node; },
+	};
 	const operation = {
 		stylesheet: () => '/luci-static/resources/adguardhome/style.css?v=mock',
 		createPageScope: () => scope,
@@ -191,6 +194,38 @@ async function testSettingsAvailability() {
 		await state.view.statusPollCallback();
 		assert.equal(state.elements.find(el => el.child?.startsWith?.('Pending UCI changes')).hidden, false);
 	}
+}
+
+async function testSettingsDraft() {
+	const state = loadOverview();
+	const root = await state.view.render(await state.view.load());
+	const map = state.view.settingsMap;
+	const fields = { ...map.initialData.config, ...map.initialData.luci };
+	map.lookupOption = (name, section) => {
+		assert.equal(section, 'config');
+		return [ { getUIElement: () => ({ getValue: () => fields[name] }) } ];
+	};
+	const count = state.calls.length;
+	root.attrs.change();
+	assert.equal(state.view.pageScope.dirty, false);
+	fields.memory_writeback_interval = '123';
+	root.attrs.input();
+	assert.equal(state.view.pageScope.dirty, true);
+	assert.equal(state.view.settingsDraft.hidden, false);
+	fields.verbose = '1';
+	fields.memory_writeback_interval = '60';
+	root.attrs.change();
+	assert.equal(state.view.pageScope.dirty, true, 'reverting one control does not clear another draft');
+	fields.verbose = '0';
+	root.attrs.change();
+	assert.equal(state.view.pageScope.dirty, false);
+	assert.equal(state.view.settingsDraft.hidden, true);
+	fields.passwall_sync = '0';
+	root.attrs.change();
+	assert.equal(state.view.pageScope.dirty, true);
+	assert.equal(state.calls.length, count, 'detect drafts locally without validating, parsing or reloading');
+	await state.view.statusPollCallback();
+	assert.equal(state.view.pageScope.dirty, true, 'status refreshes keep protecting settings');
 }
 
 async function testMonitorWarning() {
@@ -372,6 +407,12 @@ async function testDnsAndWritebackAvailability() {
 		assert.equal(dns.child.child, text);
 		assert.equal(button.disabled, false);
 	}
+	state.setOverview({ status: { running: false, dns_integration: 'disabled' } });
+	await state.view.statusPollCallback();
+	assert.equal(dns.child.child, 'Disabled, DNS not managed');
+	state.setOverview({ status: { running: false, dns_integration: 'disabled', passwall_pending: true } });
+	await state.view.statusPollCallback();
+	assert.match(dns.child.child, /refresh pending/);
 	for (const status of [ { ...memoryStatus, running: false }, localStatus, { ...memoryStatus, memory_requested: false },
 		{ ...memoryStatus, active_work_dir: null }, { ...memoryStatus, active_work_dir: localDir }, {} ]) {
 		state.setOverview({ status });
@@ -414,7 +455,7 @@ async function testWritebackClickUncertainty() {
 	const text = '<img src=x onerror=alert(1)> & text';
 	versionState.handlers.get_version = () => ({ version: text, plugin_version: text });
 	const root = await versionState.view.render(await versionState.view.load());
-	assert.deepEqual(Array.from(root.child[2].child), [ `Plugin version: ${text} · Core version: ${text}` ],
+	assert.deepEqual(Array.from(root.child[2].child), [ `Plugin version: ${text} · Core version: ${text} `, versionState.view.settingsDraft ],
 		'version strings must remain literal text instead of LuCI HTML children');
 }
 
@@ -655,6 +696,7 @@ async function testSettingsResetLock() {
 		reset() { return resetting.promise; },
 	});
 	state.view.submitSettings = () => { submits++; return applying.promise; };
+	state.view.setSettingsDraft(true);
 	const reset = state.view.handleReset();
 	assert.equal(map.root.inert, true, 'Reset also replaces the fields');
 	const blocked = state.view.handleSaveApply();
@@ -662,6 +704,7 @@ async function testSettingsResetLock() {
 	assert.equal(submits, 0, 'do not submit the JSON model while it is being redrawn');
 	assert.deepEqual(state.calls, [ 'get_settings' ], 'a slow Reset must not overlap another read or write');
 	assert.equal(loads, 0, 'keep the draft intact until the response is validated');
+	assert.equal(state.view.pageScope.dirty, true);
 	reading.resolve(updated);
 	await new Promise(resolve => setImmediate(resolve));
 	assert.equal(map.root.inert, true);
@@ -673,6 +716,7 @@ async function testSettingsResetLock() {
 	assert.equal(map.root.inert, false);
 	assert.equal(state.view.committedSettings.revision, updated.revision);
 	assert.equal(state.view.committedSettings.memoryWritebackInterval, 120);
+	assert.equal(state.view.pageScope.dirty, false, 'Reset clears the warning after the form redraws');
 	const apply = state.view.handleSaveApply(null, '1');
 	assert.equal(map.root.inert, true, 'Force Apply must lock the form through the redraw');
 	await state.view.handleReset();
@@ -685,7 +729,9 @@ async function testSettingsResetLock() {
 	state.operation.failure = message => failures.push(message);
 	state.handlers.get_settings = () => saved;
 	map.reset = async () => { throw new Error('redraw failed'); };
+	state.view.setSettingsDraft(true);
 	await state.view.handleReset();
+	assert.equal(state.view.pageScope.dirty, true, 'do not clear the warning on failed Reset');
 	assert.equal(state.view.settingsSubmission, null, 'a failed Reset must release the form');
 	assert.match(failures[0], /Unable to reset the settings form: redraw failed/);
 	assert.equal(state.view.committedSettings.revision, updated.revision);
@@ -775,7 +821,9 @@ async function testSettingsResultReuse() {
 			},
 		});
 		state.calls.length = 0;
+		state.view.setSettingsDraft(changed);
 		await state.view.submitSettings();
+		assert.equal(state.view.pageScope.dirty, false, 'successful Apply clears the draft warning');
 		assert.deepEqual(renderedValues, committedData);
 		state.handlers.get_settings = () => ({
 			enabled: committedData.config.enabled === '1', work_dir: committedData.config.work_dir,
@@ -834,6 +882,7 @@ async function testRejectedSettingsRetry() {
 		Object.assign(state.operation, { start() {}, failure(message) { failures.push(message); } });
 		widgets.config.work_dir = '/mnt/wrong';
 		widgets.luci.redirect = 'redirect';
+		state.view.setSettingsDraft(true);
 		state.calls.length = 0;
 		await state.view.handleSaveApply(null, failure === 'interval' ? '1' : '0');
 		assert.equal(submitted.length, failure === 'busy' ? 1 : 0);
@@ -844,6 +893,7 @@ async function testRejectedSettingsRetry() {
 		assert.match(failures[0], failure === 'validation' ? /invalid second field/ :
 			failure === 'interval' ? /interval is invalid/ : /already in progress/);
 		assert.equal(widgets.config.work_dir, '/mnt/wrong', 'a rejected draft must remain editable');
+		assert.equal(state.view.pageScope.dirty, true, 'a rejected draft must stay protected');
 		widgets.config.work_dir = baseline.config.work_dir;
 		widgets.luci.redirect = baseline.luci.redirect;
 		widgets.config.verbose = '1';
@@ -885,7 +935,7 @@ async function main() {
 	assert.equal(root.child[3].attrs.role, 'status');
 	assert.equal(root.child[2].attrs.class, 'adguardhome-version adguardhome-help',
 		'the core version must follow the rendered form instead of occupying the overview card');
-	assert.deepEqual(Array.from(root.child[2].child), [ 'Plugin version: 3.0.0-r5 · Core version: v0.107.76' ],
+	assert.deepEqual(Array.from(root.child[2].child), [ 'Plugin version: 3.0.0-r5 · Core version: v0.107.76 ', state.view.settingsDraft ],
 		'version output must use LuCI text children, not scalar HTML content');
 	assert.equal(state.urlBuilds.length, 1, 'rendering must reuse the already validated management URL');
 	assert.equal(state.polls.size, 1);
@@ -1072,6 +1122,7 @@ async function main() {
 	await testDnsAndWritebackAvailability();
 	await testWritebackClickUncertainty();
 	await testSettingsAvailability();
+	await testSettingsDraft();
 	await testCredentialPolling();
 	await testSettingsResultReuse();
 	await testRejectedSettingsRetry();

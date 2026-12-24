@@ -34,11 +34,12 @@ printf '%s\n' '#!/bin/sh' \
 printf '#!/bin/sh\nprintf "core:%%s\\n" "$1" >>"$events"\n' \
 	>"$fixture_root/etc/init.d/adguardhome"
 chmod 0700 "$fixture_root/etc/init.d/AdGuardHome" "$fixture_root/etc/init.d/adguardhome"
+printf 'test "$1" = remove\n' > "$temporary/core-cron.sh"
 awk '
 	$0 == "define Package/$(PKG_NAME)/prerm" { copying=1; next }
 	copying && /^endef$/ { exit }
 	copying && !/^\$\(AdGuardHome\// { gsub(/\$\$/, "$"); print }
-' "$package_dir/Makefile" | sed "s|/etc/|$fixture_root/etc/|g;s|/var/run/|$fixture_root/var/run/|g" \
+' "$package_dir/Makefile" | sed "s|/usr/share/luci-app-adguardhome/core-cron.sh|$temporary/core-cron.sh|g;s|/etc/|$fixture_root/etc/|g;s|/var/run/|$fixture_root/var/run/|g" \
 	>"$temporary/prerm"
 root_private_directory() { [ -d "$1" ] && [ ! -L "$1" ]; }
 begin_yaml_maintenance() {

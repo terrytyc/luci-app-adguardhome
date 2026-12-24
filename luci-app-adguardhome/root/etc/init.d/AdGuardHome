@@ -310,6 +310,7 @@ run_locked() (
 # exits. All other callers go through the isolating wrapper above.
 run_locked_body() {
 	local lock_fd="" candidate command_rc PW_DNS_OLD="" PW_DNS_NEW=""
+	local DNS_HANDOFF=""
 	[ -d "${INTEGRATION_LOCK%/*}" ] || mkdir -p "${INTEGRATION_LOCK%/*}" || exit 1
 	# Pick an unused descriptor instead of clobbering a read-only staged YAML or
 	# the update lock inherited by an asynchronous worker.  The descriptor is
@@ -340,8 +341,22 @@ run_locked_body() {
 		orchestrate_core_locked|restart_wrapper_locked|stop_wrapper_locked|settings_update_job_locked|yaml_update_job_locked|memory_writeback_locked_command|memory_writeback_job_locked)
 			[ -L /proc/self/fd/185 ] || monitor_timer_open || true ;;
 	esac
+	# Only a single, locked restart may retain the current route. Package
+	# swaps and independent stop/start calls span different transactions.
+	case "$1" in
+		settings_update_job_locked|restart_wrapper_locked) DNS_HANDOFF=allow ;;
+		orchestrate_core_locked) [ "${3:-}" != reload ] || DNS_HANDOFF=allow ;;
+	esac
 	"$@"
 	command_rc=$?
+	case "$DNS_HANDOFF" in
+		''|allow) ;;
+		*)
+			# A write-back, validation or procd failure can return before
+			# the usual startup rollback. Never leave a dead upstream.
+			integration_status_locked "$DNS_HANDOFF" dnsmasq-upstream ||
+				clear_recorded_integration_locked || command_rc=1 ;;
+	esac
 	if [ -n "$PW_DNS_OLD$PW_DNS_NEW" ]; then
 		notify_passwall
 	else
@@ -4402,6 +4417,10 @@ notify_passwall() {
 		done
 		exec /bin/sh /usr/share/luci-app-adguardhome/passwall.sh "$@"
 	' AGHPassWall "$PW_DNS_OLD" "$PW_DNS_NEW" "$dispatch" </dev/null >/dev/null 2>&1 &
+	# A planned stop can still serve the old direct endpoint while the
+	# splitter picks up the restored resolver. The handoff helper bounds
+	# its wait; the normal post-lock receipt covers incomplete refreshes.
+	[ "$dispatch" != handoff ] || wait "$!"
 }
 
 reload_service_if_present() {
@@ -5364,8 +5383,31 @@ firewall_integration_matches() (
 )
 
 clear_recorded_integration_locked() {
-	clear_managed_dnsmasq_upstream || return 1
-	clear_firewall_redirect
+	local retiring="${PW_DNS_OLD:-}"
+	# With an unchanged, live endpoint, tearing down dnsmasq twice would
+	# drop in-flight queries and bypass filtering until startup stabilizes.
+	# A forced Apply visits this boundary twice under the same lock.
+	if [ "${1:-}" = restart ] && [ -n "${DNS_HANDOFF:-}" ]; then
+		[ "$DNS_HANDOFF" = allow ] || return 0
+		if [ "$service_enabled:$redirect_mode" = 1:dnsmasq-upstream ] &&
+		   [ "$memory_requested" = "$MEMORY_ACTIVE" ] &&
+		   [ "${old_work_dir:-$persistent_work_dir}" = "$persistent_work_dir" ] &&
+		   [ "${MEMORY_BACKING_WORK_DIR:-$persistent_work_dir}" = "$persistent_work_dir" ] &&
+		   [ -n "${CONFIG_luci_managed_dnsmasq_upstream:-}" ] &&
+		   querylog_writer_current && load_runtime_dns_port &&
+		   [ "$dns_port" = "$CONFIG_luci_managed_dnsmasq_upstream" ] &&
+		   passwall_dns_idle && integration_status_locked "$dns_port" dnsmasq-upstream; then
+			DNS_HANDOFF="$dns_port"
+			return 0
+		fi
+	fi
+	DNS_HANDOFF=""
+	clear_managed_dnsmasq_upstream && clear_firewall_redirect || return 1
+	if [ -z "$retiring" ] && [ -n "${PW_DNS_OLD:-}" ] && [ "${passwall_sync:-1}" = 1 ] &&
+	   [ "${AGH_CORE_TRANSACTION:-0}:${AGH_PLUGIN_UPGRADE:-0}:${APK_SCRIPT:-}" = 0:0: ] &&
+	   { [ "${1:-}" = stop ] || { [ "${1:-}" = restart ] && [ "$service_enabled" = 0 ]; }; }; then
+		notify_passwall handoff || :
+	fi
 }
 
 runtime_settings_match() (
@@ -5392,6 +5434,12 @@ apply_integration_locked() {
 	if ! dns_port_listening; then
 		clear_recorded_integration_locked >/dev/null 2>&1 || true
 		return 1
+	fi
+	if [ "${DNS_HANDOFF:-}" = "$dns_port" ] && [ "$redirect_mode" = dnsmasq-upstream ] &&
+	   integration_status_locked "$dns_port" "$redirect_mode"; then
+		DNS_HANDOFF=""
+		if passwall_mismatch "$dns_port"; then PW_DNS_NEW="$dns_port"; fi
+		return 0
 	fi
 	# A cleanup failure is terminal.  Never layer a new mode over live old state.
 	clear_recorded_integration_locked || return 1
@@ -5961,6 +6009,11 @@ wait_for_core_ready() {
 				early=$((early + 1))
 				early_core_retry "$early" && continue
 			fi
+			# A slow or failed start is no longer a short handoff. Restore
+			# the usual route before spending the remaining startup budget.
+			if [ "$elapsed" -ge 1 ] && [ "${DNS_HANDOFF:-}" = "$expected_port" ]; then
+				clear_recorded_integration_locked stop || return 1
+			fi
 		fi
 		sleep 1
 		elapsed=$((elapsed + 1))
@@ -6271,6 +6324,23 @@ yaml_update_locked() {
 	# an explicit settings Apply or start should construct a new RAM/monitor.
 	[ "$was_running:$service_enabled" != 1:1 ] || run_after_save=1
 	YAML_WAS_RUNNING="$was_running"
+	# A byte-identical, validated save must not stop a healthy resolver.
+	# A stale baseline (including an out-of-band edit), changed listener
+	# or schema migration still goes through the normal apply path.
+	if [ "$validation_rc" = 0 ] && [ "$candidate_hash" = "$expected_hash" ] &&
+	   { [ "$was_running" = 0 ] ||
+	     { [ "$service_enabled" = 1 ] &&
+	       [ ! -e "$NORMALIZER_RUNTIME_DIR/querylog-paused" ] &&
+	       querylog_writer_current && load_runtime_dns_port &&
+	       { [ "$MEMORY_ACTIVE" != 1 ] || memory_paths_verified; } &&
+	       core_runtime_matches && dns_port_listening &&
+	       integration_status_locked "$dns_port" "$redirect_mode"; }; }; then
+		validate_yaml_stage "$expected_hash" "$candidate_hash" "$stage" "$inherited_fd" &&
+			yaml_bound_target_matches && final_hash="$(active_config_hash)" &&
+			[ "$final_hash" = "$expected_hash" ] || return 2
+		YAML_RUNTIME_REUSED=1
+		return 0
+	fi
 	YAML_RUNTIME_PAUSED=1
 
 	# Resolver takeover must be removed before the listener is stopped.  A
@@ -6587,7 +6657,7 @@ yaml_update_job_locked() {
 	local JOB_KIND=yaml
 	local expected_hash="$1" candidate_hash="$2" stage="$3" inherited_fd="$4"
 	local token="$5" final_hash restarted=0 update_rc=0 terminal=indeterminate
-	local YAML_UPDATE_RECOVERY="" reason=""
+	local YAML_UPDATE_RECOVERY="" reason="" YAML_RUNTIME_REUSED=0
 	yaml_job_pending_matches "$token" "$expected_hash" "$candidate_hash" || return 1
 	write_yaml_job_state "$token" \
 		"running:$$:${expected_hash}:${candidate_hash}" || return 1
@@ -6615,7 +6685,7 @@ yaml_update_job_locked() {
 	cleanup_yaml_job_stage "$stage" "$inherited_fd"
 	if yaml_bound_target_matches && final_hash="$(active_config_hash)" &&
 	   yaml_job_hash_valid "$final_hash" && [ "$final_hash" = "$YAML_TARGET_REVISION" ]; then
-		official_running && restarted=1
+		if [ "$YAML_RUNTIME_REUSED" != 1 ] && official_running; then restarted=1; fi
 		if write_yaml_job_state "$token" \
 			"success:${final_hash}:${restarted}:${expected_hash}:${candidate_hash}"; then
 			return 0
@@ -8008,7 +8078,7 @@ orchestrate_core_locked() {
 		# left this generation live, so no stopped write-back was budgeted.
 		[ "$MEMORY_ACTIVE" != 1 ] || memory_restart_space upgrade || return $?
 	fi
-	clear_recorded_integration_locked || return 1
+	clear_recorded_integration_locked restart || return 1
 	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 	# Only Force Apply already stopped the service under this lock. Check
 	# registration on both sides of the writer check: a respawn or trigger
@@ -8788,7 +8858,6 @@ monitor() {
 	local interval last_interval="" interval_seconds=0
 	local last_verified="" verified
 	local now=0 next_writeback=0 writeback_rc=0
-	local core_next=180 core_now core_rest core_last core_wall core_delay
 	# rc.common serializes init commands with fd 1000.  This long-running
 	# procd command enters through rc.common as well, so release the inherited
 	# control lock before looping; otherwise every later start/stop/reload waits
@@ -8797,27 +8866,6 @@ monitor() {
 	trap monitor_terminate TERM INT
 	monitor_timer_open || true
 	while :; do
-		# Keep the remainder of the day across monitor restarts. A locked
-		# worker or a disabled check must not cost an additional full day.
-		if read -r core_now core_rest </proc/uptime && [ "${core_now%%.*}" -ge "$core_next" ]; then
-			core_now="${core_now%%.*}"
-			core_next=$((core_now + 300))
-			if [ ! -e /etc/luci-app-adguardhome-core/no-auto ] &&
-			   [ -f /usr/share/luci-app-adguardhome/core-manager.sh ]; then
-				core_delay=0
-				if read -r core_last core_rest 2>/dev/null </var/run/luci-app-adguardhome-core/check; then
-					case "$core_last" in
-						''|0*|*[!0-9]*|???????????*) ;;
-						*) core_wall="$(date +%s)" && core_delay=$((core_last + 86400 - core_wall)) ;;
-					esac
-				fi
-				if [ "$core_delay" -gt 0 ] && [ "$core_delay" -le 86400 ]; then
-					core_next=$((core_now + core_delay))
-				else
-					/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh scheduled </dev/null >/dev/null 2>&1 &
-				fi
-			fi
-		fi
 		[ "$MONITOR_TIMER_READY" != 1 ] || monitor_writer_hint
 		interval="$(run_locked monitor_interval_locked "$retry")" || {
 			if [ "$?" = 75 ]; then
@@ -9046,7 +9094,7 @@ stop_wrapper_locked() {
 		settings_rc=0
 		clear_managed_dnsmasq_upstream stopping && clear_firewall_redirect || dns_rc=1
 	else
-		clear_recorded_integration_locked || dns_rc=1
+		clear_recorded_integration_locked "${2:-stop}" || dns_rc=1
 	fi
 	if [ "$dns_rc" != 0 ]; then
 		# Keep the resolver alive if its owned route cannot be restored.

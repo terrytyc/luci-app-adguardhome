@@ -371,12 +371,15 @@ function configuration_state() {
 	let memory_requested = false;
 	let passwall_sync = false;
 	let redirect = null;
+	let disabled = false;
 
 	try {
 		uci = committed_config();
 		let configured_work_dir = uci.get(CONFIG_NAME, CONFIG_SECTION, 'work_dir');
 		let configured_file = uci.get(CONFIG_NAME, CONFIG_SECTION, 'config_file');
 		redirect = uci.get(CONFIG_NAME, LUCI_SECTION, 'redirect');
+		disabled = configured_boolean(uci.get(CONFIG_NAME, CONFIG_SECTION, 'enabled')) === false &&
+			!uci.get(CONFIG_NAME, LUCI_SECTION, 'managed_dnsmasq_upstream');
 		passwall_sync = configured_boolean(uci.get(CONFIG_NAME, LUCI_SECTION, 'passwall_sync') ?? '1') === true;
 		memory_requested = configured_boolean(
 			uci.get(CONFIG_NAME, LUCI_SECTION, 'run_from_memory')) === true;
@@ -403,6 +406,7 @@ function configuration_state() {
 		memory_requested,
 		passwall_sync,
 		redirect,
+		disabled,
 	};
 }
 
@@ -442,7 +446,7 @@ function service_snapshot(rc, state) {
 	return { running: instance?.running === true, pid: instance?.pid, work_dir, config_file };
 }
 
-function service_lookup() {
+function service_lookup(scheduler) {
 	let connection = null;
 	let service = null;
 
@@ -456,6 +460,15 @@ function service_lookup() {
 	}
 
 	if (connection) {
+		if (scheduler) {
+			try {
+				let cron = connection.call('service', 'list', { name: 'cron' })?.cron?.instances;
+				for (let key in keys(cron || {}))
+					if (cron[key]?.running === true)
+						scheduler.ready = true;
+			}
+			catch (error) { }
+		}
 		try {
 			connection.disconnect();
 		}
@@ -2380,6 +2393,15 @@ function overview_info(snapshot) {
 			if (result.status.dns_integration == 'ready')
 				result.status.dns_integration = 'pending';
 		}
+		// Stopped by choice is distinct from a crashed core or an unverified
+		// handoff. Never hide pending jobs, a RAM checkpoint or a recovery.
+		if (configuration.disabled && result.status.running === false &&
+		    configuration.work_dir && !result.status.pending_uci && !result.status.passwall_pending &&
+		    (configuration.redirect == 'redirect' || configuration.redirect == 'dnsmasq-upstream') &&
+		    !lstat(MEMORY_STATE_PATH) && !lstat(MEMORY_STATE_PATH + '.retired') &&
+		    !lstat('/etc/luci-app-adguardhome-core/transaction') &&
+		    generation != null && overview_generation(false) == generation)
+			result.status.dns_integration = 'disabled';
 	}
 	catch (error) { }
 	return result;
@@ -2855,6 +2877,20 @@ function manager_record(path) {
 	if (!private_version_file(lstat(path))) return [];
 	return split(trim(readfile(path, 160) || ''), ' ');
 }
+function maintenance_time(value) {
+	return type(value) == 'string' && length(value) == 5 &&
+		!!match(value, /^([01][0-9]|2[0-3]):[0-5][0-9]$/);
+}
+function cron_installed(at) {
+	let table = '/etc/crontabs/root';
+	if (lstat(table)?.type != 'file' || !stat('/etc/rc.d/S50cron'))
+		return false;
+	let h = int(substr(at, 0, 2), 10), m = int(substr(at, 3), 10);
+	let line = sprintf('%d,%d,%d %d', m, (m + 20) % 60, (m + 40) % 60, h);
+	if (m >= 20) line += ',' + ((h + 1) % 24);
+	line += ' * * * /bin/sh ' + MANAGER_COMMAND + ' scheduled # luci-app-adguardhome';
+	return index('\n' + (readfile(table, 262144) || '') + '\n', '\n' + line + '\n') >= 0;
+}
 function manager_worker(state) {
 	if (!match(state[0] || '', /^[1-9][0-9]*$/) || !match(state[5] || '', /^[0-9]+$/))
 		return false;
@@ -2910,18 +2946,32 @@ function core_state() {
 		previous = managed_version(manager_record(backup + '/version')[0]);
 	let latest = check[1] == 'ok' ? managed_version(check[2]) : '';
 	let arch = stat('/lib/ld-musl-x86_64.so.1') ? 'amd64' : '';
+	let file = MANAGER_DIR + '/schedule', policy = lstat(file);
+	let raw = !policy ? 'auto_on 04:00\n' : (private_version_file(policy) ? readfile(file, 32) : '');
+	let schedule = split(trim(raw || ''), ' ');
+	let valid = index(['auto_on', 'auto_update'], schedule[0]) >= 0 &&
+		maintenance_time(schedule[1]) && raw === schedule[0] + ' ' + schedule[1] + '\n';
+	let update_time = valid ? schedule[1] : '04:00';
+	let auto_check = !lstat(MANAGER_DIR + '/no-auto');
+	let held = managed_version(manager_record(MANAGER_DIR + '/hold')[0]);
+	let probe = valid && auto_check && cron_installed(update_time) ? {} : null;
+	let running = service_lookup(probe).running;
 	return {
 		installed, previous: pending ? '' : previous, latest, arch, token,
 		recovery_pending: pending,
 		checked: +check[0] || 0, check_result: check[1] || '',
 		available: !pending && !!arch && release_newer(latest, installed),
-		auto_check: !lstat(MANAGER_DIR + '/no-auto'),
-		busy, phase, result: busy ? '' : result, action, running: service_lookup().running,
+		auto_check, auto_update: valid && auto_check && schedule[0] == 'auto_update', update_time,
+		scheduler_ready: probe?.ready === true, held_version: held == installed ? '' : held,
+		busy, phase, result: busy ? '' : result, action, running,
 	};
 }
-function core_action(action, version) {
+function core_action(action, version, update_time) {
+	update_time = update_time ?? '';
 	if (type(action) != 'string' || type(version) != 'string' ||
-	    index(['auto_on', 'auto_off', 'check', 'install', 'rollback'], action) < 0 ||
+	    index(['auto_on', 'auto_off', 'auto_update', 'check', 'install', 'rollback'], action) < 0 ||
+	    (update_time !== '' && (index(action, 'auto_') !== 0 || !maintenance_time(update_time))) ||
+	    (action == 'auto_update' && update_time === '') ||
 	    ((action == 'install' || action == 'rollback') ? !managed_version(version) : version !== ''))
 		return { error: 'Invalid core operation' };
 	if (core_task || active_write_job || lstat(YAML_MAINTENANCE_MARKER))
@@ -2931,7 +2981,7 @@ function core_action(action, version) {
 		return { error: 'Unable to start the requested operation' };
 	try {
 		let generation = manager_record(MANAGER_RUN + '/state')[6];
-		let child = uloop.process('/bin/sh', [ MANAGER_COMMAND, action, version ],
+		let child = uloop.process('/bin/sh', [ MANAGER_COMMAND, action, version, update_time ],
 			{ PATH: '/usr/sbin:/usr/bin:/sbin:/bin', AGH_CORE_TOKEN: token }, function(code) {
 				if (code == 75) rejected_core_job = { action, token, generation };
 				core_task = null;
@@ -2956,9 +3006,9 @@ const methods = {
 		},
 	},
 	core_action: {
-		args: { action: '', version: '' },
+		args: { action: '', version: '', update_time: '' },
 		call: function(request) {
-			return core_action(request.args.action, request.args.version);
+			return core_action(request.args.action, request.args.version, request.args.update_time);
 		},
 	},
 	get_overview: {
