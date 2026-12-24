@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome-manager
 LUCI_BASENAME:=adguardhome-manager
-PKG_VERSION:=4.0.0
+PKG_VERSION:=4.0.1
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -321,6 +321,13 @@ begin_yaml_maintenance || {
 
 if [ -x /etc/init.d/AdGuardHome ]; then
 	run_bounded 180 5 env LUCI_ADGUARDHOME_PRERM_PHASE=bounded /etc/init.d/AdGuardHome stop >/dev/null 2>&1 || exit 1
+fi
+
+# An earlier manual stop can still have a queued withdrawal. Complete it
+# before APK removes flock -w and the worker itself, outside the DNS lock.
+if [ -s "$$runtime_dir/passwall-pending" ] || [ -s "$$runtime_dir/passwall2-pending" ]; then
+	run_bounded 45 3 /bin/sh /usr/share/luci-app-adguardhome/passwall.sh '' '' remove 191>&- ||
+		echo "Check PassWall direct DNS after removal. Automatic refresh is incomplete." >&2
 fi
 
 # Leave the current UCI, YAML and data in place for an explicit reinstall.

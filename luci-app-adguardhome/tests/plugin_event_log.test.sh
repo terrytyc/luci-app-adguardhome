@@ -156,7 +156,7 @@ fi
 printf '%s\n' "$monitor_body" | grep -Fq \
 	'Scheduled AdGuard Home memory write-back failed; retrying in 60 seconds'
 printf '%s\n' "$monitor_interval_body" | grep -Fq \
-	'ADGUARDHOME_LOG_SILENT=1 reconcile_core_locked >/dev/null || true'
+	'ADGUARDHOME_LOG_SILENT=1 reconcile_core_locked "${1:-}" >/dev/null || {'
 printf '%s\n' "$orchestrate_body" | grep -Fq \
 	'Managed AdGuard Home service start command failed'
 [ "$(printf '%s\n' "$yaml_update_body" | grep -Fc \

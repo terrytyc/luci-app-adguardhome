@@ -1,6 +1,6 @@
 #!/bin/sh
 # SPDX-License-Identifier: Apache-2.0
-# check | stage vX.Y.Z /absolute/empty/root-private-directory
+# check | stage VERSION DIRECTORY | offline VERSION DIRECTORY ARCHIVE
 # Only the coordinator publishes the result. Never examine a live YAML here.
 umask 077
 export PATH=/usr/bin:/bin LC_ALL=C
@@ -14,7 +14,7 @@ fail() {
 [ -x /usr/bin/ucode ] && [ -x /usr/bin/curl ] || fail unavailable
 case "$1:$#" in
 	check:1) parent=/tmp ;;
-	stage:3)
+	stage:3|offline:4)
 		[ -x /usr/bin/gpgv2 ] || fail unavailable
 		parent=$3
 		case "$parent" in /*) ;; *) fail failed ;; esac
@@ -36,4 +36,4 @@ trap 'rm -rf "$scratch"' EXIT
 trap 'exit 1' HUP INT TERM
 cd "$scratch" || fail failed
 /usr/bin/env -i PATH="$PATH" LC_ALL=C HOME="$scratch" \
-	/usr/bin/ucode /usr/share/luci-app-adguardhome/core-release.uc "$1" "$2"
+	/usr/bin/ucode /usr/share/luci-app-adguardhome/core-release.uc "$1" "$2" "${4:-}"

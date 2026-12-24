@@ -15,6 +15,10 @@ RAM=/tmp/luci-app-adguardhome-memory
 NEXT="$BASE/pending"
 PREV="$BASE/previous"
 MARK="$BASE/transaction"
+SNAPSHOT=/usr/share/luci-app-adguardhome/core-snapshot.uc
+TARGET=""
+SEED=""
+IN_SWITCH=0
 ACTION="$1"
 WANT="$2"
 STAGE=""
@@ -64,15 +68,21 @@ publish() {
 	printf '%s\n' "$2" >"$1.new" && mv -f "$1.new" "$1"
 }
 phase() {
-	publish "$RUN/state" "$$ $ACTION $1 -"
+	publish "$RUN/state" "$$ $ACTION $1 - ${AGH_CORE_TOKEN:--}"
 }
 finish() {
-	trap - EXIT HUP INT TERM
+	trap - EXIT
+	trap '' HUP INT TERM
+	# A signal can arrive after stop but before the pre-image is complete.
+	# Still holding all three locks, restore the previous running intent.
+	if [ "$IN_SWITCH" = 1 ] && [ -f "$MARK" ] && [ "$RESULT" = interrupted ]; then
+		recover_switch || RESULT=recovery_required
+	fi
 	case "$STAGE" in /usr/libexec/agh-manager/.agh-new.??????) rm -rf "$STAGE" ;; esac
 	if [ "$RESULT" != ok ]; then
 		logger -t AdGuardHome "Managed core $ACTION: $RESULT"
 	fi
-	publish "$RUN/state" "0 $ACTION idle $RESULT" || exit 1
+	publish "$RUN/state" "0 $ACTION idle $RESULT ${AGH_CORE_TOKEN:--}" || exit 1
 	[ "$RESULT" = ok ] && exit 0
 	exit 1
 }
@@ -94,18 +104,27 @@ release() {
 
 # Keep the binary, trust material and rollback snapshots outside the
 # unprivileged core's writable jail. Never follow a changed workdir on restore.
+anchor() {
+	/usr/bin/ucode "$SNAPSHOT" anchor "$WD" ${1:+"$1"}
+}
 paths() {
 	WD=$(uci -q get aghmanager.config.work_dir) || return 1
 	YAML="$WD/AdGuardHome.yaml"
-	[ "$(uci -q get aghmanager.config.config_file)" = "$YAML" ] || return 1
-	svc check_work_dir "$WD" && /usr/bin/ucode /usr/share/luci-app-adguardhome/ram-runtime.uc official "$WD" &&
-	[ "$(cd -P "$WD" && pwd -P)" = "$WD" ] && [ ! -L "$WD/data" ] &&
-		[ -s "$YAML" ] && [ ! -L "$YAML" ] &&
-		[ "$(ls -ln "$YAML" | awk '{print $2}')" = 1 ] &&
-		{ [ ! -e "$WD/data" ] || [ -d "$WD/data" ]; }
+	[ "$(uci -q get aghmanager.config.config_file)" = "$YAML" ] &&
+		[ -d "$WD" ] && [ "$(cd -P "$WD" && pwd -P)" = "$WD" ] &&
+		[ ! -L "$WD/data" ] && { [ ! -e "$WD/data" ] || [ -d "$WD/data" ]; } &&
+		[ ! -L "$YAML" ] && { [ ! -e "$YAML" ] || [ -f "$YAML" ]; } &&
+		/usr/bin/ucode /usr/share/luci-app-adguardhome/ram-runtime.uc official "$WD" || return 1
+	# Interrupted restores can lack a readable YAML. The journal's target is
+	# mandatory here; re-run the normal path checks after restoring the YAML.
+	if [ "$1" = recover ]; then
+		[ -n "$TARGET" ] && anchor "$TARGET" >/dev/null
+	else
+		svc check_work_dir "$WD" && [ -s "$YAML" ]
+	fi
 }
 svc() {
-	AGH_CORE_TRANSACTION=1 "$APP" "$@" 7>&- 8>&- 9>&- >/dev/null 2>&1
+	AGH_CORE_TRANSACTION=1 AGH_CORE_PREFLIGHT="${AGH_CORE_PREFLIGHT:-0}" "$APP" "$@" 7>&- 8>&- 9>&- >/dev/null 2>&1
 }
 stopped() {
 	local rc=0
@@ -120,41 +139,58 @@ start_again() {
 	fi
 }
 copy_data() {
-	[ ! -L "$2" ] && { [ -d "$2" ] || mkdir -m 0700 "$2"; } &&
-		rsync -ac --delete --no-devices --no-specials -- "$1/" "$2/"
+	local check=""
+	[ "$2" = "$NEXT/data" ] || check=--checksum
+	[ -d "$2" ] && [ ! -L "$2" ] &&
+		rsync -a --sparse $check --delete-after --no-devices --no-specials -- "$1/" "$2/"
 }
 capture() {
 	mkdir -m 0700 "$NEXT" "$NEXT/data" &&
 		printf '%s\n' "$WD" >"$NEXT/path" &&
-		cp -p "$YAML" "$NEXT/yaml" || return 1
-	cp -p "$BIN" "$NEXT/core" && cmp -s "$BIN" "$NEXT/core" &&
+		anchor "$TARGET" >"$NEXT/target" &&
+		cp -p "$YAML" "$NEXT/yaml" &&
+		cp -p "$BIN" "$NEXT/core" &&
 		cp -p "$BASE/active" "$NEXT/active" &&
-		printf '%s\n' "$OLD" >"$NEXT/version" || return 1
-	if [ -d "$WD/data" ]; then
+		printf '%s\n' "$OLD" >"$NEXT/version" &&
 		copy_data "$WD/data" "$NEXT/data" || return 1
-	else
-		chown 853:853 "$NEXT/data" || return 1
-	fi
-	(cd "$NEXT" && sha256sum path yaml core active version >sums &&
+	(cd "$NEXT" && /usr/bin/ucode "$SNAPSHOT" membership >membership &&
+		sha256sum path target yaml core active version membership >sums &&
+		[ "$(awk '$2=="core"{print $1}' sums) $OLD" = "$(cat active)" ] &&
 		find data -type f -print0 | xargs -0 -r sha256sum >>sums)
 }
+matches_target() {
+	local saved
+	[ "$(cat "$1/path")" = "$WD" ] && read -r saved <"$1/target" &&
+		[ -n "$saved" ] && anchor "$saved" >/dev/null
+}
 snapshot_ok() {
+	local members
 	[ -d "$1" ] && [ ! -L "$1" ] && [ -s "$1/sums" ] &&
-		[ -s "$1/version" ] && [ -d "$1/data" ] && [ ! -L "$1/data" ] &&
+		[ -s "$1/version" ] && [ -s "$1/yaml" ] &&
+		[ -d "$1/data" ] && [ ! -L "$1/data" ] &&
 		/usr/bin/ucode /usr/share/luci-app-adguardhome/ram-runtime.uc official "$1" &&
-		[ "$(cat "$1/path")" = "$WD" ] && (cd "$1" && sha256sum -c sums >/dev/null)
+		matches_target "$1" && (cd "$1" &&
+			members=$(/usr/bin/ucode "$SNAPSHOT" membership) &&
+			[ "$members" = "$(cat membership)" ] && sha256sum -c sums >/dev/null)
 }
 restore() {
 	local from="$1" tmp
-	snapshot_ok "$from" && stopped && paths &&
-		[ "$(cat "$from/path")" = "$WD" ] || return 1
-	tmp=$(mktemp /usr/libexec/agh-manager/.agh-restore.XXXXXX) || return 1
-	cp -p "$from/core" "$tmp" && cmp -s "$from/core" "$tmp" &&
-		mv -f "$tmp" "$BIN" || { rm -f "$tmp"; return 1; }
-	publish "$BASE/active" "$(cat "$from/active")" && trust >/dev/null || return 1
-	tmp=$(mktemp "$WD/.agh-restore.XXXXXX") || return 1
-	cp -p "$from/yaml" "$tmp" && mv -f "$tmp" "$YAML" || { rm -f "$tmp"; return 1; }
-	copy_data "$from/data" "$WD/data"
+	stopped && paths recover && snapshot_ok "$from" || return 1
+	# Restartable same-directory rename. Only the recorded transaction owns
+	# this name. Refuse symlinks, hardlinks and files from another user.
+	tmp="$WD/.agh-restore.$TX"
+	if [ -e "$tmp" ] || [ -L "$tmp" ]; then
+		[ "$(ls -ln "$tmp" | awk '{print $1,$2,$3,$4}')" = "-rw------- 1 0 0" ] &&
+			rm -f "$tmp" || return 1
+	fi
+	(umask 077; set -C; cat "$from/yaml" >"$tmp") &&
+		cmp -s "$from/yaml" "$tmp" && matches_target "$from" &&
+		mv -f "$tmp" "$YAML" && svc check_work_dir "$WD" || return 1
+	tmp="${BIN%/*}/.agh-restore.$TX"
+	rm -f "$tmp" && cp -p "$from/core" "$tmp" && mv -f "$tmp" "$BIN" &&
+		publish "$BASE/active" "$(cat "$from/active")" &&
+		[ "$(trust)" = "$(cat "$from/version")" ] &&
+		matches_target "$from" && copy_data "$from/data" "$WD/data"
 }
 
 # Writers, the APK hook and the service share the existing maintenance gate.
@@ -169,29 +205,91 @@ clean_config() {
 	changes=$(uci -q changes) && [ -z "$changes" ]
 }
 space_for_copy() {
-	local required free data=0 source="$WD/data"
+	local source="$WD/data"
 	[ ! -d "$RAM/work/data" ] || source="$RAM/work/data"
-	if [ -d "$source" ]; then
-		data=$(du -sk "$source" | awk '{print $1}') || return 1
-		[ -n "$data" ] || return 1
-	fi
-	# Keep room for one atomic temporary binary on a failed switch.
-	local size
-	size=$(du -k "$BIN" | awk '{print $1}') && [ -n "$size" ] || return 1
-	required=$((data+8192+2*size))
-	free=$(df -k "$BASE" | awk 'END{print $(NF-2)}')
-	[ "$free" -gt "$required" ]
+	/usr/bin/ucode "$SNAPSHOT" space "$source" "$WD" "$ACTION"
 }
 cleanup_pending() {
 	[ ! -e "$MARK" ] || return 1
 	rm -rf "$NEXT" "$BASE/retired"
 }
-undo() {
-	phase restoring || :
-	if ! stopped; then svc stop && stopped || return 1; fi
-	restore "$NEXT" && sync && start_again && rm -f "$MARK" && sync &&
-		cleanup_pending
+journal() {
+	publish "$MARK" "$1 $RESUME $OLD $WANT $TARGET $TX" && sync
 }
+complete() {
+	sync && rm -f "$MARK" && sync && cleanup_pending
+}
+resume_checked() {
+	# The boot/start caller of recover performs startup itself. A failed or
+	# interrupted update in this process must bring the original writer back.
+	if [ "$RESUME" = 1 ] && svc isrunning; then
+		svc install_check
+	elif [ "$ACTION" = recover ] && [ ! -s "$RAM/state" ]; then
+		stopped
+	else
+		start_again
+	fi
+}
+recover_switch() {
+	local stage extra
+	read -r stage RESUME OLD WANT TARGET TX extra <"$MARK" || return 1
+	case "$RESUME:$TX" in 0:????????-????-????-????-????????????|1:????????-????-????-????-????????????) ;; *) return 1 ;; esac
+	case "$TX" in *[!0-9a-f-]*) return 1 ;; esac
+	[ -z "$extra" ] && version_ok "$OLD" && version_ok "$WANT" &&
+		paths recover || return 1
+	case "$stage" in
+		preparing)
+			# No replacement was attempted. Discard torn copies before
+			# attempting to restart with the remaining free space.
+			[ "$(trust)" = "$OLD" ] && rm -rf "$NEXT" &&
+				resume_checked && complete
+			return ;;
+		switching) ;;
+		*) return 1 ;;
+	esac
+	# A killed manager may have left a fully started healthy candidate.
+	# Commit only the verified new pair, without disturbing its RAM writer.
+	if [ "$ACTION" = recover ] && [ "$RESUME" = 1 ] && [ -d "$NEXT" ] &&
+	   [ "$(trust)" = "$WANT" ] && svc isrunning && svc install_check; then
+		[ "$(cat "$NEXT/version")" = "$OLD" ] && snapshot_ok "$NEXT" && commit
+		return
+	fi
+	if [ ! -d "$NEXT" ]; then
+		# The second snapshot rename commits the switch. Require both the
+		# new active pair and an intact previous generation before clearing.
+		[ -d "$PREV" ] && [ "$(cat "$PREV/version")" = "$OLD" ] &&
+			snapshot_ok "$PREV" || return 1
+		if [ "$(trust)" = "$WANT" ] && [ -s "$YAML" ]; then
+			resume_checked && complete
+			return
+		fi
+		mv "$PREV" "$NEXT" || return 1
+	fi
+	phase restoring || :
+	if ! stopped; then
+		# The coordinator authenticates any RAM generation and performs the
+		# write-back. Never write a snapshot over a live or unknown writer.
+		[ "$RESUME" = 1 ] && svc stop && stopped || return 1
+	fi
+	[ "$(cat "$NEXT/version")" = "$OLD" ] && restore "$NEXT" || return 1
+	if [ -d "$BASE/retired" ]; then
+		[ ! -e "$PREV" ] && mv "$BASE/retired" "$PREV" || return 1
+	fi
+	resume_checked && complete
+}
+check_inactive_yaml() (
+	# The live file may be owned by either root or the service account.
+	# Reuse the coordinator's bounded checker and allow a schema migration
+	# only inside its uid-853 jail, on a disposable root-private copy.
+	dir=/var/run/luci-app-adguardhome
+	private "$dir" || exit 1
+	check_path=$(mktemp "$dir/yaml-migration.XXXXXX") || exit 1
+	trap 'rm -f "$check_path"' EXIT
+	dd if="$YAML" of="$check_path" bs=4096 count=129 2>/dev/null &&
+		cmp -s "$YAML" "$check_path" || exit 1
+	svc check_config "$check_path" "$WD" && exit 0
+	[ "$?" = 3 ] && svc normalize_config "$check_path" "$WD"
+)
 activate() {
 	if [ "$ACTION" = rollback ]; then
 		restore "$PREV" || return 1
@@ -200,15 +298,18 @@ activate() {
 	fi
 	[ "$(version_of "$BIN")" = "$WANT" ] || return 1
 	phase starting || return 1
+	# An inactive installation still needs the new executable to check a
+	# disposable copy of the user's YAML under the service account.
+	if [ "$RESUME" = 0 ]; then
+		check_inactive_yaml || return 1
+	fi
 	start_again
 }
 commit() {
-	# Moving pending is the commit point. A subsequent crash before the
-	# marker is removed can be distinguished from an uncommitted switch.
 	[ ! -e "$PREV" ] || mv "$PREV" "$BASE/retired" || return 1
-	mv "$NEXT" "$PREV" || return 1
-	sync && rm -f "$MARK" && sync && cleanup_pending
+	mv "$NEXT" "$PREV" && complete
 }
+
 switch_core() {
 	exec 7>>"$RUN/switch.lock"
 	flock -xn 7 || fail busy
@@ -216,6 +317,11 @@ switch_core() {
 	clean_config || fail pending
 	[ ! -e "$MARK" ] || fail recovery_required
 	if [ -e "$BIN" ] || [ -L "$BIN" ]; then
+		if [ -n "$SEED" ]; then
+			trust >/dev/null || fail unmanaged
+			RESULT=ok
+			return
+		fi
 		if ! OLD=$(trust); then
 			# Verify-and-adopt is non-destructive. Never run an untrusted file.
 			[ "$ACTION" = install ] && [ -f "$BIN" ] && [ ! -L "$BIN" ] &&
@@ -250,20 +356,33 @@ switch_core() {
 		*) fail unavailable ;;
 	esac
 	phase preparing || fail failed
-	cleanup_pending && space_for_copy || fail space
-	if [ "$RESUME" = 1 ]; then
-		svc stop && stopped || fail recovery_required
+	if [ ! -d "$WD/data" ]; then
+		stopped && mkdir -m 0700 "$WD/data" && chown 853:853 "$WD/data" || fail config
 	fi
-	if ! capture || ! snapshot_ok "$NEXT" || ! sync ||
-	   ! publish "$MARK" "$ACTION" || ! sync; then
-		[ ! -e "$MARK" ] || rm -f "$MARK" || fail recovery_required
-		start_again || fail recovery_required
+	TARGET=$(anchor) && read -r TX </proc/sys/kernel/random/uuid || fail config
+	cleanup_pending && space_for_copy || fail space
+	IN_SWITCH=1
+	if ! journal preparing; then
+		[ ! -e "$MARK" ] || recover_switch || fail recovery_required
+		fail space
+	fi
+	if [ "$RESUME" = 1 ]; then
+		rc=0
+		AGH_CORE_PREFLIGHT=1 svc stop || rc=$?
+		if [ "$rc" != 0 ] || ! stopped; then
+			recover_switch || fail recovery_required
+			case "$rc" in 3|5) fail space ;; esac
+			fail failed
+		fi
+	fi
+	if ! paths || ! capture || ! snapshot_ok "$NEXT" || ! journal switching; then
+		recover_switch || fail recovery_required
 		fail space
 	fi
 	phase switching || :
 	if activate && commit; then
 		RESULT=ok
-	elif [ -d "$NEXT" ] && undo; then
+	elif recover_switch; then
 		RESULT=recovered
 	else
 		fail recovery_required
@@ -272,16 +391,22 @@ switch_core() {
 
 case "$ACTION" in
 	check|auto_on|auto_off|recover|scheduled) ;;
+	seed)
+		case "$WANT" in /*) SEED="$WANT" ;; *) exit 1 ;; esac
+		ACTION=install WANT=1.0.3 ;;
 	install|rollback) version_ok "$WANT" || exit 1 ;;
 	*) exit 1 ;;
 esac
 private "$RUN" || exit 1
 exec 9>>"$RUN/worker.lock"
-flock -xn 9 || exit 1
+flock -xn 9 || exit 75
 if [ "$ACTION" = scheduled ]; then
 	[ ! -e "$BASE/no-auto" ] || exit 0
 	if read -r when _ <"$RUN/check" 2>/dev/null; then
-		[ $(($(date +%s)-when)) -ge 86400 ] || exit 0
+		case "$when" in
+			''|*[!0-9]*|0*|???????????*) ;;
+			*) age=$(($(date +%s)-when)); [ "$age" -lt 0 ] || [ "$age" -ge 86400 ] || exit 0 ;;
+		esac
 	fi
 	ACTION=check
 fi
@@ -293,14 +418,7 @@ if [ "$ACTION" = recover ]; then
 	[ -e "$MARK" ] || { RESULT=ok; exit 0; }
 	exec 7>>"$RUN/switch.lock"
 	flock -xn 7 && writer_lock || fail busy
-	# Called before service start. Never touch an active writer or RAM tree.
-	paths && stopped || fail recovery_required
-	if [ -e "$NEXT" ]; then
-		restore "$NEXT" || fail recovery_required
-	else
-		[ -d "$PREV" ] || [ -d "$BASE/retired" ] || fail recovery_required
-	fi
-	sync && rm -f "$MARK" && sync && cleanup_pending || fail recovery_required
+	recover_switch || fail recovery_required
 	RESULT=ok
 	exit 0
 fi
@@ -314,7 +432,15 @@ case "$ACTION" in
 		if release check; then RESULT=ok; fi
 		publish "$RUN/check" "$(date +%s) $RESULT $TAG" || fail failed ;;
 	install)
-		read -r when status tag <"$RUN/check" && [ "$status:$tag" = "ok:$WANT" ] || fail stale
+		if [ -n "$SEED" ]; then
+			if [ -e "$BIN" ] || [ -L "$BIN" ]; then
+				trust >/dev/null || fail unmanaged
+				RESULT=ok
+				exit 0
+			fi
+		else
+			read -r when status tag <"$RUN/check" && [ "$status:$tag" = "ok:$WANT" ] || fail stale
+		fi
 		clean_config || fail pending
 		phase downloading || fail failed
 		[ -d "${BIN%/*}" ] || mkdir -m 0755 "${BIN%/*}" || fail space
@@ -325,7 +451,11 @@ case "$ACTION" in
 			[ ! -d "$old" ] || { private "$old" && rm -rf "$old"; } || fail config
 		done
 		STAGE=$(mktemp -d /usr/libexec/agh-manager/.agh-new.XXXXXX) || fail space
-		release stage "v$WANT" "$STAGE" || exit 1
+		if [ -n "$SEED" ]; then
+			release offline "v$WANT" "$STAGE" "$SEED" || exit 1
+		else
+			release stage "v$WANT" "$STAGE" || exit 1
+		fi
 		phase verifying || fail failed
 		[ "$TAG" = "$WANT" ] && [ "$(version_of "$STAGE/AdGuardHome")" = "$WANT" ] || fail signature
 		switch_core ;;

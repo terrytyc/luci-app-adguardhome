@@ -63,6 +63,21 @@ op install ok 1.0.1
 [ -s "$base/active" ] || fail 'Identical verified file was not adopted'
 echo 'ok - empty install, duplicate, untrusted and stale release handling'
 
+# A staged release may pass its empty smoke test but reject this user's YAML.
+# Validate the candidate as the service account without enabling it.
+cat >/test/release-1.0.4 <<'BROKEN'
+#!/bin/sh
+[ "$1" = --version ] || exit 1
+echo 'AdGuard Home, version v1.0.4'
+BROKEN
+echo 1.0.4 >/test/tag
+op check ok
+op install recovered 1.0.4
+! core_pid && grep -q ' 1.0.1$' "$base/active" && [ ! -e "$base/transaction" ] ||
+	fail 'Disabled update did not restore the stopped, compatible binary'
+echo 'ok - disabled update rejected an incompatible user configuration'
+
+
 reinstall() {
 	apk --allow-untrusted --network=no --repositories-file /dev/null \
 		--repository /test/packages.adb --sync=no fix --reinstall "$@" >/tmp/core.log 2>&1
@@ -144,6 +159,28 @@ cp -p "$base/previous/data/upgrade-sentinel" /test/clean
 printf corrupt >"$base/previous/data/upgrade-sentinel"
 op rollback stale 1.0.1
 cp -p /test/clean "$base/previous/data/upgrade-sentinel"
+echo unrelated >"$base/previous/data/extra"
+op rollback stale 1.0.1
+rm "$base/previous/data/extra"
+# The original writer has started, but completion of its manager was lost.
+# Reconcile the healthy RAM writer in place, even before the snapshot rename.
+cmd=/usr/share/luci-app-adguardhome/core-manager.sh
+anchor=/usr/share/luci-app-adguardhome/core-snapshot.uc
+wd=/etc/AdGuardHome
+tx=$(cat /proc/sys/kernel/random/uuid)
+live_id=$(cat "$base/previous/target")
+fingerprint=${live_id%%:*}
+ucode "$anchor" anchor "$wd" "$fingerprint:prior-boot:1" >/dev/null ||
+	fail 'Stable volume did not survive a simulated boot'
+if ucode "$anchor" anchor "$wd" "different:prior-boot:1" >/dev/null; then
+	fail 'Accepted an unrelated volume from a prior boot'
+fi
+original=$(writer)
+mv "$base/previous" "$base/pending"
+echo "switching 1 1.0.1 1.0.3 $live_id $tx" >"$base/transaction"
+/bin/sh "$cmd" recover && [ ! -e "$base/transaction" ] &&
+	[ -s "$base/previous/target" ] && [ "$(writer)" = "$original" ] ||
+	fail 'Lost active writer during interrupted transaction recovery'
 old_yaml=$saved_yaml
 saved_yaml=$(sha256sum "$yaml")
 check_running upgraded
@@ -165,11 +202,6 @@ uci commit aghmanager
 op rollback ok 1.0.1
 check_storage_mode 0 && [ ! -e "$ram" ] && [ "$(cat "$disk")" = before ] &&
 	nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'Local rollback'
-cat >/test/release-1.0.4 <<'BROKEN'
-#!/bin/sh
-[ "$1" = --version ] || exit 1
-echo 'AdGuard Home, version v1.0.4'
-BROKEN
 echo 1.0.4 >/test/tag
 op check ok
 op install recovered 1.0.4
@@ -177,9 +209,36 @@ op install recovered 1.0.4
 	[ ! -e "$base/transaction" ] && nslookup localhost. 127.0.0.1:5053 >/dev/null ||
 	fail 'Broken candidate did not restore the old writer'
 "$coordinator" stop || fail 'Final stop'
-# Reproduce an interrupted swap before the next cold start.
+# Reproduce an interrupted commit after moving previous aside. A replacement
+# directory at the same pathname must never receive a destructive restore.
+# Reconstruct the state after pending was committed and the active
+# receipt was lost. It must use the old pair rather than claim success.
+tx=$(cat /proc/sys/kernel/random/uuid)
+echo "switching 0 1.0.3 1.0.1 $(cat "$base/previous/target") $tx" >"$base/transaction"
+rm "$base/active"
+cp -a "$base/previous" "$base/retired"
+/bin/sh "$cmd" recover && grep -q ' 1.0.3$' "$base/active" &&
+	[ -e "$base/previous/target" ] && [ ! -e "$base/transaction" ] ||
+	fail 'Accepted a missing receipt after an interrupted commit'
+tx=$(cat /proc/sys/kernel/random/uuid)
 cp -a "$base/previous" "$base/pending"
-echo rollback >"$base/transaction"
+mv "$base/previous" "$base/retired"
+echo "switching 0 1.0.3 1.0.1 $(cat "$base/pending/target") $tx" >"$base/transaction"
+mv "$wd" /test/original
+mkdir -p "$wd/data"
+cp /test/original/AdGuardHome.yaml "$yaml"
+echo independent >"$wd/data/other"
+/bin/sh "$cmd" recover && fail 'Accepted a different target at the same path'
+[ "$(cat "$wd/data/other")" = independent ] && [ -e "$base/transaction" ] ||
+	fail 'Recovery modified a replacement directory or lost the journal'
+mv "$wd" /test/different
+mv /test/original "$wd"
+# A lost YAML and the interrupted transaction's own temporary file must
+# not prevent recovery. Leave unrelated files alone.
+rm "$yaml"
+(umask 077; echo partial >"$wd/.agh-restore.$tx")
 "$coordinator" start && "$coordinator" install_check && [ ! -e "$base/transaction" ] &&
-	[ "$(cat "$disk")" = second ] || fail 'Cold recovery of interrupted switch'
+	[ -d "$base/previous" ] && [ ! -e "$base/retired" ] && [ -s "$yaml" ] &&
+	[ ! -e "$wd/.agh-restore.$tx" ] && [ "$(cat "$disk")" = second ] ||
+	fail 'Cold recovery of interrupted switch'
 echo 'CORE_PACKAGE_OK initial=verified modes=local,ram rollback=manual,failed,interrupted locale=unchanged'

@@ -158,6 +158,7 @@ case "$1" in start|restart|reload) ;; *) exit 1;; esac
 exec 9>"/var/lock/${0##*/}.lock"
 /usr/bin/flock -xn 9 || exit 0
 echo "$1" >>/tmp/pw.calls
+[ ! -f /tmp/pw.stall ] || exit 0
 pw=/tmp/etc/${0##*/}
 saved=$(uci -q get 'dhcp.@dnsmasq[0].server' || :)
 # UCI quotes list items containing spaces. Both native selectors remove
@@ -377,6 +378,24 @@ check_core_loss
 
 "$coordinator" stop || fail 'AGH stop'
 check_route stopped "$isp"
+# Simulate a successful restart that did not refresh the live cache. The
+# page must report the discrepancy even on a warm overview cache hit.
+: >/tmp/pw.stall
+"$coordinator" start || fail 'Start with stalled direct DNS'
+sleep 2
+stalled=$(ubus -t 5 -S call luci.adguardhome get_overview '{"poll":true}')
+[ "$(jsonfilter -s "$stalled" -e '@.status.passwall_pending')" = true ] &&
+	[ "$(jsonfilter -s "$stalled" -e '@.status.dns_integration')" != ready ] ||
+	fail 'Stalled direct DNS was reported as ready'
+rm /tmp/pw.stall
+core=$(core_pid)
+apply_luci_settings false
+[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] && [ "$(core_pid)" = "$core" ] ||
+	fail 'DNS retry replaced a healthy writer'
+check_route retry "$direct"
+"$coordinator" stop || fail 'Stop after DNS retry'
+check_route retry-stop "$isp"
+
 # An opt-out leaves a running resolver on its native path even though AGH
 # is again published as the system upstream. Opting back in must refresh it
 # without replacing a healthy writer. With sync off even a withdrawn port
@@ -602,6 +621,8 @@ check_route recovered-monitor "$direct" "$standalone"
 # After the final force-apply notification settles, change the policy between
 # the installed worker's UCI snapshot and the last committed owner check.
 sleep 2
+cp "/etc/config/$app" /test/pw-saved
+cp /etc/config/dhcp /test/dhcp-saved
 case "$app" in
 	passwall) mode_key=direct_dns_mode ;;
 	passwall2) mode_key=direct_dns_protocol ;;
@@ -829,3 +850,18 @@ else
 	check_handoff 1 tcp-nodes-withdrawal 53335 ''
 fi
 echo "ok - $app refreshes only the default branches using automatic DNS"
+
+# Restore the live automatic layout before removing the manager. APK
+# removes its flock dependency too, so a deferred worker alone is unsafe.
+cp /test/pw-saved "/etc/config/$app"
+cp /test/dhcp-saved /etc/config/dhcp
+"/etc/init.d/$app" restart
+check_route before-delete "$direct" "$standalone"
+[ "$app" != passwall2 ] || "$coordinator" stop
+apk --allow-untrusted --network=no --repositories-file /dev/null --repository /test/packages.adb \
+	--sync=no del luci-i18n-adguardhome-manager-zh-cn luci-app-adguardhome-manager >/tmp/pw-delete.log 2>&1 ||
+	fail 'APK removal with automatic direct DNS'
+check_route after-delete "$isp" "$standalone"
+if grep -Eq 'exited with error|^ERROR:|Automatic refresh is incomplete' /tmp/pw-delete.log; then
+	fail 'Incomplete DNS handoff during APK removal'
+fi

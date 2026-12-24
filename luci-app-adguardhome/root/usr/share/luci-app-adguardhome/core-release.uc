@@ -163,7 +163,31 @@ function verify(tag) {
 		die('config');
 }
 
-function release() {
+// Keep offline imports on the same archive parser, signing key and self-test.
+// Pin the bootstrap version independently of the caller and the outer bundle.
+function offline() {
+	const tag = 'v1.0.3', size = 12940616;
+	const hash = 'a0c599480f511178abec1fe1c05a7a7656a9772611618f1968243bd62ccabd2e';
+	let src = ARGV[2], st = src && fs.lstat(src);
+	require_valid(ARGV[1] === tag && substr(src, 0, 1) === '/' && st?.type === 'file' && st.size === size);
+	space(size);
+	let input = fs.open(src, 'r'), output = fs.open(archive, 'w');
+	if (!input || !output)
+		die('space');
+	for (let left = size; left > 0;) {
+		let n = min(left, 65536), data = input.read(n);
+		require_valid(length(data) === n);
+		if (output.write(data) !== n)
+			die('space');
+		left -= n;
+	}
+	require_valid(input.close() && output.close() && fs.lstat(archive)?.size === size &&
+		fs.writefile('digest', hash + '  ' + archive + '\n') &&
+		system('exec sha256sum -c digest >/dev/null 2>&1', 30000) === 0);
+	return tag;
+}
+
+function download_release() {
 	fetch('https://api.github.com/repos/' + repo + '/releases/latest', 'release.json', 1048576, 20, false);
 	let info = json(fs.readfile('release.json'));
 	let tag = info?.tag_name;
@@ -181,6 +205,13 @@ function release() {
 	let checks = filter(lines, line => match(line, /^[0-9a-f]{64} +(\.\/)?AdGuardHome_linux_amd64\.tar\.gz$/));
 	require_valid(length(checks) === 1 && substr(checks[0], 0, 64) === pkg.sha);
 	download(pkg, 180);
+	return tag;
+}
+
+function release() {
+	let tag = ARGV[0] === 'offline' ? offline() : download_release();
+	if (ARGV[0] === 'check')
+		return tag;
 	extract();
 	verify(tag);
 	if (fs.lstat('../AdGuardHome') || !fs.chmod('AdGuardHome', 0755) ||

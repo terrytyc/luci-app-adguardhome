@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"Project-Id-Version: luci-app-adguardhome-manager 4.0.0\n"
+"Project-Id-Version: luci-app-adguardhome-manager 4.0.1\n"
 "PO-Revision-Date: 2026-12-24 12:00+0800\n"
 "Last-Translator: terrytyc\n"
 "Language-Team: Chinese (Simplified)\n"
@@ -651,6 +651,9 @@ msgstr "无需接管"
 msgid "DNS integration"
 msgstr "DNS 集成状态"
 
+msgid "PassWall direct DNS refresh pending. If this persists, reapply settings."
+msgstr "PassWall / PassWall2 直连 DNS 等待同步。若长时间未完成，请重新应用设置。"
+
 msgid "Writes back only the currently running data; unsaved settings are not applied."
 msgstr "仅回写当前运行的 data，不应用尚未保存的设置。"
 
@@ -814,6 +817,9 @@ msgstr "正在回写内存数据。请稍后重试。"
 
 msgid "A YAML update is in progress. Try again shortly."
 msgstr "正在更新 YAML。请稍后重试。"
+
+msgid "Installed. Start the service to verify operation."
+msgstr "已安装，启动服务后验证运行状态。"
 
 msgid "Another operation is in progress. Try again shortly."
 msgstr "其他操作正在进行。请稍后重试。"

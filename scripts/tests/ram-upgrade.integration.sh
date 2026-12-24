@@ -87,7 +87,11 @@ querylog_tmp_ready() { return 0; }
 validate_work_dir() { [ "$1" = "$persistent_work_dir" ]; }
 validate_work_dir_mount_dependency() { [ "$fault" != missing-volume ]; }
 load_settings() { memory_state_load light || return 1; }
-clear_recorded_integration_locked() { [ "$fault" != dns ]; }
+memory_restart_space() {
+	[ "$1" = upgrade ] || return 1
+	[ "$fault" != shortfall ] || return 3
+}
+clear_recorded_integration_locked() { touch /tmp/dns-touched; [ "$fault" != dns ]; }
 memory_verify_running_mount() { [ "$fault" != foreign-mount ]; }
 wait_for_core_stopped() { [ -f /tmp/stopped ]; }
 official_stopped() { [ -f /tmp/stopped ] && [ ! -e /tmp/restarted ]; }
@@ -118,11 +122,12 @@ case "$fault" in
 	legacy) sed -i 's/version=5/version=4/' "$MEMORY_STATE_FILE" ;;
 esac
 case "$fault" in
-	dns|foreign-mount|writer|stop|invalid-gate|disk-path|legacy|write|late-writer|restarted|replaced|overlay|publish)
+	shortfall|dns|foreign-mount|writer|stop|invalid-gate|disk-path|legacy|write|late-writer|restarted|replaced|overlay|publish)
 		if stop_wrapper_locked 0; then echo "unsafe checkpoint: $fault"; exit 1; fi
+		if [ "$fault" = shortfall ]; then [ ! -e /tmp/stopped ] && [ ! -e /tmp/dns-touched ] || exit 1; fi
 		[ ! -e "$checkpoint" ] && [ ! -e /tmp/never-write ] || exit 1
 		case "$fault" in
-			dns|foreign-mount|writer|stop|invalid-gate|disk-path|legacy|write)
+			shortfall|dns|foreign-mount|writer|stop|invalid-gate|disk-path|legacy|write)
 				[ ! -e /tmp/writes ] && [ "$(cat "$disk/sentinel")" = disk ] || exit 1 ;;
 			replaced) [ "$(cat "$disk/sentinel")" = replacement ] || exit 1 ;;
 			*) [ "$(cat /tmp/writes)" = copy ] || exit 1 ;;
@@ -181,7 +186,7 @@ for holder in none cwd fd both; do
 	scenario "$holder" none
 	scenario "$holder" publish
 done
-for fault in dns foreign-mount writer stop invalid-gate disk-path legacy write late-writer \
+for fault in shortfall dns foreign-mount writer stop invalid-gate disk-path legacy write late-writer \
 	restarted replaced overlay resume-gate stale-proof public-proof resume-writer \
 	resume-running resume-overlay edit extra link missing-volume; do
 	scenario both "$fault"

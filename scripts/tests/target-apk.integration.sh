@@ -22,6 +22,11 @@ tar -xpzf "$runtime/rootfs.tar.gz" -C "$root"
 mkdir "$root"/{.oldroot,test}
 case "${AGH_SCENARIO:-}" in
 	'') ;;
+	offline)
+		mkdir "$root/test/offline"
+		tar -xzf "${AGH_OFFLINE_BUNDLE:?}" --strip-components=1 -C "$root/test/offline"
+		cp "$(dirname -- "$0")/scenarios/offline.sh" "$root/test/scenario"
+		;;
 	passwall|passwall2)
 		cp "$(dirname -- "$0")/scenarios/passwall.sh" "$root/test/scenario"
 		;;
@@ -36,29 +41,31 @@ case "${AGH_SCENARIO:-}" in
 esac
 # Give each pinned dependency its repository filename. Only the release
 # packages are requested below, so the solver must select the dependencies.
-mkdir -p "$root/usr/libexec/agh-manager" "$root/etc/luci-app-adguardhome-core"
-chmod 0700 "$root/etc/luci-app-adguardhome-core"
-install -m 0755 "$runtime/root/usr/bin/AdGuardHome" "$root/usr/libexec/agh-manager/AdGuardHome"
-sha256sum "$runtime/root/usr/bin/AdGuardHome" | awk '{print $1,"1.0.3"}' > "$root/etc/luci-app-adguardhome-core/active"
-chmod 0600 "$root/etc/luci-app-adguardhome-core/active"
-cp "$runtime/extra/"*.apk "$root/test/"
-dependencies=("$runtime"/{digest,flock,rsync,libacl,libattr,libpopt0}.apk)
-if [[ ${AGH_SCENARIO:-} == coexist ]]; then
-	dependencies+=("$runtime/adguardhome.apk")
-elif [[ ${AGH_SCENARIO:-} == core-package ]]; then
-	# Exercise both upstream executables with the same packaging and version format.
-	tar -xOzf "$runtime/oldcore.tar.gz" ./AdGuardHome/AdGuardHome >"$root/test/oldcore"
+if [[ ${AGH_SCENARIO:-} != offline ]]; then
+	mkdir -p "$root/usr/libexec/agh-manager" "$root/etc/luci-app-adguardhome-core"
+	chmod 0700 "$root/etc/luci-app-adguardhome-core"
+	install -m 0755 "$runtime/root/usr/bin/AdGuardHome" "$root/usr/libexec/agh-manager/AdGuardHome"
+	sha256sum "$runtime/root/usr/bin/AdGuardHome" | awk '{print $1,"1.0.3"}' > "$root/etc/luci-app-adguardhome-core/active"
+	chmod 0600 "$root/etc/luci-app-adguardhome-core/active"
+	cp "$runtime/extra/"*.apk "$root/test/"
+	dependencies=("$runtime"/{digest,flock,rsync,libacl,libattr,libpopt0}.apk)
+	if [[ ${AGH_SCENARIO:-} == coexist ]]; then
+		dependencies+=("$runtime/adguardhome.apk")
+	elif [[ ${AGH_SCENARIO:-} == core-package ]]; then
+		# Exercise both upstream executables with the same packaging and version format.
+		tar -xOzf "$runtime/oldcore.tar.gz" ./AdGuardHome/AdGuardHome >"$root/test/oldcore"
+	fi
+	for source in "${dependencies[@]}"; do
+		name=$("$apk" adbdump --format yaml "$source" | awk '
+			/^  name: / { name=$2 }
+			/^  version: / { version=$2 }
+			END { print name "-" version }')
+		[[ $name =~ ^[a-z0-9.-]+-[0-9A-Za-z.+_~-]+$ ]]
+		cp "$source" "$root/test/$name.apk"
+	done
+	cp "${main[0]}" "${locale[0]}" "$root/test/"
+	"$apk" mkndx --allow-untrusted --output "$root/test/packages.adb" "$root/test/"*.apk
 fi
-for source in "${dependencies[@]}"; do
-	name=$("$apk" adbdump --format yaml "$source" | awk '
-		/^  name: / { name=$2 }
-		/^  version: / { version=$2 }
-		END { print name "-" version }')
-	[[ $name =~ ^[a-z0-9.-]+-[0-9A-Za-z.+_~-]+$ ]]
-	cp "$source" "$root/test/$name.apk"
-done
-cp "${main[0]}" "${locale[0]}" "$root/test/"
-"$apk" mkndx --allow-untrusted --output "$root/test/packages.adb" "$root/test/"*.apk
 for device in null:3 zero:5 random:8 urandom:9; do
 	mknod -m 0666 "$root/dev/${device%:*}" c 1 "${device#*:}"
 done
@@ -177,10 +184,16 @@ if [ "${AGH_SCENARIO:-}" = coexist ]; then
 	sha256sum /usr/bin/AdGuardHome /etc/init.d/adguardhome \
 		/etc/capabilities/adguardhome.json /etc/sysctl.d/50-adguardhome.conf >/test/official.sha256
 fi
-apk --allow-untrusted --network=no --repositories-file /dev/null \
-	--repository /test/packages.adb --sync=no add \
-	luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn >/tmp/apk.log 2>&1 ||
-	fail 'Target APK dependency resolution or install failed'
+if [ "${AGH_SCENARIO:-}" = offline ]; then
+	[ ! -e /usr/libexec/agh-manager/AdGuardHome ] && [ ! -e /etc/luci-app-adguardhome-core/active ] ||
+		fail 'unexpected preinstalled managed core'
+	sh /test/offline/install.sh >/tmp/apk.log 2>&1 || fail 'Offline installation failed'
+else
+	apk --allow-untrusted --network=no --repositories-file /dev/null \
+		--repository /test/packages.adb --sync=no add \
+		luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn >/tmp/apk.log 2>&1 ||
+		fail 'Target APK dependency resolution or install failed'
+fi
 if grep -Eq 'exited with error|^ERROR:' /tmp/apk.log; then fail 'APK hook failed'; fi
 if [ -f /test/official.sha256 ]; then
 	sha256sum -c /test/official.sha256 || fail 'Manager replaced official package files'
@@ -289,12 +302,14 @@ for action in auto_off auto_on; do
 	reply=$(call "$writer" luci.adguardhome core_action "{\"action\":\"$action\",\"version\":\"\"}")
 	[ "$(jsonfilter -s "$reply" -e '@.result[1].accepted')" = true ] ||
 		fail "Writer could not submit $action"
+	core_token=$(jsonfilter -s "$reply" -e '@.result[1].token')
 	for attempt in 1 2 3 4 5; do
 		reply=$(call "$reader" luci.adguardhome get_core_state '{}')
 		[ "$(jsonfilter -s "$reply" -e '@.result[1].busy')" != false ] || break
 		sleep 1
 	done
-	[ "$(jsonfilter -s "$reply" -e '@.result[1].auto_check')" = "$enabled" ] &&
+	[ "${#core_token}" = 32 ] && [ "$(jsonfilter -s "$reply" -e '@.result[1].token')" = "$core_token" ] &&
+		[ "$(jsonfilter -s "$reply" -e '@.result[1].auto_check')" = "$enabled" ] &&
 		[ "$(jsonfilter -s "$reply" -e '@.result[1].action')" = "$action" ] &&
 		[ "$(jsonfilter -s "$reply" -e '@.result[1].result')" = ok ] ||
 		fail "Daily check setting failed: $reply"

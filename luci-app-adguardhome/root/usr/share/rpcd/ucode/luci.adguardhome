@@ -369,6 +369,7 @@ function configuration_state() {
 	let uci = null;
 	let work_dir = null;
 	let memory_requested = false;
+	let passwall_sync = false;
 	let redirect = null;
 
 	try {
@@ -376,6 +377,7 @@ function configuration_state() {
 		let configured_work_dir = uci.get(CONFIG_NAME, CONFIG_SECTION, 'work_dir');
 		let configured_file = uci.get(CONFIG_NAME, CONFIG_SECTION, 'config_file');
 		redirect = uci.get(CONFIG_NAME, LUCI_SECTION, 'redirect');
+		passwall_sync = configured_boolean(uci.get(CONFIG_NAME, LUCI_SECTION, 'passwall_sync') ?? '1') === true;
 		memory_requested = configured_boolean(
 			uci.get(CONFIG_NAME, LUCI_SECTION, 'run_from_memory')) === true;
 		if (configured_file == `${configured_work_dir}/${CONFIG_FILENAME}`)
@@ -399,6 +401,7 @@ function configuration_state() {
 		work_dir,
 		path: work_dir ? `${work_dir}/${CONFIG_FILENAME}` : null,
 		memory_requested,
+		passwall_sync,
 		redirect,
 	};
 }
@@ -2365,6 +2368,13 @@ function overview_info(snapshot) {
 						? config.https : probe.http ? config.http : null;
 			}
 		}
+		// Handoffs finish asynchronously, independently of the cached probe.
+		if (configuration.passwall_sync && (lstat('/var/run/luci-app-adguardhome/passwall-pending') ||
+		    lstat('/var/run/luci-app-adguardhome/passwall2-pending'))) {
+			result.status.passwall_pending = true;
+			if (result.status.dns_integration == 'ready')
+				result.status.dns_integration = 'pending';
+		}
 	}
 	catch (error) { }
 	return result;
@@ -2827,6 +2837,7 @@ function deferred_read(request, read, key, project, limits) {
 const MANAGER_RUN = '/var/run/luci-app-adguardhome-core';
 const MANAGER_COMMAND = '/usr/share/luci-app-adguardhome/core-manager.sh';
 let core_task = null;
+let rejected_core_job = null;
 function release_newer(a, b) {
 	if (!a) return false;
 	if (!b || b == 'unknown') return true;
@@ -2845,6 +2856,7 @@ function core_state() {
 	let check = safe ? manager_record(MANAGER_RUN + '/check') : [];
 	let stamp = version_key(), installed = '', previous = '';
 	let phase = state[2] || 'idle', action = state[1] || '', result = state[3] || '';
+	let token = match(state[4] || '', /^[0-9a-f]{32}$/) ? state[4] : '';
 	let busy = phase != 'idle' && !!match(state[0] || '', /^[1-9][0-9]*$/) &&
 		!!lstat('/proc/' + state[0]);
 	if (!busy && phase != 'idle') {
@@ -2854,7 +2866,15 @@ function core_state() {
 	if (core_task) {
 		busy = true;
 		action = core_task.action;
+		token = core_task.token;
 		if (phase == 'idle') phase = 'preparing';
+	}
+	// The scheduled checker owns the shared status file while it holds
+	// the worker lock. A rejected click must never inherit its success.
+	if (!busy && rejected_core_job) {
+		action = rejected_core_job.action;
+		token = rejected_core_job.token;
+		result = 'busy';
 	}
 	let pending = !!lstat(MANAGER_DIR + '/transaction');
 	if (pending && !busy) result = 'recovery_required';
@@ -2869,12 +2889,14 @@ function core_state() {
 	}
 	let backup = MANAGER_DIR + '/previous';
 	if (root_private_directory(lstat(MANAGER_DIR)) &&
-	    root_private_directory(lstat(backup)) && lstat(backup + '/core')?.type == 'file')
+	    root_private_directory(lstat(backup)) && lstat(backup + '/core')?.type == 'file' &&
+	    private_version_file(lstat(backup + '/target')) && private_version_file(lstat(backup + '/membership')))
 		previous = managed_version(manager_record(backup + '/version')[0]);
 	let latest = check[1] == 'ok' ? managed_version(check[2]) : '';
 	let arch = stat('/lib/ld-musl-x86_64.so.1') ? 'amd64' : '';
 	return {
-		installed, previous: pending ? '' : previous, latest, arch,
+		installed, previous: pending ? '' : previous, latest, arch, token,
+		recovery_pending: pending,
 		checked: +check[0] || 0, check_result: check[1] || '',
 		available: !pending && !!arch && release_newer(latest, installed),
 		auto_check: !lstat(MANAGER_DIR + '/no-auto'),
@@ -2888,16 +2910,21 @@ function core_action(action, version) {
 		return { error: 'Invalid core operation' };
 	if (core_task || active_write_job || lstat(YAML_MAINTENANCE_MARKER))
 		return { error: 'Another operation is in progress' };
+	let token = random_token();
+	if (!token)
+		return { error: 'Unable to start the requested operation' };
 	try {
 		let child = uloop.process('/bin/sh', [ MANAGER_COMMAND, action, version ],
-			{ PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, function() {
+			{ PATH: '/usr/sbin:/usr/bin:/sbin:/bin', AGH_CORE_TOKEN: token }, function(code) {
+				if (code == 75) rejected_core_job = { action, token };
 				core_task = null;
 				version_cache = null;
 				overview_cache = null;
 			});
 		if (child) {
-			core_task = { child, action };
-			return { accepted: true };
+			rejected_core_job = null;
+			core_task = { child, action, token };
+			return { accepted: true, token };
 		}
 	}
 	catch (error) { }

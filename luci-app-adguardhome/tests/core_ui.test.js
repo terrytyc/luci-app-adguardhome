@@ -17,7 +17,9 @@ assert.doesNotMatch(source, /innerHTML|require poll|setInterval|require uci|requ
 assert.match(source, /\/usr\/libexec\/agh-manager\/AdGuardHome/);
 assert.doesNotMatch(source, /\/usr\/bin\/AdGuardHome/);
 
+const token = 'a'.repeat(32);
 const empty = {
+	token, recovery_pending: false,
 	installed: '', previous: '', latest: '', available: false, arch: 'amd64', checked: 0,
 	auto_check: true, busy: false, phase: 'idle', action: '', result: '', check_result: '', running: false,
 };
@@ -63,7 +65,7 @@ async function loadPage(states, writable = true) {
 				assert.equal(reject, true);
 				return async (...args) => {
 					calls.push([ method, ...args ]);
-					const value = method === 'core_action' ? responses.shift() || { accepted: true } : states.shift();
+					const value = method === 'core_action' ? responses.shift() || { accepted: true, token } : states.shift();
 					if (value instanceof Error)
 						throw value;
 					return value;
@@ -120,10 +122,10 @@ async function main() {
 		page.check.click();
 		page.refresh.click();
 		assert.deepEqual(writes().slice(1), [ [ 'core_action', 'install', '1.2.3' ] ]);
-		pending.resolve({ accepted: true });
+		pending.resolve({ accepted: true, token });
 		await install;
 		assert.equal(page.values.installed.textContent, '1.2.3');
-		assert.equal(page.values.running.textContent, 'Not running');
+		assert.match(page.values.running.textContent, /Start the service/);
 		assert.equal(page.values.checkResult.textContent, 'Up to date');
 		assert.equal(page.install.disabled, true);
 		assert.equal(page.rollback.disabled, true);
@@ -201,7 +203,25 @@ async function main() {
 	}
 
 	{
-		const { page, writes } = await loadPage([ { ...upgrade, result: 'recovery_required' } ]);
+		const { page } = await loadPage([ { ...upgrade, result: 'recovery_required' } ]);
+		assert.equal(page.check.disabled, false);
+		assert.equal(page.install.disabled, false);
+	}
+
+	{
+		const { page } = await loadPage([ upgrade, { ...release, token: 'b'.repeat(32) } ]);
+		await page.check.click();
+		assert.match(page.notice.textContent, /may still be running/);
+	}
+
+	{
+		const { page } = await loadPage([ upgrade, { ...release, result: 'busy' } ]);
+		await page.check.click();
+		assert.match(page.notice.textContent, /Another operation/);
+	}
+
+	{
+		const { page, writes } = await loadPage([ { ...upgrade, result: 'recovery_required', recovery_pending: true } ]);
 		assertLocked(page);
 		assert.match(page.values.operation.textContent, /Recovery is incomplete/);
 		page.check.click();
@@ -228,12 +248,12 @@ async function main() {
 		assert.equal(page.rollback.disabled, true);
 		page.install.click();
 		await modals[1].confirm.click();
-		assert.equal(page.values.running.textContent, 'Not running');
+		assert.match(page.values.running.textContent, /Start the service/);
 		assert.equal(page.values.installed.textContent, '1.2.3');
 		assert.deepEqual(writes(), Array(2).fill([ 'core_action', 'install', '1.2.3' ]));
 	}
 
-	for (const reply of [ {}, new Error('lost reply'), { accepted: true } ]) {
+	for (const reply of [ {}, new Error('lost reply'), { accepted: true, token } ]) {
 		const { page, writes, responses, calls } = await loadPage([ upgrade, ...Array(6).fill(new Error('unavailable')) ]);
 		responses.push(reply);
 		await page.check.click();

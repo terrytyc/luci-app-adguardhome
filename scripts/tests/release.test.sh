@@ -31,7 +31,7 @@ check_selection v4.0.10 $'v4.0.9\nv4.0.10\nv4.0.10-r1\nv4.1.0-rc1' 'current=v4.0
 check_selection '' $'v4.0.10\nv4.1.0' 'current=v4.1.0'
 check_selection v4.0.0 $'v3.10.0\nv4.0.0\nv4.0.1-r1\nv5.0\nv05.0.0' 'current=v4.0.0'
 check_selection '' $'v9.0.0\nv10.0.0' 'current=v10.0.0'
-[[ $(grep -Fc "if: steps.releases.outputs.current != ''" "$workflow") == 7 ]] || die 'build steps must skip old releases'
+[[ $(grep -Fc "if: steps.releases.outputs.current != ''" "$workflow") == 8 ]] || die 'build steps must skip old releases'
 grep -Fq "if: needs.build.outputs.current != ''" "$workflow" || die 'deploy must skip old releases'
 ! grep -Fq 'inputs.tag' "$workflow" || die 'manual publication must use the latest release'
 ! grep -qi previous "$workflow" || die 'publication must not retain an unindexed previous release'
@@ -74,6 +74,12 @@ grep -Fq 'alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156
 grep -Fq 'apk add --no-cache openssl=3.5.10-r0' "$workflow" ||
 	die 'feed OpenSSL dependency is not pinned'
 [[ $(grep -Fc 'permissions:' "$workflow") == 3 ]] || die 'workflow permissions are not job-scoped'
+grep -Fq -- '--name "offline-input-$TEST_ARTIFACT_ATTEMPT" --dir release/offline-input' "$workflow" ||
+	die 'offline inputs must come from the same successful job attempt'
+grep -Fq 'name: offline-input-${{ github.run_attempt }}' "$repo/.github/workflows/test.yml" ||
+	die 'offline inputs are missing'
+grep -Fq 'gh release upload "$CURRENT_TAG" site/packages/*.apk release/bundle/*' "$workflow" ||
+	die 'tested offline bundle and checksum are missing from the release'
 grep -Fq 'branches: [main]' "$repo/.github/workflows/test.yml" || die 'tests must run on main pushes'
 grep -Fq '  pull_request:' "$repo/.github/workflows/test.yml" || die 'tests must run on pull requests'
 ! grep -Eq '^ +tags:' "$repo/.github/workflows/test.yml" || die 'release tags must not duplicate commit tests'
@@ -244,7 +250,7 @@ for name in luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn; do
 		printf '# data block\n# payload-version: %s\n' "$version"
 		printf '# payload-conffile: /etc/config/aghmanager\n'
 		printf '# payload-conffile: /etc/AdGuardHome/AdGuardHome.yaml\n# payload-conffile: /root/.luci-app-adguardhome/\n'
-		printf '# runtime: %s\n' aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc
+		printf '# runtime: %s\n' aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc core-snapshot.uc
 		printf '# config: %s\n' etc/config/aghmanager etc/capabilities/aghmanager.json
 		printf '# view: adguardhome/core_%s\n' "${version//./_}"
 		printf '# payload-yaml-gutter: valid\n'
@@ -385,7 +391,7 @@ for file in usr/libexec/agh-manager/AdGuardHome usr/bin/AdGuardHome etc/init.d/a
 done
 check_apk_failure main 'managed configuration: /etc/capabilities/aghmanager.json' '/^# config: .*json$/d'
 check_apk_failure main 'versioned core management page' '/^# view:/d'
-for file in aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc; do
+for file in aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc core-snapshot.uc; do
 	check_apk_failure main "managed runtime file: $file" "/^# runtime: $file$/d"
 done
 check_apk_failure main 'conffile manifest is missing' '/^# payload-conffile:/d'

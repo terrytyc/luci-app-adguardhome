@@ -11,7 +11,7 @@ core_runtime_fingerprint() (
 	snapshot="$${runtime_check_directory}/AdGuardHome.yaml"
 	snapshot_config_file "$$config_file" "$$snapshot" "" "" || exit 1
 	yaml_hash="$$SNAPSHOT_CONFIG_HASH"
-	# Only the shipped template has a known first-start serialization.
+	# Known first-start serializations of the shipped template.
 	# Match the full bytes after --check-config (0.107.76 / schema 34,
 	# 1.0.1 and 1.0.3 / migrated schema 35) to the core output. Never
 	# trust arbitrary rewrites observed while waiting for a listener.
@@ -28,6 +28,32 @@ core_runtime_fingerprint() (
 					1.0.3) yaml_hash=796a5aca72ca3bfab34ad305aa918020bb550978bb290a2a41b12873ae25e8d0 ;;
 				esac ;;
 		esac
+	fi
+	if [ "$${1:-}" = previous-tls ]; then
+		# 1.0.3 emits the same TLS mapping as 1.0.1 in a different
+		# order. Reconstruct just those exact lines, then compare the
+		# entire startup fingerprint. No aliases, comments, multiline
+		# secrets, duplicate fields or other normalization are accepted.
+		yaml_hash="$$(/usr/bin/ucode -e '
+			import { readfile } from "fs";
+			import { sha256 } from "digest";
+			let y = readfile(ARGV[0], 524289);
+			if (!y || length(y) > 524288 || index(y, "tls:") == 0) exit(1);
+			let a = index(y, "\ntls:\n"), b = index(y, "\nquerylog:\n");
+			if (a < 0 || a != rindex(y, "\ntls:\n") || b <= a + 6 || b - a > 4096) exit(1);
+			let lines = split(substr(y, a + 6, b - a - 6), "\n");
+			let keys = split("certificate_chain certificate_path dnscrypt_config_file server_name private_key private_key_path port_dnscrypt port_dns_over_quic port_dns_over_tls port_https enabled force_https strict_sni_check", " ");
+			if (length(lines) != length(keys)) exit(1);
+			let fields = {}, old = [];
+			for (let i = 0; i < length(keys); i++) {
+				if (index(lines[i], "  " + keys[i] + ": ") != 0 ||
+				    !match(lines[i], /^  [a-z_]+: (""|[a-zA-Z0-9_.\/-]+)$$/)) exit(1);
+				fields[keys[i]] = lines[i];
+			}
+			for (let key in split("enabled server_name force_https port_https port_dns_over_tls port_dns_over_quic port_dnscrypt dnscrypt_config_file certificate_chain private_key certificate_path private_key_path strict_sni_check", " "))
+				push(old, fields[key]);
+			print(sha256(substr(y, 0, a + 6) + join("\n", old) + substr(y, b)));
+		' "$$snapshot")" || exit 1
 	fi
 	if [ "$${1:-}" = previous-protection ]; then
 		# A protection toggle is persisted by the core itself. Reconstruct
@@ -135,7 +161,12 @@ remember_core_runtime() {
 	READY_CORE_FINGERPRINT="$$fingerprint"
 	# Only publish the startup inputs or the canonical YAML already validated by
 	# the caller. A mismatch leaves the next Apply on the full lifecycle.
-	[ "$$fingerprint" = "$$expected" ] && [ "$$(core_runtime_identity)" = "$$identity" ] || return 1
+	if [ "$$fingerprint" != "$$expected" ]; then
+		[ "$$(/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh version)" = 1.0.3 ] &&
+			[ "$$(core_runtime_fingerprint previous-tls)" = "$$expected" ] &&
+			[ "$$(core_runtime_fingerprint)" = "$$fingerprint" ] || return 1
+	fi
+	[ "$$(core_runtime_identity)" = "$$identity" ] || return 1
 	temporary="$$(mktemp "$${NORMALIZER_RUNTIME_DIR}/.applied-runtime.XXXXXX")" || return 1
 	if ! printf '%s %s\n' "$$identity" "$$fingerprint" >"$$temporary" ||
 	   ! chown 0:0 "$$temporary" || ! chmod 0600 "$$temporary" ||

@@ -174,7 +174,8 @@ async function getOverview(scope, poll = false) {
 				memoryActive: verified && memory,
 				persistentDir,
 				activeDir: verified ? active : null,
-				dnsIntegration: [ 'ready', 'pending', 'none' ].includes(result?.status?.dns_integration)
+				dnsIntegration: result?.status?.passwall_pending === true ? 'passwall_pending'
+					: [ 'ready', 'pending', 'none' ].includes(result?.status?.dns_integration)
 					? result.status.dns_integration : 'unknown',
 			},
 			config: normalizeConfigInfo(result?.config),
@@ -257,6 +258,8 @@ function renderStorageStatus(mode) {
 }
 
 function renderDnsIntegration(status) {
+	if (status === 'passwall_pending')
+		return E('span', { class: 'label warning' }, _('PassWall direct DNS refresh pending. If this persists, reapply settings.'));
 	return E('span', {}, status === 'ready' ? _('Ready')
 		: status === 'pending' ? _('Not ready')
 		: status === 'none' ? _('Not required') : _('Unavailable'));

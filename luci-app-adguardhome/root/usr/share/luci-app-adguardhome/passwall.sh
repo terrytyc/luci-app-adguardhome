@@ -3,8 +3,12 @@
 # PassWall builds the automatic direct resolver into the proxy configuration.
 # Both init scripts implement reload as a full restart. Run only on a change.
 
-old="$1" new="$2"
-case "$old$new" in ''|*[!0-9]*) exit 1 ;; esac
+old="$1" new="$2" dispatch="${3:-}"
+case "$dispatch" in
+	'') case "$old$new" in ''|*[!0-9]*) exit 1 ;; esac ;;
+	event|switch|retry|remove) ;;
+	*) exit 1 ;;
+esac
 
 read_direct() {
 	local line active=0
@@ -41,10 +45,20 @@ stale_direct() {
 # 0 = stale, 1 = no action, 2 = temporarily unsafe, 3 = unverified result.
 # 4 = an actual saved UCI delta prevents the helper from committing safely.
 # 5 = PassWall would select an empty automatic resolver.
+# 6 = superseded or delegated to the worker waiting for saved edits.
 # Never start a disabled, stopped, ACL-only or manually pinned service.
 needs_refresh() {
 	local mode transaction result=0 config=/etc/config/aghmanager
 	target="$new"
+	if [ -n "$dispatch" ]; then
+		if [ ! "$receipt" -ef /proc/self/fd/6 ]; then
+			# A sleeping edit owner inherits the merged request. Its
+			# target is determined below from the committed owner.
+			[ "$deferred" = 1 ] && [ -s "$receipt" ] || return 6
+			exec 6<"$receipt"
+		fi
+		[ "$dispatch" = remove ] || [ ! -e /var/run/luci-app-adguardhome-yaml/removing ] || return 6
+	fi
 	[ -x "$service" ] || return 1
 	# PassWall removes its cache while restarting. Probe its lock without
 	# holding it across the service call or delaying the coordinator.
@@ -55,10 +69,10 @@ needs_refresh() {
 		return 3
 	}
 	[ "$deferred" = 1 ] || stale_direct || return 1
-	[ ! -e /var/run/luci-app-adguardhome-yaml/removing ] || return 2
+	[ "$dispatch" = remove ] || [ ! -e /var/run/luci-app-adguardhome-yaml/removing ] || return 2
 	# A core-only APK transaction has its own pre-stop gate. A stale marker
 	# from an interrupted transaction must not suppress fallback forever.
-	if [ -f /var/run/luci-app-adguardhome/apk-core-before ] &&
+	if [ "$dispatch" != remove ] && [ -f /var/run/luci-app-adguardhome/apk-core-before ] &&
 	   IFS=: read -r mode transaction </var/run/luci-app-adguardhome/apk-core-before &&
 	   [ "$mode" = restore ]; then
 		case "$transaction" in ''|*[!0-9]*) ;; *) [ ! -d "/proc/$transaction" ] || return 2 ;; esac
@@ -208,7 +222,7 @@ wait_uci_delta() {
 	elif [ "$status" = 0 ]; then
 		: >"$lease" || return 2
 	fi
-	[ "$status" = 0 ] || return 1
+	[ "$status" = 0 ] || return 6
 	# Check once per committed config, not every five seconds. An editor
 	# may keep an unrelated pending change open after sync is disabled.
 	case "$(uci -q get /etc/config/aghmanager.luci.passwall_sync)" in
@@ -242,7 +256,10 @@ wait_uci_delta() {
 
 sync_direct() {
 	local pw="$1" service="/etc/init.d/$1" cache="/tmp/etc/$1/var" lock="/var/lock/$1.lock"
-	local delay option key direct target rc restart_pid attempts=0
+	local delay option key direct target rc restart_pid attempts=0 wait_limit=30 limit=3
+	local delays="0 5 15 30 60 120 240"
+	case "$dispatch" in event|switch) limit=4 ;; esac
+	[ "$dispatch" != remove ] || { delays="0 1 2"; wait_limit=2; }
 	local old="$old" deferred=0 lease="/var/lock/AdGuardHome-$1.edit"
 	case "$pw" in
 		passwall) key=LOCAL_DNS option=direct_dns_mode ;;
@@ -250,28 +267,29 @@ sync_direct() {
 	esac
 	# Wait out maintenance or pending edits without blocking newer events.
 	# One shared budget covers failures and successful no-ops.
-	for delay in 0 5 15 30 60 120 240; do
+	for delay in $delays; do
 		exec 7>&-
 		[ "$delay" = 0 ] || sleep "$delay"
 		exec 7>/var/lock/AdGuardHome-passwall.lock
-		/usr/bin/flock -x -w 30 7 || continue
+		/usr/bin/flock -x -w "$wait_limit" 7 || continue
 		while :; do
 			# Dispatch under the read lock so a settings commit cannot
 			# slip between the authorization and the fork. The child
 			# closes both locks. Never wait on a service under lock 8.
 			exec 8</var/lock/AdGuardHome-integration.lock
 			rc=0
-			if /usr/bin/flock -s -w 30 8; then
+			if /usr/bin/flock -s -w "$wait_limit" 8; then
 				needs_refresh || rc=$?
 			else
 				rc=2
 			fi
 			if [ "$rc" = 0 ]; then
-				"$service" restart 7>&- 8<&- &
+				"$service" restart 6<&- 7>&- 8<&- &
 				restart_pid=$!
 			fi
 			exec 8<&-
 			[ "$rc" = 4 ] || break
+			[ "$dispatch" != remove ] || return 1
 			rc=0
 			[ ! -L "$lease" ] || { rc=2; break; }
 			{ wait_uci_delta || rc=$?; } 4<>"$lease" 9</etc/config/aghmanager || rc=2
@@ -281,9 +299,11 @@ sync_direct() {
 			1) return 0 ;;
 			2) continue ;;
 			3) return 1 ;;
+			6) return 6 ;;
 			5)
 				logger -t AdGuardHome "Skipped $pw restart: empty automatic DNS address. Check spacing in dhcp.@dnsmasq[0].server." 7>&-
-				return 0 ;;
+				[ -n "$dispatch" ] || return 0
+				return 1 ;;
 		esac
 		attempts=$((attempts + 1))
 		wait "$restart_pid" || rc=$?
@@ -294,18 +314,58 @@ sync_direct() {
 			[ "$rc" = 0 ] || logger -t AdGuardHome "$pw restart returned $rc after updating direct DNS. Check the service."
 			return 0
 		fi
-		[ "$attempts" -lt 3 ] || return 1
+		# One last delayed recovery also covers a stopped coordinator
+		# with no further monitoring events. No persistent polling.
+		[ "$attempts" -lt "$limit" ] || return 1
 	done
 	return 1
 }
 
-refresh_running() {
-	[ -s "/tmp/etc/$1/var" ] || [ -f "/var/lock/$1.lock" ] || return 0
-	sync_direct "$1" || logger -t AdGuardHome "Check $1 direct DNS, automatic refresh failed or changes are pending"
+process_receipt() {
+	local old new rc=0
+	read -r old new <&6 || return 1
+	case "$old$new" in ''|*[!0-9]*) return 1 ;; esac
+	[ "$old" != 0 ] || old=""
+	[ "$new" != 0 ] || new=""
+	# Pin before delaying. An earlier event must not shorten a subsequent
+	# managed switch's grace period or repeat an already completed handoff.
+	case "$dispatch" in
+		switch) sleep 6 ;;
+		event|retry) sleep 1 ;;
+	esac
+	[ "$receipt" -ef /proc/self/fd/6 ] || return 0
+	sync_direct "$1" || rc=$?
+	[ "$rc" != 6 ] || return 0
+	[ "$rc" = 0 ] || return 1
+	# The coordinator publishes replacements only under the write lock.
+	# Do not acknowledge another operation that arrived during restart.
+	{
+		/usr/bin/flock -s -w 3 8 || return 1
+		[ ! "$receipt" -ef /proc/self/fd/6 ] || rm -f "$receipt"
+	} 8</var/lock/AdGuardHome-integration.lock
 }
 
-# During a plugin switch a leftover cache must not delay the other app.
-sleep 1
+refresh_running() {
+	local receipt="/var/run/luci-app-adguardhome/$1-pending"
+	if [ -n "$dispatch" ]; then
+		[ -s "$receipt" ] && [ ! -L "$receipt" ] || return 0
+		process_receipt "$1" 6<"$receipt" && return 0
+	else
+		[ -s "/tmp/etc/$1/var" ] || [ -f "/var/lock/$1.lock" ] || return 0
+		sync_direct "$1" && return 0
+	fi
+	logger -t AdGuardHome "Check $1 direct DNS, automatic refresh failed or changes are pending"
+	[ "$dispatch" != remove ]
+}
+
+case "$dispatch" in
+	remove)
+		result=0
+		refresh_running passwall || result=1
+		refresh_running passwall2 || result=1
+		exit "$result" ;;
+	'') sleep 1 ;;
+esac
 if [ -s /tmp/etc/passwall/var ] && [ -s /tmp/etc/passwall2/var ]; then
 	refresh_running passwall &
 else

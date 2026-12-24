@@ -127,3 +127,17 @@ exec 7>&-
 mode=shared
 [ "$(run_locked monitor_interval_locked)" = 13 ]
 echo 'ok - monitor cannot block its own replacement behind an integration lock'
+
+# A real crash must not hold the coordinator lock during procd backoff.
+# Recheck the current owner on the second round, without infinite deferral.
+(
+	mode=withdraw
+	rm -f "$box/reached"
+	core_respawn_pending() { return 0; }
+	sleep() { exit 99; }
+	[ "$(run_locked monitor_interval_locked)" = respawn ] && [ ! -f "$box/reached" ] || exit 1
+	flock -n -x 7 7>"$INTEGRATION_LOCK"
+	[ "$(run_locked monitor_interval_locked retried)" = 13 ] &&
+		[ "$(cat "$box/reached")" = withdraw ] || exit 1
+)
+echo 'ok - procd respawn releases the integration lock before waiting'

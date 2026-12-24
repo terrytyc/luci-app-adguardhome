@@ -29,9 +29,10 @@ if [ "${AGH_PROFILE_DNS:-0}" = 1 ]; then
 	# Exercise resolver hand-off as well as verifying a changed file on disk.
 	data=/etc/AdGuardHome/data
 	mkdir -p "$data/filters"
-	dd if=/dev/zero of="$data/filters/991.txt" bs=1024 count=5676 2>/dev/null
-	dd if=/dev/zero of="$data/querylog.json.1" bs=1024 count=5320 2>/dev/null
-	dd if=/dev/zero of="$data/stub" bs=1024 count=100 2>/dev/null
+	# All-zero fixtures become holes under --sparse and hide most I/O.
+	dd if=/dev/zero bs=1024 count=5676 2>/dev/null | tr '\0' ' ' >"$data/filters/991.txt"
+	dd if=/dev/zero bs=1024 count=5320 2>/dev/null | tr '\0' ' ' >"$data/querylog.json.1"
+	dd if=/dev/urandom of="$data/stub" bs=1024 count=100 2>/dev/null
 	touch "$data/note1" "$data/note2"
 	chown -R 853:853 "$data"
 	uci set 'dhcp.@dnsmasq[0].port=5053'
@@ -75,6 +76,8 @@ for mode do
 		[ "$(core_pid)" = "$initial_core" ] || fail 'First Apply restarted the core'
 	if [ "$mode" = 1 ]; then
 		if [ "${AGH_PROFILE_DNS:-0}" = 1 ]; then
+			[ "$(du -sk /tmp/luci-app-adguardhome-memory/work/data | awk '{print $1}')" -ge 11000 ] ||
+				fail 'RAM test did not allocate the expected data'
 			nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'dnsmasq lookup'
 			nslookup localhost. 127.0.0.1:53335 >/dev/null || fail 'Core lookup'
 			echo updated >/tmp/luci-app-adguardhome-memory/work/data/note1
@@ -127,4 +130,35 @@ for mode do
 	"$service" stop || fail 'Profile stop'
 	budget_end "stop-$mode" "$stop_limit"
 done
+if [ "${AGH_PROFILE_DNS:-0}" = 1 ]; then
+	# Reproduce a 1.0.1 workdir after the managed binary moves to 1.0.3.
+	# Exercise the real serializer with a non-template TLS port.
+	yaml=/etc/AdGuardHome/AdGuardHome.yaml
+	awk '
+		/^tls:$/ { tls=1; print; next }
+		tls && /^  [a-z_]+:/ { lines[$1]=$0; next }
+		tls {
+			tls=0
+			lines["port_https:"]="  port_https: 10443"
+			n=split("enabled server_name force_https port_https port_dns_over_tls port_dns_over_quic port_dnscrypt dnscrypt_config_file certificate_chain private_key certificate_path private_key_path strict_sni_check", order, " ")
+			for (i=1;i<=n;i++) print lines[order[i] ":"]
+		}
+		{ print }
+	' "$yaml" >/test/legacy
+	cat /test/legacy >"$yaml"
+	"$service" start && "$service" install_check || fail 'Custom TLS startup'
+	! cmp -s /test/legacy "$yaml" && grep -Fqx '  port_https: 10443' "$yaml" ||
+		fail 'TLS fixture did not trigger reordering'
+	initial_core=$(core_pid)
+	apply_luci_settings false
+	[ "$(core_pid)" = "$initial_core" ] && [ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
+		[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = false ] || fail 'TLS reorder restarted the core'
+	sed -i 's/^  port_https: 10443$/  port_https: 10444/' "$yaml"
+	chown 853:853 "$yaml"
+	apply_luci_settings false
+	[ "$(core_pid)" != "$initial_core" ] && [ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
+		[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = true ] && grep -Fqx '  port_https: 10444' "$yaml" ||
+		fail 'Real TLS change was ignored'
+	"$service" stop || fail 'Custom TLS stop'
+fi
 if [ "${AGH_PROFILE_DNS:-0}" = 1 ]; then echo 'PROFILE_OK ram,dnsmasq'; else echo 'PROFILE_OK local,ram'; fi

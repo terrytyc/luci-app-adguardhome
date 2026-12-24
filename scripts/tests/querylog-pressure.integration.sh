@@ -94,8 +94,8 @@ mount -o remount,rw "$target"
 	[[ $(sha256sum "$target"/*) == "$before" ]]
 	write "$data/new-db" 1024
 	[[ $(plan preview) == '' && $(sha256sum "$target"/*) == "$before" ]]
-	# Obsolete filter backups and equal-length sparse pairs cannot be
-	# decided conclusively until the writer has stopped.
+	# Obsolete filter backups are decided after shutdown. An unchanged
+	# sparse pair must not trigger a spurious space refusal.
 	mkdir "$data/filters"
 	chown 853:853 "$data/filters"
 	write "$data/filters/7.txt.old" 2500
@@ -106,6 +106,19 @@ mount -o remount,rw "$target"
 	rm -f "$data/new-db" "$data/filters/7.txt.old" "$data/sparse" "$target/sparse" \
 		"$target/$old" "$target/$current" "$target/fill"
 	rmdir "$data/filters"
+)
+(
+	# A changed DB needs a complete sibling even at unchanged size and
+	# mtime. The forecast must fail before reclaiming logs or stopping.
+	write "$data/stats.db" 2048
+	cp -p --sparse=never "$data/stats.db" "$target/"
+	write "$target/fill" 4608
+	before=$(sha256sum "$target/stats.db")
+	[[ $(plan preview) == '' ]]
+	printf x | dd of="$data/stats.db" bs=1 seek=2097151 conv=notrunc status=none
+	touch -r "$target/stats.db" "$data/stats.db"
+	[[ $(plan preview) == shortfall && $(sha256sum "$target/stats.db") == "$before" ]]
+	rm "$target/fill" "$target/stats.db" "$data/stats.db"
 )
 (
 	mount -t tmpfs -o size=8m,uid=853,gid=853,mode=700,nr_inodes=8 tmpfs "$target"
@@ -131,11 +144,12 @@ write "$data/rule.txt" 1024
 cp -p "$data/rule.txt" "$target/"
 sleep 2
 first=$(timed_plan 0)
-[[ $first == '0 .|'*'|' ]]
+[[ $first == 'inodes=1 sparse 1024 .|'*'|' ]]
 signature=$(cut -d'|' -f2 <<<"$first")
 sleep 1
-[[ $(timed_plan "$signature") == '0 .|'*'|rule.txt' ]]
-[[ $(plan stopped) == '0 .' && $(plan online) == '0 .' ]]
+[[ $(timed_plan "$signature") == 'inodes=1 sparse 1024 .|'*'|rule.txt' ]]
+[[ $(plan stopped) == 'inodes=1 sparse 1024 .' && $(plan online) == 'inodes=1 sparse 1024 .' ]]
+[[ $(plan verify) == '0 .' && $(plan verify-online) == '0 .' ]]
 printf x | dd of="$data/rule.txt" conv=notrunc status=none
 touch -r "$target/rule.txt" "$data/rule.txt"
 [[ $(timed_plan "$signature") != *'|rule.txt' ]]
@@ -195,10 +209,11 @@ rm "$data/$current" "$target/$current"
 	[[ -s "$target/$old" && -s "$target/$current" ]]
 	mount -o remount,rw "$target"
 	budget=$(plan)
-	[[ $budget == 'inodes=1 4 .' && $(probe save "$budget" online) == '. 1' ]]
+	# The rotation is released and the verified equal current log is skipped.
+	[[ $budget == 'inodes=1 4 .' && $(probe save "$budget" online) == '. 2' ]]
 	[[ ! -e "$target/$old" && -s "$target/$current" ]]
-	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse --inplace \
-		--no-whole-file --fsync --exclude="/$old" -- "$data/" "$target/"
+	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse \
+		--fsync --exclude="/$old" --exclude="/$current" -- "$data/" "$target/"
 	cmp "$data/ordinary" "$target/ordinary"
 	[[ -s "$target/extra" && -s "$target/$current" && ! -e "$target/$old" ]]
 	rm "$data/$current" "$data/$old" "$data/ordinary"
@@ -219,8 +234,8 @@ echo 'ok - exhausted backing inodes release only the rotation, read-only targets
 	write "$target/extra" 4
 	[[ $(probe save "$budget" online) == '. 2' ]]
 	[[ $(probe save "$(plan stopped)" stopped) == '. 2' ]]
-	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse --inplace \
-		--no-whole-file --fsync --exclude="/$old" --exclude="/$current" -- "$data/" "$target/"
+	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse \
+		--fsync --exclude="/$old" --exclude="/$current" -- "$data/" "$target/"
 	cmp "$data/stats.db" "$target/stats.db"
 	[[ ! -e $target/$current && -s $data/$current && -s $target/extra ]]
 	rm "$target/stats.db" "$data/stats.db"
@@ -253,8 +268,8 @@ echo 'ok - shared inode budget prioritizes the database and avoids futile log de
 	for phase in online stopped; do
 		[[ $(probe save "$(plan "$phase")" "$phase") == '. 1' ]]
 	done
-	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse --inplace \
-		--no-whole-file --fsync --exclude="/$old" -- "$data/" "$target/"
+	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse \
+		--fsync --exclude="/$old" -- "$data/" "$target/"
 	cmp "$data/stats.db" "$target/stats.db"
 	[[ ! -e $target/$old && -s $target/$current ]]
 	rm "$data/"{1..6}.db "$data/stats.db" "$data/$old" "$data/$current"
@@ -378,7 +393,9 @@ echo 'ok - sparse log omissions require equal contents and never outlive one tra
 	write "$target/query logs/$old" 64
 	cp "$work/AdGuardHome.yaml" "$work/new"
 	mv "$work/new" "$work/AdGuardHome.yaml"
-	[[ $(plan stopped) == 'inodes=1 2048 /' ]]
+	# An unbound log is an ordinary atomic replacement, including the
+	# previous file's 64 KiB allocation and one temporary inode.
+	[[ $(plan stopped) == 'inodes=2 2112 /' ]]
 	if probe save "$budget" stopped 2>/dev/null; then exit 1; fi
 	# A writer switching to the disk data tree must block the entire save,
 	# including a change between the planner and the final pressure check.
@@ -431,9 +448,10 @@ echo 'ok - live sparse estimates handle 33 pairs, prioritize savings and stop fu
 write "$data/stats.db" 6144
 truncate -s 6M "$target/stats.db"
 chown 853:853 "$target/stats.db"
+# Initially allow room for a full ordinary file and one temporary log.
 for name in "$current" "$old"; do
-	write "$data/$name" 512
-	write "$target/$name" 512
+	write "$data/$name" 256
+	write "$target/$name" 256
 done
 sleep 2
 [[ $(plan) == 'sparse 6144 .' && $(plan stopped) == 'sparse 6144 .' ]]
@@ -448,7 +466,7 @@ write "$target/fill" 2048
 # when the file sizes and mtimes match.
 printf x | dd of="$data/stats.db" bs=1 seek=6291455 conv=notrunc status=none
 touch -r "$target/stats.db" "$data/stats.db"
-[[ $(plan verify) == '6144 .' ]]
+[[ $(plan verify) == 'inodes=1 6144 .' ]]
 if probe save "$(plan verify)" 2>/dev/null; then echo 'changed sparse data undercounted' >&2; exit 1; fi
 sleep 2
 [[ $(plan verify-online) == '6144 .' ]]
@@ -501,7 +519,8 @@ write "$data/$old" 1024
 write "$data/$current" 1024
 write "$target/$old" 1024
 write "$target/$current" 512
-write "$target/fill" 5984
+# After rotation removal 1152 KiB fits a 1024 KiB temporary and the DB.
+write "$target/fill" 5504
 [[ $(guard save) == '. 1' ]]
 [[ ! -e $target/$old && -s $target/$current && -s $data/$old && -s $data/$current ]]
 write "$target/fill" 7000
@@ -524,9 +543,10 @@ for extra in 1024 1536 2048; do
 	write "$target/$old" 512
 	write "$target/$current" 512
 	write "$data/stats.db" "$extra"
-	[[ $(plan) == "inodes=1 $((extra + 256)) ." ]]
+	# One new DB and one temporary inode for the whole replacement rule.
+	[[ $(plan) == "inodes=2 $((extra + 512)) ." ]]
 	case "$extra" in
-		1024) [[ $(guard save) == '. 1' && -s $target/$current ]] ;;
+		1024) [[ $(guard save) == '. 2' && -s $target/$current ]] ;;
 		1536) [[ $(guard save) == '. 2' && ! -e $target/$current ]] ;;
 		2048)
 			if guard save 2>/dev/null; then echo 'oversize write-back accepted' >&2; exit 1; fi
@@ -541,9 +561,9 @@ write "$data/stats.db" 128
 write "$data/$old" 1024
 write "$data/$current" 1024
 truncate -s 128K "$target/stats.db"
-[[ $(plan) == '384 .' ]]
+[[ $(plan) == 'inodes=1 640 .' ]]
 write "$target/stats.db" 128
-[[ $(plan) == '256 .' ]]
+[[ $(plan) == 'inodes=1 512 .' ]]
 ln -s "$data/stats.db" "$data/filters/.1.txt987"
 if plan 2>/dev/null; then echo 'unsafe download symlink accepted' >&2; exit 1; fi
 unlink "$data/filters/.1.txt987"

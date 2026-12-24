@@ -498,22 +498,24 @@ fixture_monitor() {
 	function_body "$init_file" monitor |
 		sed -e 's/while :; do/while monitor_next_round; do/' \
 			-e "s|/proc/uptime|$test_tmp/uptime|g" \
+			-e "s|/var/run/luci-app-adguardhome-core/check|$test_tmp/last-attempt|g" \
 			-e "s|/etc/luci-app-adguardhome-core/no-auto|$test_tmp/no-auto|g" \
 			-e "s|/usr/share/luci-app-adguardhome/core-manager.sh|$test_tmp/core-manager.sh|g"
 }
 (
 	eval "$(fixture_monitor)"
 	printf 'echo "$1" >>"%s/checks"\n' "$test_tmp" >"$test_tmp/core-manager.sh"
+	date() { echo "$((1000000000 + now))"; }
 	ROUND=0
 	monitor_next_round() {
 		ROUND=$((ROUND + 1))
 		case "$ROUND" in
 			1) now=179 ;;
 			2) now=180 ;;
-			3) now=86579 ;;
+			3) now=86579; echo '1000000180 ok 1.0.3' >"$test_tmp/last-attempt" ;;
 			4) now=86580; touch "$test_tmp/no-auto" ;;
 			5) now=86581; rm "$test_tmp/no-auto" ;;
-			6) now=172980 ;;
+			6) now=86880 ;;
 			*) return 1 ;;
 		esac
 		printf '%s.20 99.50\n' "$now" >"$test_tmp/uptime"
@@ -530,6 +532,28 @@ fixture_monitor() {
 		esac
 	}
 	monitor
+	# Monitor restarted at hour 23. Only one hour remains before the due check.
+	rm "$test_tmp/checks"
+	ROUND=0
+	monitor_next_round() {
+		ROUND=$((ROUND + 1))
+		case "$ROUND" in
+			1) now=82980 ;;
+			2) now=86579 ;;
+			3) now=86580 ;;
+			*) return 1 ;;
+		esac
+		printf '%s.20 99.50\n' "$now" >"$test_tmp/uptime"
+	}
+	monitor_dns_wait() {
+		wait
+		case "$ROUND" in
+			1|2) [ ! -e "$test_tmp/checks" ] ;;
+			3) [ "$(cat "$test_tmp/checks")" = scheduled ] ;;
+		esac
+	}
+	monitor
+	rm "$test_tmp/last-attempt"
 )
 rm "$test_tmp/core-manager.sh"
 echo 'ok - scheduled core checks use the existing monitor, boot delay and saved opt-out'

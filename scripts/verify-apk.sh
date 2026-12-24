@@ -167,7 +167,7 @@ for path in etc/config/aghmanager etc/capabilities/aghmanager.json; do
 		die "main APK lost its managed configuration: /$path"
 done
 runtime=$main_root/usr/share/luci-app-adguardhome
-for file in aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc; do
+for file in aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc core-snapshot.uc; do
 	[ -f "$runtime/$file" ] && [ -s "$runtime/$file" ] && [ ! -L "$runtime/$file" ] ||
 		die "main APK lost its managed runtime file: $file"
 done

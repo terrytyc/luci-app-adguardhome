@@ -617,19 +617,20 @@ done
 	}
 	clear_firewall_redirect() { :; }
 	reload_service_if_present() { printf 'reload\n' >>"$test_tmp/dns-reloads"; }
-	TEST_RESPAWN=false EXPECTED_DELAY=6 RESTART_DURING_WAIT=1 reconcile_core_locked
+	run_locked() { "$@"; }
+	TEST_RESPAWN=false EXPECTED_DELAY=6 RESTART_DURING_WAIT=1 reconcile
 	[ "$(uci get dhcp.main.server)" = '127.0.0.1#53335' ]
 	TEST_RUNNING=0
-	RESTART_DURING_WAIT=1 reconcile_core_locked
+	RESTART_DURING_WAIT=1 reconcile
 	[ "$(uci get dhcp.main.server)" = '127.0.0.1#53335' ]
 	TEST_RUNNING=0
 	uci set dhcp.main.port=5053
-	if reconcile_core_locked; then exit 1; fi
+	if reconcile; then exit 1; fi
 	[ "$(uci get dhcp.main.server)" = '127.0.0.1#53335' ]
 	[ -n "$(uci changes dhcp)" ]
 	uci revert dhcp
-	reconcile_core_locked
-	reconcile_core_locked
+	reconcile
+	reconcile
 	[ "$(cat "$test_tmp/dns-reloads")" = reload ]
 	[ "$(uci get dhcp.main.noresolv)" = 0 ]
 	if uci -q get dhcp.main.server; then exit 1; fi

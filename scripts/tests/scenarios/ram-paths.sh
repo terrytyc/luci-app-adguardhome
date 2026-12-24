@@ -182,5 +182,31 @@ edit_statistics "<<: {dir_path: $disk}"
 	grep -Fqx "  dir_path: $disk" "$yaml" && [ -s "$disk/stats.db" ] ||
 	fail 'Expected normalized statistics path and a new local database'
 check_dns 'cold fallback'
+# The merged mapping has been expanded by the core. Once those bytes
+# have a trusted baseline, another Apply must preserve the local writer.
+apply_luci_settings false
+fallback=$(writer)
+apply_luci_settings false
+[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
+	[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = false ] &&
+	[ "$(writer)" = "$fallback" ] && [ ! -e "$ram" ] || fail 'Repeated local fallback restart'
+uci set aghmanager.config.verbose=1
 "$coordinator" stop && [ -s "$disk/stats.db" ] || fail 'Lost local database on stop'
+[ -n "$(uci changes aghmanager)" ] || fail 'Stop consumed pending edits'
+uci revert aghmanager
+
+# Preserve a healthy local fallback only while RAM is still unavailable.
+cp -p /test/known-good "$yaml"
+mount -t tmpfs -o remount,size=6m tmpfs /tmp
+"$coordinator" start && "$coordinator" install_check && [ ! -e "$ram" ] || fail 'Low RAM fallback'
+fallback=$(writer)
+apply_luci_settings false
+[ "$(writer)" = "$fallback" ] && [ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = false ] ||
+	fail 'Low RAM restarted a healthy local writer'
+mount -t tmpfs -o remount,size=128m tmpfs /tmp
+apply_luci_settings false
+[ "$(writer)" != "$fallback" ] && [ -s "$ram/state" ] && "$coordinator" install_check ||
+	fail 'RAM mode not retried after capacity recovered'
+check_dns 'RAM restored'
+"$coordinator" stop || fail 'Final RAM stop'
 echo 'RAM_PATHS_OK hot=explicit,merge cold=local writeback=protected,recovered'

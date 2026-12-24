@@ -177,7 +177,10 @@ return view.extend({
 			cells.installed.textContent = unmanaged ? _('Unrecognized core') : state.installed || _('Not installed');
 			if (unmanaged && !warning && !this.working)
 				warning = _('The plugin will neither run nor overwrite the unrecognized file at /usr/libexec/agh-manager/AdGuardHome. Check for updates to verify it against the official stable release.');
-			cells.running.textContent = state.running === true ? _('Running') : state.running === false ? _('Not running') : _('Unknown');
+			cells.running.textContent = state.running === true ? _('Running') : state.running === false
+				? state.installed && !unmanaged && state.action === 'install' && state.result === 'ok'
+					? _('Installed. Start the service to verify operation.') : _('Not running')
+				: _('Unknown');
 			cells.arch.textContent = state.arch || _('Unknown');
 			cells.latest.textContent = state.latest || _('Unknown');
 			cells.previous.textContent = state.previous || _('None');
@@ -187,7 +190,7 @@ return view.extend({
 				: [ ACTIONS.get(state.action), RESULTS.get(state.result) || _('Unknown') ].filter(Boolean).join(' · ');
 		}
 
-		const locked = !state || this.working || state.busy || state.result === 'recovery_required' || !L.hasViewPermission();
+		const locked = !state || this.working || state.busy || state.recovery_pending === true || !L.hasViewPermission();
 		this.daily.indeterminate = !state;
 		this.daily.checked = state?.auto_check === true;
 		this.daily.disabled = this.check.disabled = locked;
@@ -245,7 +248,7 @@ return view.extend({
 		const scope = this.pageScope;
 		if (this.working || !operation.isPageActive(scope))
 			return;
-		if (action && (!L.hasViewPermission() || !this.state || this.state.busy || this.state.result === 'recovery_required' ||
+		if (action && (!L.hasViewPermission() || !this.state || this.state.busy || this.state.recovery_pending === true ||
 		    (action === 'install' && (this.install.disabled || version !== this.state.latest)) ||
 		    (action === 'rollback' && (this.rollback.disabled || version !== this.state.previous))))
 			return;
@@ -253,14 +256,16 @@ return view.extend({
 		this.dismissConfirmation?.();
 		this.working = true;
 		this.update(this.state);
-		let warning, state;
+		let warning, state, token;
 		try {
 			if (action) {
 				const reply = await operation.requestActive(() => callCoreAction(action, version), scope);
 				if (typeof reply?.error === 'string' && reply.error)
 					warning = RESULTS.get(reply.error) || _(reply.error);
-				else if (reply?.accepted !== true)
+				else if (reply?.accepted !== true || !/^[0-9a-f]{32}$/.test(reply.token || ''))
 					throw new Error(UNCONFIRMED);
+				else
+					token = reply.token;
 			}
 
 			// The server serializes core jobs. Read the recorded outcome instead
@@ -277,6 +282,10 @@ return view.extend({
 				undefined, [ action ? 500 : 2000 ]);
 				state = result.snapshot;
 			}
+			if (token && (state?.token !== token || state.action !== action))
+				warning = UNCONFIRMED;
+			else if (token && state.result === 'busy')
+				warning = RESULTS.get('busy');
 		} catch (error) {
 			if (operation.isPageInactiveError(error))
 				return;

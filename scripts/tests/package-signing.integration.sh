@@ -56,3 +56,17 @@ for package in "$temporary/download/"*.apk; do
 done
 [[ $(find "$temporary/download" -name '*.apk' | wc -l) == 2 ]]
 printf 'PACKAGE_SIGNING_OK: standalone trust, missing-key/corruption rejection, unchanged payload and signed-feed download\n'
+
+# Test the complete offline artifact before shipping its exact input set.
+if [[ -n ${3:-} ]]; then
+	runtime=$3
+	input=${4:-$temporary/inputs}
+	bash "$repo/scripts/offline/input.sh" "$runtime" "$input"
+	export APK_SIGNING_KEY_B64
+	APK_SIGNING_KEY_B64=$(base64 <"$temporary/private.pem" | tr -d '\n')
+	sh "$repo/scripts/offline/build.sh" "$apk" "$temporary/keys/public-key.pem" \
+		"$temporary/feed" "$input" "$temporary/offline" "$version"
+	unset APK_SIGNING_KEY_B64
+	AGH_OFFLINE_BUNDLE="$temporary/offline/adguardhome-manager-$version-linux-amd64-offline.tar.gz" \
+		AGH_SCENARIO=offline bash "$repo/scripts/tests/target-apk.integration.sh" "$runtime" "$packages"
+fi

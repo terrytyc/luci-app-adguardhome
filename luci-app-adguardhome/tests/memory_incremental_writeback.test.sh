@@ -178,15 +178,20 @@ memory_copy_live_data_locked 0
 	[ "$(cat "$phases")" = stopped ]
 )
 
-# A small edit in a large file must reuse existing blocks and the same inode.
+# A small edit still uses block deltas, but the previous complete file must
+# remain readable by its original inode while the replacement is staged.
 dd if=/dev/urandom of="$source/large" bs=1048576 count=8 2>/dev/null
 cp -p "$source/large" "$target/large"
 inode="$(ls -i "$target/large" | awk '{print $1}')"
+before="$(sha256sum <"$target/large")"
+exec 8<"$target/large"
 dd if=/dev/zero of="$source/large" bs=4096 count=1 seek=1024 conv=notrunc 2>/dev/null
 touch -r "$target/large" "$source/large"
 memory_copy_live_data_locked
 cmp "$source/large" "$target/large"
-[ "$(ls -i "$target/large" | awk '{print $1}')" = "$inode" ]
+[ "$(ls -i "$target/large" | awk '{print $1}')" != "$inode" ]
+[ "$(sha256sum <&8)" = "$before" ]
+exec 8<&-
 [ "$(stat_value 'Matched data')" -gt 7340032 ]
 [ "$(stat_value 'Literal data')" -lt 65536 ]
 printf 'block delta: literal=%s matched=%s bytes\n' "$(stat_value 'Literal data')" "$(stat_value 'Matched data')"
@@ -231,17 +236,16 @@ for name in .123abc.txt456 .123.txt456abc .123.txt .txt456 123.txt .hidden .999.
 done
 cmp "$source/other/.123.txt456" "$target/other/.123.txt456"
 
-# A second real preflight must budget neither the skipped download nor
-# any bytes for the already allocated unchanged files. A new database is
-# charged, even if an unrelated persistent file will eventually be pruned.
+# Only one replacement overlaps the previous inode at a time. New entries
+# need separate space even if unrelated data will eventually be pruned.
 if [ -n "${UCODE:-}" ]; then
 	memory_copy_live_data_locked
-	read -r growth _ <"$temporary/last-plan"
-	[ "$growth" = 0 ]
+	read -r pending check reserve _ <"$temporary/last-plan"
+	[ "$pending:$check" = inodes=1:sparse ] && [ "$reserve" -gt 0 ]
 	dd if=/dev/zero of="$source/new.db" bs=1024 count=128 2>/dev/null
 	memory_copy_live_data_locked
-	read -r pending growth _ <"$temporary/last-plan"
-	[ "$pending:$growth" = inodes=1:128 ]
+	read -r pending check growth _ <"$temporary/last-plan"
+	[ "$pending:$check" = inodes=2:sparse ] && [ "$growth" -eq $((reserve + 128)) ]
 fi
 (
 	# A partial or failed scan must never authorize an offline quarantine.
