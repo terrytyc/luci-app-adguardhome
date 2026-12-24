@@ -12,8 +12,10 @@ apk=$runtime/apk/sbin/apk.static
 shopt -s nullglob
 main=("$2"/luci-app-adguardhome-manager-*.apk)
 locale=("$2"/luci-i18n-adguardhome-manager-zh-cn-*.apk)
-[[ -x $apk && ${#main[@]} == 1 && ${#locale[@]} == 1 ]] || {
-	echo 'Expected the pinned runtime and a single release APK pair' >&2
+locale_count=1
+[[ ${AGH_SCENARIO:-} != full-apk ]] || locale_count=0
+[[ -x $apk && ${#main[@]} == 1 && ${#locale[@]} == "$locale_count" ]] || {
+	echo 'Expected the pinned runtime and one release APK set for the requested scenario' >&2
 	exit 1
 }
 root=$(mktemp -d /tmp/adguardhome-target.XXXXXX)
@@ -22,6 +24,17 @@ tar -xpzf "$runtime/rootfs.tar.gz" -C "$root"
 mkdir "$root"/{.oldroot,test}
 case "${AGH_SCENARIO:-}" in
 	'') ;;
+	full-apk)
+		# Simulate a LuCI upload to a system with the runtime dependencies
+		# available. Only the bundled, signed APK may supply the application.
+		[[ ${AGH_FULL_KEY:?} == /* && ${main[0]} == *-x86_64-full.apk ]]
+		mkdir "$root/test/deps"
+		cp "$runtime"/{digest,flock,rsync,libacl,libattr,libpopt0}.apk "$runtime"/extra/*.apk "$root/test/deps/"
+		cp "$AGH_FULL_KEY" "$root/etc/apk/keys/agh-manager.pem"
+		cp "${main[0]}" "$root/test/upload.apk"
+		sha256sum "$runtime/root/usr/bin/AdGuardHome" | awk '{print $1 "  /usr/libexec/agh-manager/AdGuardHome"}' >"$root/test/core.sha256"
+		cp "$(dirname -- "$0")/scenarios/full-apk.sh" "$root/test/scenario"
+		;;
 	offline)
 		mkdir "$root/test/offline"
 		tar -xzf "${AGH_OFFLINE_BUNDLE:?}" --strip-components=1 -C "$root/test/offline"
@@ -41,7 +54,7 @@ case "${AGH_SCENARIO:-}" in
 esac
 # Give each pinned dependency its repository filename. Only the release
 # packages are requested below, so the solver must select the dependencies.
-if [[ ${AGH_SCENARIO:-} != offline ]]; then
+if [[ ${AGH_SCENARIO:-} != offline && ${AGH_SCENARIO:-} != full-apk ]]; then
 	mkdir -p "$root/usr/libexec/agh-manager" "$root/etc/luci-app-adguardhome-core"
 	chmod 0700 "$root/etc/luci-app-adguardhome-core"
 	install -m 0755 "$runtime/root/usr/bin/AdGuardHome" "$root/usr/libexec/agh-manager/AdGuardHome"
@@ -184,7 +197,18 @@ if [ "${AGH_SCENARIO:-}" = coexist ]; then
 	sha256sum /usr/bin/AdGuardHome /etc/init.d/adguardhome \
 		/etc/capabilities/adguardhome.json /etc/sysctl.d/50-adguardhome.conf >/test/official.sha256
 fi
-if [ "${AGH_SCENARIO:-}" = offline ]; then
+if [ "${AGH_SCENARIO:-}" = full-apk ]; then
+	# The pinned system packages are independent of the upload and have
+	# already been hash checked by prepare-test-runtime.sh.
+	apk --network=no --repositories-file /dev/null --allow-untrusted add /test/deps/*.apk >/tmp/deps.log 2>&1 ||
+		fail 'Could not prepare the system dependencies'
+	full_apk() { apk --network=no --repositories-file /dev/null "$@"; }
+	[ ! -e /usr/libexec/agh-manager/AdGuardHome ] && [ ! -e /etc/luci-app-adguardhome-core/active ] ||
+		fail 'Unexpected preinstalled managed core'
+	cp /test/upload.apk /tmp/upload.apk
+	full_apk verify /tmp/upload.apk && full_apk add /tmp/upload.apk >/tmp/apk.log 2>&1 ||
+		fail 'Signed single APK installation failed'
+elif [ "${AGH_SCENARIO:-}" = offline ]; then
 	[ ! -e /usr/libexec/agh-manager/AdGuardHome ] && [ ! -e /etc/luci-app-adguardhome-core/active ] ||
 		fail 'unexpected preinstalled managed core'
 	sh /test/offline/install.sh >/tmp/apk.log 2>&1 || fail 'Offline installation failed'

@@ -80,18 +80,50 @@ release=$(read_make_value PKG_RELEASE)
 [[ -z $release ]] || die 'leave PKG_RELEASE empty and increment PKG_VERSION'
 source_name=$package_name-$package_version.tar.gz
 
+# Only the separate x86_64 first-install artifact carries the official archive.
+# Derive its pin from the same revision as the runtime and integration tests.
+if [[ -n ${FULL_CORE_ARCHIVE:-} ]]; then
+	[[ $package_version == 4.0.1 ]] || die 'review the core pin and revision before building another full APK'
+	archive_sha=$(git -C "$REPO" show "$source_commit:scripts/prepare-test-runtime.sh" |
+		awk '$1=="fetch" && $2=="core.tar.gz"{print $3}')
+	[[ $archive_sha =~ ^[0-9a-f]{64}$ ]] || die 'ambiguous core archive pin'
+	archive_path=$staged_package/root/usr/share/luci-app-adguardhome/bootstrap.tar.gz
+	cp "$FULL_CORE_ARCHIVE" "$archive_path"
+	echo "$archive_sha  $archive_path" | sha256sum -c -
+fi
+
 # A real directory inside the SDK gives both APKs a stable, SDK-relative
 # origin. A symlink to mktemp would embed that random path in the metadata.
 old_link=$(readlink "$link")
 rm -- "$link"
 mv -- "$staged_package" "$link"
 
-make_args=(V=s PKG_PO_VERSION="$package_version")
+make_args=(V=s PKG_PO_VERSION="$package_version" AGH_FULL_APK="${FULL_CORE_ARCHIVE:+1}")
 [[ ${NO_DEPS:-0} != 1 ]] || make_args+=(NO_DEPS=1)
 make -C "$SDK" package/luci-app-adguardhome/clean "${make_args[@]}"
 make -C "$SDK" -j"$JOBS" package/luci-app-adguardhome/compile "${make_args[@]}"
 
 package_output=$SDK/bin/packages/x86_64/local
+if [[ -n ${FULL_CORE_ARCHIVE:-} ]]; then
+	name=$package_name-$package_version-r1
+	artifact=$name-x86_64-full.apk
+	apk=$SDK/staging_dir/host/bin/apk
+	"$apk" verify --allow-untrusted "$package_output/$name.apk"
+	"$apk" adbdump --format yaml "$package_output/$name.apk" >"$stage/full.yaml"
+	grep -Fxq "  name: $package_name" "$stage/full.yaml"
+	grep -Fxq "  version: $package_version-r1" "$stage/full.yaml"
+	grep -Fxq '  arch: x86_64' "$stage/full.yaml"
+	mkdir "$stage/full"
+	"$apk" extract --allow-untrusted --destination "$stage/full" "$package_output/$name.apk"
+	cmp "$FULL_CORE_ARCHIVE" "$stage/full/usr/share/luci-app-adguardhome/bootstrap.tar.gz"
+	test -s "$stage/full/usr/lib/lua/luci/i18n/AdGuardHome-full.zh-cn.lmo"
+	test ! -e "$stage/full/usr/libexec/agh-manager/AdGuardHome"
+	mkdir -p "$OUTPUT_DIR"
+	cp "$package_output/$name.apk" "$OUTPUT_DIR/$artifact"
+	sha256sum "$OUTPUT_DIR/$artifact"
+	printf 'FULL_APK_OK version=%s-r1 commit=%s\n' "$package_version" "$source_commit"
+	exit 0
+fi
 main_name=$package_name-$package_version.apk
 i18n_name=luci-i18n-adguardhome-manager-zh-cn-$package_version.apk
 main_apk=$package_output/$main_name

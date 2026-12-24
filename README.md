@@ -42,6 +42,20 @@ apk add --upgrade luci-app-adguardhome-manager@terrytyc luci-i18n-adguardhome-ma
 默认管理账号为 `admin / admin`，管理端口为 HTTP `3000`，DNS 端口为 `53335`，HTTPS 默认关闭。可在设置页修改 AdGuard Home 登录账号或密码。
 `@terrytyc` 指定使用本项目软件源，避免同名包被其他源替换。软件源和 APK 均有签名；导入上述公钥后，也可上传 Release 中的 APK 安装，无需 `--allow-untrusted`。保留配置升级固件时，请将 `/etc/apk/keys/terrytyc-adguardhome.pem` 加入 `/etc/sysupgrade.conf`，一并保留公钥。
 
+### 带核心的单文件 APK
+
+[4.0.1 完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.1/luci-app-adguardhome-manager-4.0.1-r1-x86_64-full.apk) 供 **x86_64 首装** 使用。管理器、简体中文和 [AdGuard Home 官方 Linux amd64 v1.0.3](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) 在同一个包中。插件版本仍是 4.0.1，APK 修订号为 r1。该附件独立发布，日常软件源仍分发小型主包和中文包。
+
+1. 在电脑上下载完整版及其 [.sha256 校验文件](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.1/luci-app-adguardhome-manager-4.0.1-r1-x86_64-full.apk.sha256)。将本项目[签名公钥](keys/public-key.pem)放到路由器的 `/etc/apk/keys/terrytyc-adguardhome.pem`。已配置本项目软件源的设备可复用原公钥。
+2. 在 LuCI 软件包管理器上传完整 APK。安装时不从 GitHub 下载核心。系统仍须已装依赖或能使用匹配的固件软件源，包含 rsync、flock、curl、gpgv2 和 ucode-mod-digest 等。完全断网且缺少依赖时请用下方离线套件。
+3. 在「服务 → AdGuard Home」核对已安装的核心，设置密码和 DNS 集成方式后启用。受管核心和 APK 内的首装归档分开保存，后者约占 12.3 MiB。重装会保留已验证的受管核心。日后通过「核心管理」在线检查或下载新版本仍需访问 GitHub。
+
+**后续更新**　直接上传文件可能把 APK world 锁定在这个文件的摘要。按上文配置好项目软件源后，运行以下命令改为按版本更新，并为将来的轻量主包安装独立中文包。最低版本约束可防止退回较低的 4.0.1 主包。
+
+```sh
+apk add --upgrade 'luci-app-adguardhome-manager@terrytyc>=4.0.1-r1' luci-i18n-adguardhome-manager-zh-cn@terrytyc
+```
+
 ### 含官方核心的离线首装
 
 从 [4.0.1 发布页](https://github.com/terrytyc/luci-app-adguardhome/releases/tag/v4.0.1) 下载 `adguardhome-manager-4.0.1-linux-amd64-offline.tar.gz` 和同名的 `.sha256` 校验文件。将两个文件放进路由器上的独立目录，在该目录执行以下命令。

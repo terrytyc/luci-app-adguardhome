@@ -317,17 +317,22 @@ switch_core() {
 	clean_config || fail pending
 	[ ! -e "$MARK" ] || fail recovery_required
 	if [ -e "$BIN" ] || [ -L "$BIN" ]; then
-		if [ -n "$SEED" ]; then
-			trust >/dev/null || fail unmanaged
-			RESULT=ok
-			return
-		fi
 		if ! OLD=$(trust); then
+			# A first install can be interrupted between the binary rename
+			# and receipt creation. Only the verified identical file may be
+			# registered. Never replace an unknown binary or an invalid receipt.
+			if [ -n "$SEED" ]; then
+				[ ! -e "$BASE/active" ] && [ ! -L "$BASE/active" ] || fail unmanaged
+			fi
 			# Verify-and-adopt is non-destructive. Never run an untrusted file.
 			[ "$ACTION" = install ] && [ -f "$BIN" ] && [ ! -L "$BIN" ] &&
 				[ "$(ls -ln "$BIN" | awk '{print $1,$2,$3,$4}')" = "-rwxr-xr-x 1 0 0" ] &&
 				cmp -s "$BIN" "$STAGE/AdGuardHome" && stopped || fail unmanaged
 			register "$WANT" || fail failed
+			RESULT=ok
+			return
+		fi
+		if [ -n "$SEED" ]; then
 			RESULT=ok
 			return
 		fi
@@ -393,6 +398,11 @@ case "$ACTION" in
 	check|auto_on|auto_off|recover|scheduled) ;;
 	seed)
 		case "$WANT" in /*) SEED="$WANT" ;; *) exit 1 ;; esac
+		# Reinstalling the plugin must not contend with a read-only
+		# scheduled check or publish a new task for a verified core.
+		if [ -e "$BIN" ] && [ ! -e "$MARK" ] && trust >/dev/null; then
+			exit 0
+		fi
 		ACTION=install WANT=1.0.3 ;;
 	install|rollback) version_ok "$WANT" || exit 1 ;;
 	*) exit 1 ;;
@@ -433,8 +443,7 @@ case "$ACTION" in
 		publish "$RUN/check" "$(date +%s) $RESULT $TAG" || fail failed ;;
 	install)
 		if [ -n "$SEED" ]; then
-			if [ -e "$BIN" ] || [ -L "$BIN" ]; then
-				trust >/dev/null || fail unmanaged
+			if [ -e "$BIN" ] && trust >/dev/null; then
 				RESULT=ok
 				exit 0
 			fi

@@ -23,6 +23,36 @@ LUCI_DESCRIPTION:=LuCI management and supervised runtime for AdGuard Home
 LUCI_MAINTAINER:=terrytyc
 LUCI_URL:=https://github.com/terrytyc/luci-app-adguardhome
 
+# A manual first-install APK only. Never put this variant in the noarch feed.
+ifeq ($(AGH_FULL_APK),1)
+  LUCI_PKGARCH:=x86_64
+  AGH_FULL_REVISION:=-r1
+  PKG_LICENSE+= GPL-3.0-only
+  LUCI_DESCRIPTION+= (includes the official Linux amd64 core and Chinese translation)
+  define AdGuardHome/FullLocale
+	mkdir -p $(PKG_BUILD_DIR)/root/usr/lib/lua/luci/i18n
+	po2lmo ./po/zh_Hans/AdGuardHome.po $(PKG_BUILD_DIR)/root/usr/lib/lua/luci/i18n/AdGuardHome-full.zh-cn.lmo
+  endef
+
+  define AdGuardHome/InstallBundledCore
+# The seed operation uses the normal writer lock and verifies the official
+# archive. Release the postinst lock first, after all maintenance finished.
+exec 191>&-
+[ "$$install_rc" = 0 ] || exit "$$install_rc"
+# Register the bundled catalogue without changing the active language.
+if uci -q get luci.languages >/dev/null && ! uci -q get luci.languages.zh_cn >/dev/null; then
+	[ -z "$$(uci -q changes luci || echo error)" ] &&
+		uci set 'luci.languages.zh_cn=简体中文 (Simplified Chinese)' && uci commit luci || exit 1
+fi
+/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh seed \
+	/usr/share/luci-app-adguardhome/bootstrap.tar.gz || {
+	echo "Bundled core installation failed. Check storage and the AdGuard Home log before retrying." >&2
+	exit 1
+}
+/etc/init.d/AdGuardHome install_check || exit 1
+  endef
+endif
+
 # luci.mk has no USERID or CONFLICTS inputs. Override just the main package
 # metadata so the generated APK creates the service user before uci-defaults.
 override define Package/$(PKG_NAME)
@@ -31,7 +61,7 @@ override define Package/$(PKG_NAME)
   SUBMENU:=$(LUCI_SUBMENU)
   TITLE:=$(LUCI_TITLE)
   DEPENDS:=$(LUCI_DEPENDS)
-  VERSION:=$(PKG_VERSION)
+  VERSION:=$(PKG_VERSION)$(AGH_FULL_REVISION)
   PKGARCH:=$(LUCI_PKGARCH)
   URL:=$(LUCI_URL)
   MAINTAINER:=$(LUCI_MAINTAINER)
@@ -111,6 +141,7 @@ finish_yaml_maintenance() {
 endef
 
 define Build/Prepare/luci-app-adguardhome
+	$(AdGuardHome/FullLocale)
 	printf '%s\n' '$(PKG_VERSION)' >$(PKG_BUILD_DIR)/root/usr/share/luci-app-adguardhome/version
 	# Invalidate cached LuCI views without shipping duplicate scripts.
 	cd $(PKG_BUILD_DIR)/htdocs/luci-static/resources/view/adguardhome && \
@@ -280,6 +311,7 @@ install_rc=0
 	install_rc=1
 }
 finish_yaml_maintenance || exit 1
+$(AdGuardHome/InstallBundledCore)
 exit "$$install_rc"
 endef
 
