@@ -1,5 +1,7 @@
 # AdGuard Home for LuCI
 
+随时待命，评估需求、修复 Bug！觉得好用的话，赏一颗星星吧 ⭐
+
 ## 安装
 
 适用于 x86_64 的 OpenWrt / ImmortalWrt 25.12 及以上（APK）。安装会停用系统自带的 AdGuard Home 服务。
