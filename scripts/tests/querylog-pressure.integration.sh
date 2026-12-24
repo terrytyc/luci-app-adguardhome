@@ -77,11 +77,15 @@ mount -o remount,rw "$target"
 # Before a requested restart, a forecast must not remove logs or approve a
 # write. Only reject growth that cannot fit even with both logs reclaimed.
 (
-	# With plenty of room even for the occupied source volume, preview
-	# skips traversal. The final stopped check must still find this file.
+	# A file may use a single page yet exceed the entire backing volume.
+	# Preflight has to check the actual tree even on a nearly empty tmpfs.
+	truncate -s 20000001 "$data/hole"
+	chown 853:853 "$data/hole"
+	[[ $(plan preview) == shortfall ]]
+	rm "$data/hole"
 	write "$data/private" 1
 	chmod 000 "$data/private"
-	[[ $(plan preview) == '' ]]
+	if plan preview >/dev/null 2>&1; then exit 1; fi
 	if plan stopped >/dev/null 2>&1; then exit 1; fi
 	rm "$data/private"
 	write "$data/new-db" 2304
@@ -90,19 +94,20 @@ mount -o remount,rw "$target"
 	write "$target/$current" 256
 	before=$(sha256sum "$target"/*)
 	[[ $(plan preview) == shortfall ]]
-	[[ $(AGH_QUERYLOG_BINDING=unverified plan preview) == '' ]]
+	[[ $(AGH_QUERYLOG_BINDING=unverified plan preview) == shortfall ]]
 	[[ $(sha256sum "$target"/*) == "$before" ]]
 	write "$data/new-db" 1024
 	[[ $(plan preview) == '' && $(sha256sum "$target"/*) == "$before" ]]
-	# Obsolete filter backups are decided after shutdown. An unchanged
-	# sparse pair must not trigger a spurious space refusal.
+	# Only the coordinator's explicit obsolete ID list is exempt. An
+	# unchanged sparse pair must not trigger a spurious space refusal.
 	mkdir "$data/filters"
 	chown 853:853 "$data/filters"
 	write "$data/filters/7.txt.old" 2500
 	write "$data/sparse" 2048
 	truncate -s 2M "$target/sparse"
 	chown 853:853 "$target/sparse"
-	[[ $(plan preview) == '' ]]
+	[[ $(plan preview) == shortfall ]]
+	[[ $(AGH_OLD_IDS=7 plan preview) == '' ]]
 	rm -f "$data/new-db" "$data/filters/7.txt.old" "$data/sparse" "$target/sparse" \
 		"$target/$old" "$target/$current" "$target/fill"
 	rmdir "$data/filters"
@@ -144,11 +149,11 @@ write "$data/rule.txt" 1024
 cp -p "$data/rule.txt" "$target/"
 sleep 2
 first=$(timed_plan 0)
-[[ $first == 'inodes=1 sparse 1024 .|'*'|' ]]
+[[ $first == 'inodes=1:1048576 sparse 1024 .|'*'|' ]]
 signature=$(cut -d'|' -f2 <<<"$first")
 sleep 1
-[[ $(timed_plan "$signature") == 'inodes=1 sparse 1024 .|'*'|rule.txt' ]]
-[[ $(plan stopped) == 'inodes=1 sparse 1024 .' && $(plan online) == 'inodes=1 sparse 1024 .' ]]
+[[ $(timed_plan "$signature") == 'inodes=1:1048576 sparse 1024 .|'*'|rule.txt' ]]
+[[ $(plan stopped) == 'inodes=1:1048576 sparse 1024 .' && $(plan online) == 'inodes=1:1048576 sparse 1024 .' ]]
 [[ $(plan verify) == '0 .' && $(plan verify-online) == '0 .' ]]
 printf x | dd of="$data/rule.txt" conv=notrunc status=none
 touch -r "$target/rule.txt" "$data/rule.txt"
@@ -180,16 +185,63 @@ for dir in "$data" "$target"; do
 	mount -o remount,size=8m "$dir"
 done
 echo 'ok - cache preserves largest pairs and stable ties regardless of traversal order'
-# A verified growing current log may bypass only the sender's preliminary
-# source hash. Stopped and non-growing copies retain their normal checks.
+# A growing current log takes the same atomic path as a replacement.
 write "$data/$current" 1025
 write "$target/$current" 1024
-[[ $(probe save "$(plan)" online) == '. delta0' && -z $(probe save "$(plan stopped)" stopped) ]]
+[[ -z $(probe save "$(plan)" online) && -z $(probe save "$(plan stopped)" stopped) ]]
 write "$target/$current" 1025
 [[ -z $(probe save "$(plan)" online) ]]
 write "$target/$current" 1026
 [[ -z $(probe save "$(plan)" online) ]]
 rm "$data/$current" "$target/$current"
+# Exhaust a private tmpfs after a successful forecast, while receiving
+# a larger rotation whose prefix does not match the saved current log.
+(
+	for dir in "$data" "$target"; do
+		size=2
+		if [[ $dir == "$data" ]]; then size=3; fi
+		dd if=/dev/urandom of="$dir/$current" bs=1M count="$size" status=none
+		chown 853:853 "$dir/$current"
+	done
+	saved=$(sha256sum "$target/$current")
+	[[ -z $(probe save "$(plan)" online) ]]
+	write "$target/fill" 6016
+	copy_log() {
+		setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse \
+			--no-whole-file --fsync -- "$data/" "$target/"
+	}
+	if copy_log 2>"$base/log-full"; then exit 1; fi
+	[[ $(sha256sum "$target/$current") == "$saved" ]]
+	rm "$target/fill"
+	copy_log
+	cmp "$data/$current" "$target/$current"
+	rm "$data/$current" "$target/$current"
+)
+echo 'ok - a failed growing log transfer preserves the last complete copy'
+# The same sibling slot and temporary bytes serve a changed database
+# and a changed rotation. Neither file may be dropped from the transfer.
+(
+	mount -t tmpfs -o size=8m,nr_inodes=4,uid=853,gid=853,mode=700 tmpfs "$target"
+	trap 'umount "$target"' EXIT
+	config ''
+	for name in stats.db "$old"; do
+		write "$data/$name" 2048
+		write "$target/$name" 2048
+		printf x | dd of="$data/$name" conv=notrunc status=none
+	done
+	for phase in stopped online; do
+		budget=$(plan "$phase")
+		[[ $budget == 'inodes=1:2097152 sparse 2048 .' ]]
+		[[ -z $(probe save "$budget" "$phase") && -s "$target/$old" ]]
+	done
+	setpriv --reuid=853 --regid=853 --clear-groups rsync -rtpc --sparse \
+		--no-whole-file --fsync -- "$data/" "$target/"
+	for name in stats.db "$old"; do
+		cmp "$data/$name" "$target/$name"
+		rm "$data/$name"
+	done
+)
+echo 'ok - database and log replacements share one temporary allocation and inode'
 # A fresh ordinary file needs an inode even with plenty of free blocks.
 # The extra file on disk must survive, and an unwritable destination never
 # authorizes cleanup. Verify both the decision and a real copy with it.
@@ -300,12 +352,29 @@ echo 'ok - bulk creation and unlimited inode counts use the actual filesystem bu
 	done
 	[[ $(df -Pi "$target" | awk 'END {print $4}') = 0 ]]
 	budget=$(plan stopped)
-	[[ $budget == 'sparse 128 .' && $(probe save "$budget" stopped) == '. 1' ]]
+	[[ $budget == 'inodes=1:0 sparse 128 .' && $(probe save "$budget" stopped) == verify-sparse ]]
+	[[ $(probe save "$(plan verify)" verify) == '. 1' ]]
 	[[ ! -e "$target/$old" && -s "$data/$current" ]]
 	setpriv --reuid=853 --regid=853 --clear-groups cp "$data/$current" "$target/"
 	rm "$data/$current" "$data/sparse.db"
 )
 echo 'ok - a sparse ordinary file cannot bypass inode checks for newly created logs'
+# A changed sparse file with zero allocated blocks still needs an inode
+# for its sibling. Check both the cheap preview and the final save.
+(
+	mount -t tmpfs -o size=8m,nr_inodes=2,uid=853,gid=853,mode=700 tmpfs "$target"
+	trap 'umount "$target"' EXIT
+	config ''
+	for dir in "$data" "$target"; do
+		truncate -s 128K "$dir/sparse.db"
+		chown 853:853 "$dir/sparse.db"
+	done
+	[[ $(plan preview) == '' ]]
+	printf x | dd of="$data/sparse.db" conv=notrunc status=none
+	[[ $(plan preview) == shortfall ]]
+	if probe save "$(plan verify)" verify 2>/dev/null; then exit 1; fi
+	rm "$data/sparse.db"
+)
 # The apparent length of identical sparse logs should not force their
 # removal. Changing a byte defeats equality even across a long NUL prefix.
 for name in "$current" "$old"; do
@@ -419,7 +488,7 @@ echo 'ok - independent RAM and disk pressure, config and directory identity, con
 		(cd "$dir" && truncate -s 256K "${names[@]}" && chown 853:853 "${names[@]}")
 	done
 	sleep 2
-	[[ $(plan) == 'sparse 8448 .' && $(probe save "$(plan)" online) == verify-sparse ]]
+	[[ $(plan) == 'inodes=1:0 sparse 8448 .' && $(probe save "$(plan)" online) == verify-sparse ]]
 	result=$(plan verify-online)
 	[[ $result == "0 .||${names[*]}" ]]
 	for dir in "$data" "$target"; do rm "$dir"/hole*.db; done
@@ -454,7 +523,7 @@ for name in "$current" "$old"; do
 	write "$target/$name" 256
 done
 sleep 2
-[[ $(plan) == 'sparse 6144 .' && $(plan stopped) == 'sparse 6144 .' ]]
+[[ $(plan) == 'inodes=1:0 sparse 6144 .' && $(plan stopped) == 'inodes=1:0 sparse 6144 .' ]]
 [[ -z $(probe save "$(plan stopped)") ]]
 write "$target/fill" 2048
 [[ $(probe save "$(plan stopped)") == verify-sparse ]]
@@ -466,10 +535,10 @@ write "$target/fill" 2048
 # when the file sizes and mtimes match.
 printf x | dd of="$data/stats.db" bs=1 seek=6291455 conv=notrunc status=none
 touch -r "$target/stats.db" "$data/stats.db"
-[[ $(plan verify) == 'inodes=1 6144 .' ]]
+[[ $(plan verify) == 'inodes=1:0 6144 .' ]]
 if probe save "$(plan verify)" 2>/dev/null; then echo 'changed sparse data undercounted' >&2; exit 1; fi
 sleep 2
-[[ $(plan verify-online) == '6144 .' ]]
+[[ $(plan verify-online) == 'inodes=1:0 6144 .' ]]
 [[ -s $target/$current && -s $target/$old && -s $data/$current && -s $data/$old ]]
 rm "$target/stats.db" "$target/fill" "$data/stats.db" "$target/$current" "$target/$old"
 echo 'ok - equal sparse files rechecked under pressure and futile log removal avoided'
@@ -544,7 +613,7 @@ for extra in 1024 1536 2048; do
 	write "$target/$current" 512
 	write "$data/stats.db" "$extra"
 	# One new DB and one temporary inode for the whole replacement rule.
-	[[ $(plan) == "inodes=2 $((extra + 512)) ." ]]
+	[[ $(plan) == "inodes=2:262144 $((extra + 512)) ." ]]
 	case "$extra" in
 		1024) [[ $(guard save) == '. 2' && -s $target/$current ]] ;;
 		1536) [[ $(guard save) == '. 2' && ! -e $target/$current ]] ;;
@@ -561,9 +630,9 @@ write "$data/stats.db" 128
 write "$data/$old" 1024
 write "$data/$current" 1024
 truncate -s 128K "$target/stats.db"
-[[ $(plan) == 'inodes=1 640 .' ]]
+[[ $(plan) == 'inodes=1:262144 640 .' ]]
 write "$target/stats.db" 128
-[[ $(plan) == 'inodes=1 512 .' ]]
+[[ $(plan) == 'inodes=1:262144 512 .' ]]
 ln -s "$data/stats.db" "$data/filters/.1.txt987"
 if plan 2>/dev/null; then echo 'unsafe download symlink accepted' >&2; exit 1; fi
 unlink "$data/filters/.1.txt987"

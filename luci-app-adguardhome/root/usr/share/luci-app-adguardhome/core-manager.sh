@@ -67,8 +67,15 @@ newer() {
 publish() {
 	printf '%s\n' "$2" >"$1.new" && mv -f "$1.new" "$1"
 }
+job_identity() {
+	local line
+	read -r line <"/proc/$$/stat" && read -r JOB </proc/sys/kernel/random/uuid || return 1
+	set -- ${line##*) }
+	START=${20}
+	[ -n "$START" ] && [ -n "$JOB" ]
+}
 phase() {
-	publish "$RUN/state" "$$ $ACTION $1 - ${AGH_CORE_TOKEN:--}"
+	publish "$RUN/state" "$$ $ACTION $1 - ${AGH_CORE_TOKEN:--} $START $JOB"
 }
 finish() {
 	trap - EXIT
@@ -82,7 +89,7 @@ finish() {
 	if [ "$RESULT" != ok ]; then
 		logger -t AdGuardHome "Managed core $ACTION: $RESULT"
 	fi
-	publish "$RUN/state" "0 $ACTION idle $RESULT ${AGH_CORE_TOKEN:--}" || exit 1
+	publish "$RUN/state" "0 $ACTION idle $RESULT ${AGH_CORE_TOKEN:--} 0 $JOB" || exit 1
 	[ "$RESULT" = ok ] && exit 0
 	exit 1
 }
@@ -105,7 +112,9 @@ release() {
 # Keep the binary, trust material and rollback snapshots outside the
 # unprivileged core's writable jail. Never follow a changed workdir on restore.
 anchor() {
-	/usr/bin/ucode "$SNAPSHOT" anchor "$WD" ${1:+"$1"}
+	/usr/bin/ucode "$SNAPSHOT" anchor "$WD" ${1:+"$1"} && return 0
+	logger -t AdGuardHome "Cannot verify storage generation. Check the original data directory, mount and .agh-core-generation before retrying."
+	return 1
 }
 paths() {
 	WD=$(uci -q get aghmanager.config.work_dir) || return 1
@@ -139,10 +148,18 @@ start_again() {
 	fi
 }
 copy_data() {
-	local check=""
-	[ "$2" = "$NEXT/data" ] || check=--checksum
-	[ -d "$2" ] && [ ! -L "$2" ] &&
-		rsync -a --sparse $check --delete-after --no-devices --no-specials -- "$1/" "$2/"
+	local from="$1" to="$2" rescue="$3"
+	[ -d "$to" ] && [ ! -L "$to" ] || return 1
+	set --
+	[ "$to" = "$NEXT/data" ] || set -- --checksum --exclude=/.agh-core-generation
+	[ -z "$rescue" ] || set -- "$@" --backup --backup-dir="$rescue/data"
+	rsync -a --sparse "$@" --delete-after --no-devices --no-specials -- "$from/" "$to/"
+}
+# Build the same sorted manifest in both directions. A checksum verifier
+# alone accepts a truncated file and follows unverified paths from it.
+manifest() {
+	sha256sum path target yaml core active version membership &&
+		/usr/bin/ucode "$SNAPSHOT" files | xargs -0 -r sha256sum
 }
 capture() {
 	mkdir -m 0700 "$NEXT" "$NEXT/data" &&
@@ -154,9 +171,8 @@ capture() {
 		printf '%s\n' "$OLD" >"$NEXT/version" &&
 		copy_data "$WD/data" "$NEXT/data" || return 1
 	(cd "$NEXT" && /usr/bin/ucode "$SNAPSHOT" membership >membership &&
-		sha256sum path target yaml core active version membership >sums &&
-		[ "$(awk '$2=="core"{print $1}' sums) $OLD" = "$(cat active)" ] &&
-		find data -type f -print0 | xargs -0 -r sha256sum >>sums)
+		manifest >sums &&
+		[ "$(awk 'NR==4 && $2=="core"{print $1; exit}' sums) $OLD" = "$(cat active)" ])
 }
 matches_target() {
 	local saved
@@ -171,11 +187,21 @@ snapshot_ok() {
 		/usr/bin/ucode /usr/share/luci-app-adguardhome/ram-runtime.uc official "$1" &&
 		matches_target "$1" && (cd "$1" &&
 			members=$(/usr/bin/ucode "$SNAPSHOT" membership) &&
-			[ "$members" = "$(cat membership)" ] && sha256sum -c sums >/dev/null)
+			[ "$members" = "$(cat membership)" ] && manifest | cmp -s sums -) && return 0
+	logger -t AdGuardHome "Core snapshot check failed. Preserve both the live directory and snapshot. Verify the target, file list and checksums."
+	return 1
 }
 restore() {
-	local from="$1" tmp
+	local from="$1" tmp rescue=""
 	stopped && paths recover && snapshot_ok "$from" || return 1
+	# Manual rollback already captured the outgoing data in pending. On
+	# replay after an interruption, retain any later changes separately.
+	if [ "$ACTION" = recover ]; then
+		rescue=$(mktemp -d "$BASE/rescued.XXXXXX") || return 1
+		if [ -f "$YAML" ] && ! cmp -s "$from/yaml" "$YAML"; then
+			cp -p "$YAML" "$rescue/yaml" || return 1
+		fi
+	fi
 	# Restartable same-directory rename. Only the recorded transaction owns
 	# this name. Refuse symlinks, hardlinks and files from another user.
 	tmp="$WD/.agh-restore.$TX"
@@ -190,7 +216,13 @@ restore() {
 	rm -f "$tmp" && cp -p "$from/core" "$tmp" && mv -f "$tmp" "$BIN" &&
 		publish "$BASE/active" "$(cat "$from/active")" &&
 		[ "$(trust)" = "$(cat "$from/version")" ] &&
-		matches_target "$from" && copy_data "$from/data" "$WD/data"
+		matches_target "$from" && copy_data "$from/data" "$WD/data" "$rescue" || return 1
+	if [ -n "$rescue" ]; then
+		rmdir "$rescue/data" 2>/dev/null || :
+		rmdir "$rescue" 2>/dev/null ||
+			logger -t AdGuardHome "Recovery retained displaced files in $rescue"
+	fi
+	return 0
 }
 
 # Writers, the APK hook and the service share the existing maintenance gate.
@@ -364,8 +396,8 @@ switch_core() {
 	if [ ! -d "$WD/data" ]; then
 		stopped && mkdir -m 0700 "$WD/data" && chown 853:853 "$WD/data" || fail config
 	fi
-	TARGET=$(anchor) && read -r TX </proc/sys/kernel/random/uuid || fail config
 	cleanup_pending && space_for_copy || fail space
+	TARGET=$(anchor) && read -r TX </proc/sys/kernel/random/uuid || fail config
 	IN_SWITCH=1
 	if ! journal preparing; then
 		[ ! -e "$MARK" ] || recover_switch || fail recovery_required
@@ -420,6 +452,7 @@ if [ "$ACTION" = scheduled ]; then
 	fi
 	ACTION=check
 fi
+job_identity || exit 1
 trap finish EXIT
 trap 'fail interrupted' HUP INT TERM
 phase preparing || fail failed

@@ -1,12 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 // Called only during a core switch. Keep volume checks out of the status poll.
 'use strict';
-import { lstat, lsdir, open, readfile, realpath } from 'fs';
+import { chown, lstat, lsdir, open, readfile, realpath, rename, unlink } from 'fs';
 import { statvfs } from 'luci.core';
 import { sha256 } from 'digest';
 
 const base = '/etc/luci-app-adguardhome-core';
 const bin = '/usr/libexec/agh-manager/AdGuardHome';
+
+// An unlinked directory's inode can be reassigned immediately. Create a
+// generation only when starting a new switch, never when validating a copy
+// or replaying a journal. RAM transfers exclude this disk-local identity.
+function generation(wd, create) {
+	let marker = wd + '/data/.agh-core-generation', s = lstat(marker);
+	if (!s && create) {
+		let id = readfile('/proc/sys/kernel/random/uuid', 40);
+		if (!id || length(id) != 37) exit(1);
+		let tmp = wd + '/data/.agh-new-' + trim(id);
+		let out = open(tmp, 'wx', 0600);
+		if (!out) exit(1);
+		if (out.write(id) != length(id) || !out.close() ||
+		    !chown(tmp, 853, 853) || lstat(marker) || !rename(tmp, marker)) {
+			unlink(tmp);
+			exit(1);
+		}
+		s = lstat(marker);
+	}
+	if (s?.type != 'file' || s.nlink != 1 || s.size != 37 || s.uid != 853 ||
+	    s.gid != 853 || (s.mode & 0777) != 0600) exit(1);
+	let id = readfile(marker, 40);
+	if (!id || !match(id, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\n$/)) exit(1);
+	return id;
+}
 
 // A mount ID is meaningful only on this boot. Across boots require the
 // filesystem identity, mount source/root, relative path and both inodes.
@@ -30,7 +55,7 @@ function anchor(wd, expected) {
 	let sep = index(mount, '-'), boot = trim(readfile('/proc/sys/kernel/random/boot_id', 64) || '');
 	if (sep < 6 || !mount[sep + 2] || !boot) exit(1);
 	let id = sha256(sprintf('%J', [wd, where, mount[3], mount[sep+1], mount[sep+2],
-		st.fsid, w.inode, d.inode]));
+		st.fsid, w.inode, d.inode, generation(wd, expected == null)]));
 	let live = id + ':' + boot + ':' + mount[0];
 	if (expected != null) {
 		let old = split(expected, ':');
@@ -43,7 +68,11 @@ function anchor(wd, expected) {
 // The existing tree validator also excludes hardlinks, symlinks and child
 // mounts. Bind the file list and empty directories as well as file contents.
 let count = 0, digest = '', bytes = 0, largest = 0;
-function scan(path, depth, block) {
+let growth = 0, created = 0, temporary = 0;
+function allocation(s, block) {
+	return s.type == 'directory' ? block : ((s.size + block - 1) / block) * block;
+}
+function scan(path, depth, block, backing, work) {
 	if (depth > 32) exit(1);
 	let files = lsdir(path);
 	if (files == null) exit(1);
@@ -53,14 +82,39 @@ function scan(path, depth, block) {
 		    (s.type != 'directory' && (s.type != 'file' || s.nlink != 1)))
 			exit(1);
 		if (block) {
-			let size = s.type == 'directory' ? block : ((s.size + block - 1) / block) * block;
+			let size = allocation(s, block);
 			bytes += size;
 			largest = max(largest, size);
+			if (work) {
+				let old = lstat(backing + '/' + name);
+				if (old && old.type != s.type) exit(1);
+				let disk = allocation(s, work.block);
+				let credit = old ? min(disk, allocation(old, work.block), old.blocks * 512) : 0;
+				growth += disk - credit;
+				if (!old) created++;
+				else if (s.type == 'file') temporary = max(temporary, credit);
+			}
+		}
+		else if (ARGV[0] == 'files') {
+			if (s.type == 'file') print(file, '\0');
 		}
 		else {
 			digest = sha256(digest + sprintf('%J', [file, s.type, s.uid, s.gid, s.mode]));
 		}
-		if (s.type == 'directory') scan(file, depth + 1, block);
+		if (s.type == 'directory') scan(file, depth + 1, block, work ? backing + '/' + name : null, work);
+	}
+	// A stopped checkpoint leaves independent disk files intact. They
+	// still occupy space in the persistent snapshot after write-back.
+	if (work && lstat(backing)) {
+		let extra = lsdir(backing);
+		if (extra == null) exit(1);
+		for (let name in extra) {
+			if (lstat(path + '/' + name)) continue;
+			let file = backing + '/' + name, s = lstat(file);
+			if (++count > 100000 || !s || (s.type != 'directory' && s.type != 'file')) exit(1);
+			bytes += allocation(s, block);
+			if (s.type == 'directory') scan(file, depth + 1, block);
+		}
 	}
 }
 
@@ -89,7 +143,12 @@ function reserve(v, size, files) {
 function space(source, wd, rollback) {
 	let dst = volume(base), work = volume(wd), executable = volume(bin);
 	let core = lstat(bin).size;
-	scan(source, 0, dst.block);
+	let backing = wd + '/data';
+	scan(source, 0, dst.block, backing, source != backing ? work : null);
+	// The checkpoint completes before capture. Its net growth survives
+	// across all following phases but its temporary file does not.
+	reserve(work, growth, created);
+	if (work.free < temporary || (work.inodes != null && work.inodes < 1)) exit(1);
 	reserve(dst, bytes + core + 8192 * 1024 + count * 128, count + 18);
 	reserve(executable, core, 1);
 	// On rollback the restored generation may be larger and on another disk.
@@ -109,6 +168,9 @@ case 'anchor':
 case 'membership':
 	scan('data', 0, 0);
 	print(sha256(digest), '\n');
+	break;
+case 'files':
+	scan('data', 0, 0);
 	break;
 case 'space':
 	space(ARGV[1], ARGV[2], ARGV[3] == 'rollback');

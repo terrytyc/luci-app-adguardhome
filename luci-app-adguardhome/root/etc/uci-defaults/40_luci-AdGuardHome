@@ -98,7 +98,15 @@ bounded_regular_file /etc/config/aghmanager && managed_config_is_valid || {
 }
 ram_state=/tmp/luci-app-adguardhome-memory/state
 checkpoint=/var/run/luci-app-adguardhome-yaml/ram-checkpoint
-if [ -e "$ram_state" ] || [ -L "$ram_state" ] ||
+if [ -e "${checkpoint%/*}/live-ram" ]; then
+	# The independent writer stayed live. Never promote its state to a
+	# stopped checkpoint, even if the subsequent live validation fails.
+	root_private_directory "${checkpoint%/*}" &&
+		root_private_file "${checkpoint%/*}/live-upgrade" 512 &&
+		root_private_file "${checkpoint%/*}/live-ram" &&
+		run_bounded 10 1 /etc/init.d/AdGuardHome check_work_dir "" handoff &&
+		cmp -s "${checkpoint%/*}/live-ram" "$ram_state" || exit 1
+elif [ -e "$ram_state" ] || [ -L "$ram_state" ] ||
    [ -e "$checkpoint" ] || [ -L "$checkpoint" ]; then
 	# Never interpret an active generation as a fresh installation, even
 	# when extraction proceeded after a failed pre-upgrade.

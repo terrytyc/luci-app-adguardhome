@@ -25,6 +25,11 @@ openssl pkey -in "$temporary/private.pem" -pubout \
 	-out "$temporary/keys/public-key.pem" 2>/dev/null
 export APK_SIGNING_KEY_B64
 APK_SIGNING_KEY_B64=$(base64 <"$temporary/private.pem" | tr -d '\n')
+if [[ -n ${5:-} ]]; then
+	export FULL_APK_DIR="$temporary/full"
+	mkdir "$FULL_APK_DIR"
+	cp "$5/"*-x86_64-full.apk "$FULL_APK_DIR/"
+fi
 sh "$repo/scripts/publish-feed.sh" "$apk" "$temporary/keys/public-key.pem" \
 	"v$version" "$packages" "$temporary/feed"
 unset APK_SIGNING_KEY_B64
@@ -69,4 +74,35 @@ if [[ -n ${3:-} ]]; then
 	unset APK_SIGNING_KEY_B64
 	AGH_OFFLINE_BUNDLE="$temporary/offline/adguardhome-manager-$version-linux-amd64-offline.tar.gz" \
 		AGH_SCENARIO=offline bash "$repo/scripts/tests/target-apk.integration.sh" "$runtime" "$packages"
+fi
+
+if [[ -n ${5:-} ]]; then
+	(cd "$FULL_APK_DIR" && sha256sum -c *.sha256)
+	AGH_SCENARIO=full-apk AGH_FULL_KEY="$temporary/keys/public-key.pem" \
+		bash "$repo/scripts/tests/target-apk.integration.sh" "$runtime" "$FULL_APK_DIR"
+	# Reproduce the tagged-source failure, migrate both world entries via
+	# the solver and verify the ordinary and firmware selections separately.
+	mkdir "$temporary/root" "$temporary/base"
+	tar -xzf "$runtime/rootfs.tar.gz" -C "$temporary/root"
+	tar -xzf "$temporary/offline/"*.tar.gz --strip-components=1 -C "$temporary/base"
+	manager=luci-app-adguardhome-manager
+	locale=luci-i18n-adguardhome-manager-zh-cn
+	solve() {
+		"$apk" --keys-dir "$temporary/keys" --network=no --root "$temporary/root" \
+			--arch x86_64 --repositories-file "$temporary/repositories" --no-scripts --sync=no "$@"
+	}
+	echo "$temporary/base/packages/packages.adb" >"$temporary/repositories"
+	solve add rsync curl flock gpgv2 ucode-mod-digest
+	echo "@terrytyc $temporary/feed/packages.adb" >"$temporary/repositories"
+	if solve --simulate add "$manager" >"$temporary/tagged" 2>&1; then exit 1; fi
+	grep -Fq 'masked in: @terrytyc' "$temporary/tagged"
+	solve add "$manager@terrytyc" "$locale@terrytyc"
+	echo "$temporary/feed/packages.adb" >"$temporary/repositories"
+	solve add --upgrade "$manager" "$locale"
+	for n in "$manager" "$locale"; do grep -Fxq "$n" "$temporary/root/etc/apk/world"; done
+	[[ ! -e $temporary/root/usr/share/luci-app-adguardhome/bootstrap.tar.gz ]]
+	echo "$temporary/firmware/packages.adb" >"$temporary/repositories"
+	solve add --upgrade "$manager" "$locale"
+	cmp "$runtime/core.tar.gz" "$temporary/root/usr/share/luci-app-adguardhome/bootstrap.tar.gz"
+	echo 'CHANNELS_OK untagged lightweight feed, migrated world, independent signed firmware bootstrap'
 fi

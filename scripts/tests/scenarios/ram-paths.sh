@@ -208,5 +208,26 @@ apply_luci_settings false
 [ "$(writer)" != "$fallback" ] && [ -s "$ram/state" ] && "$coordinator" install_check ||
 	fail 'RAM mode not retried after capacity recovered'
 check_dns 'RAM restored'
-"$coordinator" stop || fail 'Final RAM stop'
+# A CLI mode switch has already been committed when the transfer fails.
+# Leave the request intact, run only the retained generation and retry
+# the switch once the backing store accepts writes again.
+echo retained >"$live/late-write"
+chown 853:853 "$live/late-write"
+uci set aghmanager.luci.run_from_memory=0
+uci commit aghmanager
+mv /usr/bin/rsync /usr/bin/rsync.real
+printf '#!/bin/sh\nexit 1\n' >/usr/bin/rsync
+chmod 0755 /usr/bin/rsync
+rc=0
+"$coordinator" restart >/tmp/ram-switch.log 2>&1 || rc=$?
+mv /usr/bin/rsync.real /usr/bin/rsync
+[ "$rc" != 0 ] && [ -s "$ram/state" ] && [ ! -e "$disk/late-write" ] &&
+	[ "$(uci get aghmanager.luci.run_from_memory)" = 0 ] &&
+	grep -Fq 'write-back, pruning or sync failed' /tmp/ram-switch.log &&
+	"$coordinator" install_check || fail 'Late RAM failure did not restore the verified writer'
+check_dns 'failed CLI storage switch'
+"$coordinator" restart && "$coordinator" install_check && [ ! -e "$ram" ] &&
+	[ "$(cat "$disk/late-write")" = retained ] || fail 'Unable to retry the requested local mode'
+check_dns 'CLI switch retry'
+"$coordinator" stop || fail 'Final local stop'
 echo 'RAM_PATHS_OK hot=explicit,merge cold=local writeback=protected,recovered'

@@ -2131,7 +2131,7 @@ function probe_overview(config, redirect, running, started) {
 		let status = pipe.close();
 		pipe = null;
 		let fields = type(output) == 'string' ? match(output,
-			/^(writer=([1-9][0-9]*)\n)?(frontend=([1-9][0-9]*)( fresh| [46]:[0-9]+)?\n)?integration=(none|ready|pending|unknown)\nhttps=([01])\nhttp=([01])\n(querylog=paused\n)?$/) : null;
+			/^(writer=([1-9][0-9]*)\n)?(frontend=([1-9][0-9]*)( fresh| [46]:[0-9]+)?\n)?integration=(none|ready|pending|split|unknown)\nhttps=([01])\nhttp=([01])\n(querylog=paused\n)?$/) : null;
 		return status == 0 && fields
 			? { writer: fields[2], frontend: fields[4], backend: fields[5] ? trim(fields[5]) : '',
 				integration: fields[6], https: fields[7] == '1', http: fields[8] == '1', paused: !!fields[9] }
@@ -2232,7 +2232,8 @@ function overview_key(snapshot, generation, config, status, content) {
 		conn.disconnect();
 		if (!state?.dnsmasq?.instances)
 			return null;
-		push(paths, '/tmp/etc/passwall/acl/default/dnsmasq.d',
+		push(paths, '/etc/config/passwall', '/etc/config/passwall2',
+			'/tmp/etc/passwall/acl/default/dnsmasq.d',
 			'/tmp/etc/passwall2/acl/acl_default_dnsmasq.d');
 		for (let name in keys(state.dnsmasq.instances)) {
 			if (!match(name, /^[a-zA-Z0-9_]+$/))
@@ -2251,7 +2252,8 @@ function overview_key(snapshot, generation, config, status, content) {
 		// Small generated files may be rewritten in place within one
 		// timestamp tick. Compare their bytes without spawning a probe.
 		if (now && st?.type == 'file' &&
-		    (index(path, '/tmp/dnsmasq.') == 0 || index(path, '/var/etc/dnsmasq.conf.') == 0)) {
+		    (index(path, '/tmp/dnsmasq.') == 0 || index(path, '/var/etc/dnsmasq.conf.') == 0 ||
+		     path == '/tmp/etc/passwall/var' || path == '/tmp/etc/passwall2/var')) {
 			if (st.size <= 16384) {
 				let bytes = readfile(path, st.size + 1);
 				let digest = type(bytes) == 'string' && length(bytes) == st.size ? sha256(bytes) : null;
@@ -2360,7 +2362,10 @@ function overview_info(snapshot) {
 			if (probe && overview_generation(false) == generation) {
 				if (key && !probe.paused && probe.backend != 'fresh' && (probe.integration == 'ready' || probe.integration == 'none'))
 					result._poll = cached || { key, at: clock(true)[0], probe, config };
-				result.status.dns_integration = probe.integration;
+				result.status.dns_integration = probe.integration == 'split'
+					? (configuration.passwall_sync ? 'pending' : 'ready') : probe.integration;
+				if (configuration.passwall_sync && probe.integration == 'split')
+					result.status.passwall_pending = true;
 				if (probe.paused && result.status.running === true)
 					result.status.querylog_paused = true;
 				if (result.status.running === true)
@@ -2850,6 +2855,17 @@ function manager_record(path) {
 	if (!private_version_file(lstat(path))) return [];
 	return split(trim(readfile(path, 160) || ''), ' ');
 }
+function manager_worker(state) {
+	if (!match(state[0] || '', /^[1-9][0-9]*$/) || !match(state[5] || '', /^[0-9]+$/))
+		return false;
+	let proc = '/proc/' + state[0];
+	let fields = split(replace(readfile(proc + '/stat', 1024) || '', /^.*\) /, ''), ' ');
+	// stat field 22 is the process start tick. Observe the owner's lock
+	// without briefly acquiring it and racing the next scheduled check.
+	return fields[19] === state[5] &&
+		same_inode(stat(proc + '/fd/9'), lstat(MANAGER_RUN + '/worker.lock')) &&
+		!!match(readfile(proc + '/fdinfo/9', 1024) || '', /lock:\s+\d+: FLOCK\s+ADVISORY\s+WRITE /);
+}
 function core_state() {
 	let safe = root_private_directory(lstat(MANAGER_RUN));
 	let state = safe ? manager_record(MANAGER_RUN + '/state') : [];
@@ -2857,8 +2873,7 @@ function core_state() {
 	let stamp = version_key(), installed = '', previous = '';
 	let phase = state[2] || 'idle', action = state[1] || '', result = state[3] || '';
 	let token = match(state[4] || '', /^[0-9a-f]{32}$/) ? state[4] : '';
-	let busy = phase != 'idle' && !!match(state[0] || '', /^[1-9][0-9]*$/) &&
-		!!lstat('/proc/' + state[0]);
+	let busy = phase != 'idle' && manager_worker(state);
 	if (!busy && phase != 'idle') {
 		phase = 'idle';
 		result = 'interrupted';
@@ -2871,7 +2886,7 @@ function core_state() {
 	}
 	// The scheduled checker owns the shared status file while it holds
 	// the worker lock. A rejected click must never inherit its success.
-	if (!busy && rejected_core_job) {
+	if (!busy && rejected_core_job && rejected_core_job.generation === state[6]) {
 		action = rejected_core_job.action;
 		token = rejected_core_job.token;
 		result = 'busy';
@@ -2890,7 +2905,8 @@ function core_state() {
 	let backup = MANAGER_DIR + '/previous';
 	if (root_private_directory(lstat(MANAGER_DIR)) &&
 	    root_private_directory(lstat(backup)) && lstat(backup + '/core')?.type == 'file' &&
-	    private_version_file(lstat(backup + '/target')) && private_version_file(lstat(backup + '/membership')))
+	    private_version_file(lstat(backup + '/target')) && private_version_file(lstat(backup + '/membership')) &&
+	    lstat(backup + '/data/.agh-core-generation')?.type == 'file')
 		previous = managed_version(manager_record(backup + '/version')[0]);
 	let latest = check[1] == 'ok' ? managed_version(check[2]) : '';
 	let arch = stat('/lib/ld-musl-x86_64.so.1') ? 'amd64' : '';
@@ -2914,9 +2930,10 @@ function core_action(action, version) {
 	if (!token)
 		return { error: 'Unable to start the requested operation' };
 	try {
+		let generation = manager_record(MANAGER_RUN + '/state')[6];
 		let child = uloop.process('/bin/sh', [ MANAGER_COMMAND, action, version ],
 			{ PATH: '/usr/sbin:/usr/bin:/sbin:/bin', AGH_CORE_TOKEN: token }, function(code) {
-				if (code == 75) rejected_core_job = { action, token };
+				if (code == 75) rejected_core_job = { action, token, generation };
 				core_task = null;
 				version_cache = null;
 				overview_cache = null;

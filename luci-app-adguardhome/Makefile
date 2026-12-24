@@ -8,7 +8,7 @@ include $(ADGUARDHOME_SOURCE_DIR)scripts/private-files.mk
 
 PKG_NAME:=luci-app-adguardhome-manager
 LUCI_BASENAME:=adguardhome-manager
-PKG_VERSION:=4.0.1
+PKG_VERSION:=4.0.2
 # Keep this explicitly empty. luci.mk defaults an undefined revision to 1.
 PKG_RELEASE:=
 PKG_PO_VERSION:=$(PKG_VERSION)
@@ -212,6 +212,48 @@ begin_yaml_maintenance || {
 # APK continues after a failed preinst. Keep initialization blocked until
 # cleanup succeeds, including when an old coordinator cannot write back RAM.
 install_marker="$$yaml_job_runtime/install-incomplete"
+$(AdGuardHome/RunBounded)
+
+# A compatible manager replacement need not interrupt a healthy independent
+# writer. Capture the authenticated live generation before marking extraction
+# incomplete. Do not manufacture a stopped checkpoint for this path.
+live="$$yaml_job_runtime/live-upgrade"
+worker=/usr/share/luci-app-adguardhome/aghmanager
+runtime=/var/run/luci-app-adguardhome
+keep_writer=0
+rm -f "$$live" "$$yaml_job_runtime/live-ram" || exit 1
+if [ "$${PKG_UPGRADE:-0}" = 1 ] && [ -f /usr/share/luci-app-adguardhome/version ] &&
+   [ -f "$$worker" ] && [ ! -L "$$worker" ] &&
+   grep -Fxq -e 4.0.1 -e 4.0.2 /usr/share/luci-app-adguardhome/version &&
+   [ "$$(uci -q get aghmanager.config.enabled)" = 1 ] &&
+   [ ! -e /etc/luci-app-adguardhome-core/transaction ] &&
+   root_private_directory "$$runtime" && bounded_private_file "$$runtime/querylog-runtime" &&
+   [ -x /etc/init.d/AdGuardHome ] && [ ! -L /etc/init.d/AdGuardHome ] &&
+   [ "$$(apk info --who-owns --quiet /etc/init.d/AdGuardHome 2>/dev/null)" = luci-app-adguardhome-manager ] &&
+   { [ ! -e /tmp/luci-app-adguardhome-memory/state ] ||
+     run_bounded 10 1 /etc/init.d/AdGuardHome check_work_dir "" handoff; } &&
+   run_bounded 40 3 /etc/init.d/AdGuardHome install_check >/dev/null 2>&1 &&
+   IFS='|' read -r process rest <"$$runtime/querylog-runtime" &&
+   (umask 077; set -C; { printf '%s\n' "$$process" && LC_ALL=C ls -lni "$$worker" &&
+     sha256sum "$$worker"; } >"$$live"); then
+	keep_writer=1
+else
+	rm -f "$$live" || exit 1
+fi
+# An installed pre-commit hook cannot identify LuCI's /tmp/upload.apk.
+# This pre-upgrade script can. Complete the existing transaction receipt
+# only when both procd services are explicitly absent, never on a lookup
+# failure or while the independent writer is waiting for respawn.
+before="$$runtime/apk-core-before"
+if [ "$${PKG_UPGRADE:-0}:$$keep_writer" = 1:0 ] &&
+   [ ! -e "$$install_marker" ] && [ ! -e /etc/uci-defaults/40_luci-AdGuardHome ] &&
+   root_private_directory "$$runtime" && bounded_private_file "$$before" &&
+   ! grep -Eq '^(restore:|stopped:|incomplete)' "$$before" &&
+   [ "$$(uci -q get aghmanager.config.enabled)" = 1 ] &&
+   [ "$$(ubus -t 2 -S call service list '{"name":"AdGuardHome"}')" = '{}' ] &&
+   [ "$$(ubus -t 2 -S call service list '{"name":"aghmanager"}')" = '{}' ]; then
+	sed -i "1istopped:$$PPID" "$$before" || exit 1
+fi
 if [ -e "$$install_marker" ] || [ -L "$$install_marker" ]; then
 	root_private_empty_file "$$install_marker" || exit 1
 else
@@ -222,8 +264,6 @@ checkpoint="$$yaml_job_runtime/ram-checkpoint"
 rm -f "$$checkpoint" "$$yaml_job_runtime/ram-resume" "$$yaml_job_runtime/passwall-retired" || exit 1
 
 $(AdGuardHome/UciPendingGuard)
-
-$(AdGuardHome/RunBounded)
 
 # Never stop arbitrary processes by name. The separate firmware package
 # owns its own configuration, service and executable.
@@ -248,7 +288,7 @@ if [ -e /etc/init.d/AdGuardHome ] || [ -L /etc/init.d/AdGuardHome ]; then
 	}
 	# The installed coordinator owns DNS withdrawal, writer shutdown and the
 	# stopped RAM checkpoint. Never sweep remaining processes after failure.
-	run_bounded 180 5 env AGH_PLUGIN_UPGRADE=1 /etc/init.d/AdGuardHome stop || {
+	[ "$${keep_writer:-0}" = 1 ] || run_bounded 180 5 env AGH_PLUGIN_UPGRADE=1 /etc/init.d/AdGuardHome stop || {
 		echo "Unable to stop AdGuard Home. Check DNS and RAM recovery before retrying installation." >&2
 		exit 1
 	}
@@ -257,6 +297,10 @@ fi
 ram_state=/tmp/luci-app-adguardhome-memory/state
 [ ! -e "$$ram_state.retired" ] && [ ! -L "$$ram_state.retired" ] || exit 1
 if [ -e "$$ram_state" ] || [ -L "$$ram_state" ]; then
+	if [ "$$keep_writer" = 1 ]; then
+		checkpoint="$$yaml_job_runtime/live-ram"
+		root_private_file "$$ram_state" && (umask 077; set -C; cat "$$ram_state" >"$$checkpoint") || exit 1
+	fi
 	root_private_file "$$checkpoint" && root_private_file "$$ram_state" &&
 		cmp -s "$$checkpoint" "$$ram_state" || {
 		echo "AdGuard Home RAM write-back is incomplete; memory data was kept." >&2
@@ -295,7 +339,7 @@ fi
 # default_postinst enables init scripts only on first install. Recreate the
 # new coordinator's boot links after clearing the previous service on upgrade.
 /etc/init.d/AdGuardHome enable >/dev/null 2>&1 || exit 1
-rm -f "$$yaml_job_runtime/ram-resume" || exit 1
+rm -f "$$yaml_job_runtime/ram-resume" "$$yaml_job_runtime/live-upgrade" "$$yaml_job_runtime/live-ram" || exit 1
 
 rm -f /tmp/luci-indexcache.* || exit 1
 if [ -L /tmp/luci-modulecache ] || [ -f /tmp/luci-modulecache ]; then

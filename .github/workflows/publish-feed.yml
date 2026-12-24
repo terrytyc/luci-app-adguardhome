@@ -123,6 +123,8 @@ jobs:
         run: |
           gh run download "$TEST_RUN_ID" --repo "$GITHUB_REPOSITORY" \
             --name "offline-input-$TEST_ARTIFACT_ATTEMPT" --dir release/offline-input
+          gh run download "$TEST_RUN_ID" --repo "$GITHUB_REPOSITORY" \
+            --name "full-apk-$TEST_ARTIFACT_ATTEMPT" --dir release/full
 
       - name: Build and verify signed feed
         if: steps.releases.outputs.current != ''
@@ -141,7 +143,7 @@ jobs:
             -w /work \
             alpine:3.23@sha256:fd791d74b68913cbb027c6546007b3f0d3bc45125f797758156952bc2d6daf40 sh -ec '
               apk add --no-cache openssl=3.5.10-r0
-              sh scripts/publish-feed.sh /sbin/apk keys/public-key.pem \
+              FULL_APK_DIR=release/full sh scripts/publish-feed.sh /sbin/apk keys/public-key.pem \
                 "$CURRENT_TAG" release/current site/packages
               sh scripts/offline/build.sh /sbin/apk keys/public-key.pem \
                 site/packages release/offline-input release/bundle "${CURRENT_TAG#v}"
@@ -153,7 +155,13 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CURRENT_TAG: ${{ steps.releases.outputs.current }}
         run: |
-          gh release upload "$CURRENT_TAG" site/packages/*.apk release/bundle/* \
+          set -euo pipefail
+          rt="$RUNNER_TEMP/release-runtime"
+          bash scripts/prepare-test-runtime.sh "$rt"
+          sudo env AGH_SCENARIO=full-apk AGH_FULL_KEY="$PWD/keys/public-key.pem" \
+            bash scripts/tests/target-apk.integration.sh "$rt" "$PWD/release/full"
+          (cd release/full && sha256sum -c *.sha256)
+          gh release upload "$CURRENT_TAG" site/packages/*.apk release/bundle/* release/full/* \
             --repo "$GITHUB_REPOSITORY" --clobber
 
       - name: Configure GitHub Pages

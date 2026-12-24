@@ -22,46 +22,55 @@ LuCI 使用 JavaScript 和 ucode RPC。运行和更新受管核心无需安装�
 
 适用于使用 **APK 的 OpenWrt / ImmortalWrt 25.12 及以上固件**，要求 LuCI ≥ 23.05、fw4。不提供 IPK。
 
-两个插件包均为 noarch，依赖从固件软件源安装。4.0 的官方核心下载和运行验收范围为 **x86_64**。
+日常升级源只提供 noarch 轻量主包和独立中文包，系统依赖从固件软件源安装。4.0 的官方核心下载和运行验收范围为 **x86_64**。
 
 **从 3.x 切换** 请先停服回写并备份工作目录，再卸载旧插件和中文包。新包使用独立的 UCI，不迁移旧开关。填写原工作目录即可继续使用已有 YAML 和 data。安装器会停止和禁用现有系统 adguardhome 服务，保留其 APK 和文件。若当前 DNS 依赖该服务，请提前准备备用解析。
 
 通过 SSH 执行以下命令安装，已安装时会更新插件及翻译：
 
 ```sh
+set -e
 mkdir -p /etc/apk/keys /etc/apk/repositories.d
-wget -O /etc/apk/keys/terrytyc-adguardhome.pem \
-  https://terrytyc.github.io/luci-app-adguardhome/public-key.pem || exit 1
-feed='@terrytyc https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb'
-grep -qxF "$feed" /etc/apk/repositories.d/customfeeds.list 2>/dev/null || \
-  printf '%s\n' "$feed" >> /etc/apk/repositories.d/customfeeds.list
+key=$(mktemp)
+trap 'rm -f "$key"' EXIT
+wget -O "$key" https://terrytyc.github.io/luci-app-adguardhome/public-key.pem
+echo "c9ce1f37a110ad98e2e6f67a4a4a4c6473919286cddb0790d0c8692d2f43a525  $key" | sha256sum -c -
+cp "$key" /etc/apk/keys/terrytyc-adguardhome.pem
+feed='https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb'
+list=/etc/apk/repositories.d/customfeeds.list
+if grep -Fqx "@terrytyc $feed" "$list" 2>/dev/null; then
+    sed -i '\|^@terrytyc https://terrytyc\.github\.io/luci-app-adguardhome/packages/packages\.adb$|d' "$list"
+fi
+if ! grep -Fqx "$feed" /etc/apk/repositories.d/*.list 2>/dev/null; then
+    printf '%s\n' "$feed" >> "$list"
+fi
 apk update
-apk add --upgrade luci-app-adguardhome-manager@terrytyc luci-i18n-adguardhome-manager-zh-cn@terrytyc
+apk add --upgrade luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn
 ```
 打开 LuCI → **服务 → AdGuard Home → 核心管理**。如果固件没有预置受管核心，先检查版本并安装。然后在设置页选择工作目录和 DNS 集成模式，确认管理密码后勾选启用并保存应用。全新安装默认关闭。
 默认管理账号为 `admin / admin`，管理端口为 HTTP `3000`，DNS 端口为 `53335`，HTTPS 默认关闭。可在设置页修改 AdGuard Home 登录账号或密码。
-`@terrytyc` 指定使用本项目软件源，避免同名包被其他源替换。软件源和 APK 均有签名；导入上述公钥后，也可上传 Release 中的 APK 安装，无需 `--allow-untrusted`。保留配置升级固件时，请将 `/etc/apk/keys/terrytyc-adguardhome.pem` 加入 `/etc/sysupgrade.conf`，一并保留公钥。
+**LuCI 报 masked in: @terrytyc** 时，请按上面的步骤迁移旧配置。源地址前不再加标签，最后的 `apk add --upgrade` 同时解除主包和中文包的旧绑定。自定义源文件中的同一地址也只保留一条无标签记录。公钥和签名验证继续生效。保留配置升级固件时，请将 `/etc/apk/keys/terrytyc-adguardhome.pem` 加入 `/etc/sysupgrade.conf`。
 
 ### 带核心的单文件 APK
 
-[4.0.1 完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.1/luci-app-adguardhome-manager-4.0.1-r1-x86_64-full.apk) 供 **x86_64 首装** 使用。管理器、简体中文和 [AdGuard Home 官方 Linux amd64 v1.0.3](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) 在同一个包中。插件版本仍是 4.0.1，APK 修订号为 r1。该附件独立发布，日常软件源仍分发小型主包和中文包。
+[4.0.2 完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.2/luci-app-adguardhome-manager-4.0.2-r1-x86_64-full.apk) 供 **x86_64 首装** 使用。管理器、简体中文和 [AdGuard Home 官方 Linux amd64 v1.0.3](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) 在同一个包中。插件版本仍是 4.0.2，APK 修订号为 r1。固件打包使用独立的签名索引 `/firmware/packages.adb`，包含完整版及配套中文包。固件首次启动会在本机校验并释放核心。路由器只订阅上方普通源，后续升级保留受管核心。
 
-1. 在电脑上下载完整版及其 [.sha256 校验文件](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.1/luci-app-adguardhome-manager-4.0.1-r1-x86_64-full.apk.sha256)。将本项目[签名公钥](keys/public-key.pem)放到路由器的 `/etc/apk/keys/terrytyc-adguardhome.pem`。已配置本项目软件源的设备可复用原公钥。
+1. 在电脑上下载完整版及其 [.sha256 校验文件](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.2/luci-app-adguardhome-manager-4.0.2-r1-x86_64-full.apk.sha256)。将本项目[签名公钥](keys/public-key.pem)放到路由器的 `/etc/apk/keys/terrytyc-adguardhome.pem`。已配置本项目软件源的设备可复用原公钥。
 2. 在 LuCI 软件包管理器上传完整 APK。安装时不从 GitHub 下载核心。系统仍须已装依赖或能使用匹配的固件软件源，包含 rsync、flock、curl、gpgv2 和 ucode-mod-digest 等。完全断网且缺少依赖时请用下方离线套件。
 3. 在「服务 → AdGuard Home」核对已安装的核心，设置密码和 DNS 集成方式后启用。受管核心和 APK 内的首装归档分开保存，后者约占 12.3 MiB。重装会保留已验证的受管核心。日后通过「核心管理」在线检查或下载新版本仍需访问 GitHub。
 
-**后续更新**　直接上传文件可能把 APK world 锁定在这个文件的摘要。按上文配置好项目软件源后，运行以下命令改为按版本更新，并为将来的轻量主包安装独立中文包。最低版本约束可防止退回较低的 4.0.1 主包。
+**后续更新**　直接上传文件可能把 APK world 锁定在这个文件的摘要。按上文配置好项目软件源后，运行以下命令改为按版本更新，并为将来的轻量主包安装独立中文包。最低版本约束可防止退回较低的 4.0.2 主包。
 
 ```sh
-apk add --upgrade 'luci-app-adguardhome-manager@terrytyc>=4.0.1-r1' luci-i18n-adguardhome-manager-zh-cn@terrytyc
+apk add --upgrade 'luci-app-adguardhome-manager>=4.0.2-r1' luci-i18n-adguardhome-manager-zh-cn
 ```
 
 ### 含官方核心的离线首装
 
-从 [4.0.1 发布页](https://github.com/terrytyc/luci-app-adguardhome/releases/tag/v4.0.1) 下载 `adguardhome-manager-4.0.1-linux-amd64-offline.tar.gz` 和同名的 `.sha256` 校验文件。将两个文件放进路由器上的独立目录，在该目录执行以下命令。
+从 [4.0.2 发布页](https://github.com/terrytyc/luci-app-adguardhome/releases/tag/v4.0.2) 下载 `adguardhome-manager-4.0.2-linux-amd64-offline.tar.gz` 和同名的 `.sha256` 校验文件。将两个文件放进路由器上的独立目录，在该目录执行以下命令。
 
 ```sh
-file=adguardhome-manager-4.0.1-linux-amd64-offline.tar.gz
+file=adguardhome-manager-4.0.2-linux-amd64-offline.tar.gz
 sha256sum -c "$file.sha256" && tar -xzf "$file" && sh "${file%.tar.gz}/install.sh"
 ```
 
@@ -71,7 +80,7 @@ sha256sum -c "$file.sha256" && tar -xzf "$file" && sh "${file%.tar.gz}/install.s
 
 插件和中文包通过 APK 更新。核心管理页可检查最新稳定版、安装、升级及回滚。默认每天只检查版本，升级须逐次确认。下载包校验 SHA-256，解压后再验证官方二进制签名。切换运行中的核心会短暂停服。**手动回滚同时恢复相应版本的 YAML 和 data，之后的修改可能丢失。**
 
-从 4.0.1 开始，回滚需要验证原存储卷、工作目录和数据目录的身份。4.0.0 创建的旧快照缺少这些凭据，不能直接用于自动恢复或手动回滚。升级前请保留独立备份。详见[核心管理、数据边界及恢复步骤](docs/core-management-design.md)。
+4.0.2 在首次核心切换时为持久 data 目录创建代际标记，并在恢复前复查完整清单。更早的快照缺少这项凭据，无法直接回滚。升级前请先处理未结束的核心切换并单独备份。中断恢复时若需替换后续写入的文件，管理器会尝试保留到 `/etc/luci-app-adguardhome-core/rescued.*`，检查日志并核对内容后再手动整理。详见[核心管理、数据边界及恢复步骤](docs/core-management-design.md)。
 
 ## 🧭 DNS 集成模式
 
@@ -150,11 +159,11 @@ AdGuard Home 选“作为 dnsmasq 上游”，PassWall 或 PassWall2 保持直�
 - 默认每 **60 分钟**回写，可设为 1–10080 分钟；`0` 关闭定时回写。
 - “立即回写”只处理当前运行的 data，不应用页面中尚未保存的设置。
 - 命令行暂存的 UCI 修改不会改变当前回写目标。监控按已提交的设置和已核实的目录继续保护数据，手动回写、停服和关机也保留暂存内容。改动涉及 DNS 接管时，如无法安全恢复，插件会保留现场并报错。
-- 定时、手动和停止时使用 `rsync` 按内容回写。普通文件和数据库先写临时副本，成功后逐文件原子替换，需为临时文件预留空间。已验证的增长查询日志可原位写入增量。回写前检查权限和硬链接，要求对写入的文件执行 `fsync`。在线回写无法保证所有文件处于同一时点。
+- 定时、手动和停止时使用 `rsync` 按内容回写。普通文件、数据库和查询日志都先写入同一目录的临时文件，执行 `fsync` 后逐文件原子替换。空间预检按新增占用加上最大的单文件临时开销估算。回写前检查权限和硬链接。在线回写无法保证所有文件处于同一时点。
 - 定时回写会在监控进程内记住最多 32 对已校验的大文件，减少重复读取。仅对支持的本地文件系统中至少 1 MiB 的普通 `.txt`、`.json` 和 `.json.1` 文件生效。两端的文件身份、大小、权限和时间均稳定时才复用校验结果。数据库、近期改动、时间异常、回写失败或监控重启后按内容重新校验。手动和停服回写始终重新校验，不在磁盘上保存缓存。
 - 定时和手动回写不重启核心或 DNS 服务。除下述空间保护外，在线回写保留持久 data 中的额外文件。正常停止时，插件等核心退出后回写，成功后再清理失效副本和临时工作目录。回写失败时保留现场以便重试。
-- 服务仍启用且内存模式、工作目录和目录身份不变时，重启、强制应用和兼容的主包升级可复用 RAM 副本。核心仍需停止并回写，期间 DNS 可能短暂中断。复用可避免清空 RAM 再从磁盘装载。
-- 内存模式下，通过设置页停用服务、切换存储模式或强制应用，以及执行插件的 `restart` 时，如果预判持久盘只读、可用空间不足或文件节点不足，会在撤回 DNS 前拒绝操作。普通保存和只改 DNS 接入方式且能复用核心时跳过预判。稀疏文件、并发写入和停机时新增的数据仍可能令最终回写失败。
+- 从 4.0.1 升级管理器时，若核心、运行配置、工作目录和存储状态均通过校验，插件会保留运行中的核心和 DNS，仅刷新监控与管理逻辑。若需要冷启动、强制应用或更换核心，停服回写期间仍可能短暂中断解析。
+- 内存模式切换到本地或执行需停服的重启前，先检查持久盘、空间和文件节点。若命令行切换时预检通过后写回失败，插件会尝试从原 RAM 工作目录恢复服务，保留已提交的本地模式请求。排除故障后再执行 `/etc/init.d/AdGuardHome restart`。
 - 如果设置页报告回写失败并已恢复原服务，请释放持久盘空间，检查日志并完成一次手动回写。回写成功前请保持设备通电。命令行明确执行 `stop`、关机和升级仍会尝试停服后的最后一次回写。
 - 启动时的容量估算、复制和回写均排除 `data/filters/.<数字规则 ID>.txt<数字随机后缀>` 下载临时文件，保留其他隐藏文件和目录。停服时，只有能确认 YAML 未引用且同名正式文件不存在的 `filters/<数字 ID>.txt.old` 才可省去传输。回写成功后重新核实，再清理这些旧规则及下载副本。配置不可读或引用不明确时保留旧规则。
 

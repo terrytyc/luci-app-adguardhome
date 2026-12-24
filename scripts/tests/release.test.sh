@@ -80,6 +80,11 @@ grep -Fq 'name: offline-input-${{ github.run_attempt }}' "$repo/.github/workflow
 	die 'offline inputs are missing'
 grep -Fq 'gh release upload "$CURRENT_TAG" site/packages/*.apk release/bundle/*' "$workflow" ||
 	die 'tested offline bundle and checksum are missing from the release'
+grep -Fq -- '--name "full-apk-$TEST_ARTIFACT_ATTEMPT" --dir release/full' "$workflow" &&
+	grep -Fq 'FULL_APK_DIR=release/full sh scripts/publish-feed.sh' "$workflow" &&
+	grep -Fq 'release/bundle/* release/full/*' "$workflow" &&
+	grep -Fq 'name: full-apk-${{ github.run_attempt }}' "$repo/.github/workflows/test.yml" ||
+	die 'signed bootstrap APK must come from the same passing test attempt'
 grep -Fq 'branches: [main]' "$repo/.github/workflows/test.yml" || die 'tests must run on main pushes'
 grep -Fq '  pull_request:' "$repo/.github/workflows/test.yml" || die 'tests must run on pull requests'
 ! grep -Eq '^ +tags:' "$repo/.github/workflows/test.yml" || die 'release tags must not duplicate commit tests'

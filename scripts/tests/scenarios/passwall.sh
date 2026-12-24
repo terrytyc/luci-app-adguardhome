@@ -350,12 +350,15 @@ if [ "$ram" = 1 ]; then
 		) &
 		locker=$!
 		while [ ! -f /tmp/pw.locked ]; do sleep 1; done
+		before_upgrade=$(core_pid)
 		apk --allow-untrusted --network=no --repositories-file /dev/null \
 			--repository /test/packages.adb --sync=no fix --reinstall "$package" >/tmp/combined.log 2>&1 ||
 			fail "Failed to reinstall $package with active PassWall"
 		wait "$locker"
 		rm /tmp/pw.locked
 		if grep -Eq 'exited with error|^ERROR:' /tmp/combined.log; then fail "$package hook failed"; fi
+		[ -n "$before_upgrade" ] && [ "$(core_pid)" = "$before_upgrade" ] ||
+			fail 'Compatible APK replacement interrupted the active resolver'
 		"$coordinator" install_check || fail "Health check after $package replacement"
 		if [ "$package" = luci-app-adguardhome-manager ]; then
 			cmp -s "$worker" /tmp/pw.installed || fail 'Worker was not replaced'
@@ -393,7 +396,43 @@ apply_luci_settings false
 [ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] && [ "$(core_pid)" = "$core" ] ||
 	fail 'DNS retry replaced a healthy writer'
 check_route retry "$direct"
+
+# An external splitter start can miss a valid saved default without an
+# outstanding AGH receipt. The UI must notice a warm cache change, and an
+# explicit operation must repair it without stopping the writer.
+receipt=/var/run/luci-app-adguardhome/$app-pending
+for event in network_ready reconcile apply; do
+	for n in 1 2 3; do [ -e "$receipt" ] || break; sleep 1; done
+	[ ! -e "$receipt" ] || fail 'Prior handoff still pending'
+	expect_overview ready
+	sed 's/127\.0\.0\.1#53335/127.0.0.3#53/g' "$pw/var" >/tmp/missed
+	cat /tmp/missed >"$pw/var"
+	echo "server=/direct.example.org/$isp" >/tmp/direct.conf
+	kill -HUP "$(cat /tmp/xray.pid)"
+	before=$(wc -l </tmp/pw.calls)
+	check_route "missed-$event" "$isp"
+	expect_overview pending
+	[ ! -e "$receipt" ] && [ "$(wc -l </tmp/pw.calls)" = "$before" ] ||
+		fail 'Read-only overview attempted to change direct DNS'
+	if [ "$event" = apply ]; then
+		apply_luci_settings false
+		[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] || fail 'Apply with stale direct DNS'
+	else
+		"$coordinator" "$event" || fail "$event with stale direct DNS"
+	fi
+	check_route "healed-$event" "$direct"
+	[ "$(core_pid)" = "$core" ] && [ "$(wc -l </tmp/pw.calls)" = $((before + 1)) ] ||
+		fail 'Stale direct DNS repair replaced the core or restarted the splitter twice'
+done
+
+# The active flag can appear before the endpoint in a rewritten cache.
+# Preserve a withdrawal until it is safe to determine the saved policy.
+cp "$pw/var" /tmp/complete
+sed -i '/^DIRECT_DNS=/d; /^LOCAL_DNS=/d' "$pw/var"
 "$coordinator" stop || fail 'Stop after DNS retry'
+sleep 2
+[ -s "$receipt" ] || fail 'Withdrawal was lost on a partial splitter cache'
+cp /tmp/complete "$pw/var"
 check_route retry-stop "$isp"
 
 # An opt-out leaves a running resolver on its native path even though AGH

@@ -116,11 +116,41 @@ cp -p "$main_package" "$i18n_package" "$stage_dir/"
 
 mkdir "$key_dir/trusted"
 cp "$public_key" "$key_dir/trusted/public-key.pem"
-for package_path in "$stage_dir"/*.apk; do
+sign_package() {
+	package_path=$1
 	"$apk_bin" adbsign --allow-untrusted --reset-signatures --sign-key "$private_key" "$package_path"
 	"$apk_bin" --keys-dir "$key_dir/trusted" verify "$package_path" >/dev/null ||
 		die "signed APK failed signature verification: ${package_path##*/}"
+}
+for package_path in "$stage_dir"/*.apk; do
+	sign_package "$package_path"
 done
+
+# The bootstrap APK has the same package name but a different payload.
+# Never place it in the lightweight upgrade index.
+if [ -n "${FULL_APK_DIR:-}" ]; then
+	full=luci-app-adguardhome-manager-$current_version-r1-x86_64-full.apk
+	set -- "$FULL_APK_DIR"/*
+	[ "$#" -eq 1 ] && [ "$1" = "$FULL_APK_DIR/$full" ] &&
+		[ -f "$1" ] && [ ! -L "$1" ] || die 'unexpected full APK input'
+	"$apk_bin" adbdump --format yaml "$1" >"$key_dir/full.yaml"
+	grep -Fxq "  name: luci-app-adguardhome-manager" "$key_dir/full.yaml" &&
+		grep -Fxq "  version: $current_version-r1" "$key_dir/full.yaml" &&
+		grep -Fxq "  arch: x86_64" "$key_dir/full.yaml" || die 'wrong bootstrap APK metadata'
+	sign_package "$1"
+	(cd "$FULL_APK_DIR" && sha256sum "$full" >"$full.sha256")
+
+	# The firmware builder checks the exact APK identities against this
+	# separate signed index. Routers only subscribe to /packages/.
+	bootstrap=$output_parent/firmware
+	mkdir "$bootstrap"
+	cp "$1" "$bootstrap/luci-app-adguardhome-manager-$current_version-r1.apk"
+	cp "$stage_dir/${i18n_package##*/}" "$bootstrap/"
+	"$apk_bin" --keys-dir "$key_dir/trusted" mkndx --sign-key "$private_key" \
+		--output "$bootstrap/packages.adb" "$bootstrap"/*.apk
+	"$apk_bin" --keys-dir "$key_dir/trusted" verify "$bootstrap/packages.adb" "$bootstrap"/*.apk
+	chmod 0644 "$bootstrap"/*.apk "$bootstrap/packages.adb"
+fi
 
 "$apk_bin" --keys-dir "$key_dir/trusted" mkndx --sign-key "$private_key" \
 	--output "$stage_dir/packages.adb" \

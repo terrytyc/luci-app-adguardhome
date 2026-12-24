@@ -227,6 +227,19 @@ assert_events ''
 apk_commit post-commit
 assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 
+# Pending core recovery permits only a provably unrelated APK transaction.
+(
+	reset_events
+	apk_commit pre-commit
+	APK_SWITCH_BUSY=1 apk_commit post-commit
+	assert_events ''
+	[ ! -e "$snapshot" ]
+	if APK_SWITCH_BUSY=1 apk_commit post-commit; then exit 1; fi
+	apk_commit pre-commit
+	replace_file "$OFFICIAL_SERVICE"
+	if APK_SWITCH_BUSY=1 apk_commit post-commit; then exit 1; fi
+	assert_events ''
+)
 # Autostart repair is still mandatory for unchanged packages and a healthy
 # core. A failed disable must not be hidden by the no-restart fast path.
 for TEST_ENABLED in 0 1; do
@@ -456,6 +469,10 @@ assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 		(start; exit 2)
 		assert_events "$(printf 'official:disable\nlocked:prepare_wrapper_locked\nprepare')"
 		action=install_check apk_preserve_manual_stop
+		rm "$YAML_JOB_RUNTIME_DIR/removing"
+		action=install_check apk_preserve_manual_stop
+		if apk_preserve_manual_stop; then exit 1; fi
+		: >"$YAML_JOB_RUNTIME_DIR/removing"
 		for op in boot restart reload network_ready; do
 			if action="$op" apk_preserve_manual_stop; then exit 1; fi
 		done

@@ -63,6 +63,25 @@ op install ok 1.0.1
 [ -s "$base/active" ] || fail 'Identical verified file was not adopted'
 echo 'ok - empty install, duplicate, untrusted and stale release handling'
 
+# The workdir and snapshot share a small disk. A snapshot by itself fits,
+# but the preceding RAM checkpoint would consume the space it needs.
+anchor=/usr/share/luci-app-adguardhome/core-snapshot.uc
+mkdir /test/volume /test/ram
+size=$(wc -c <"$bin")
+mount -t tmpfs -o "size=$((size + 20 * 1048576))" tmpfs /test/volume
+mkdir -p /test/volume/snapshot /test/volume/work/data
+mount -o bind /test/volume/snapshot "$base"
+for i in 1 2 3 4 5 6 7 8; do
+	dd if=/dev/zero of="/test/ram/$i" bs=1 seek=1048575 count=1 2>/dev/null
+done
+if ucode "$anchor" space /test/ram /test/volume/work install; then
+	fail 'Checkpoint and snapshot both spent the same free space'
+fi
+ucode "$anchor" space /test/ram /etc/AdGuardHome install ||
+	fail 'Separate checkpoint and snapshot volumes were combined'
+umount "$base"
+umount /test/volume
+
 # A staged release may pass its empty smoke test but reject this user's YAML.
 # Validate the candidate as the service account without enabling it.
 cat >/test/release-1.0.4 <<'BROKEN'
@@ -128,18 +147,28 @@ echo initial >"$live"
 chown 853:853 "$live"
 original=$(writer)
 exec 173<"$work/data"
+# An incomplete switch must not turn an unrelated APK transaction into
+# an error or allow it to start, stop or recover the managed core.
+[ ! -e "$base/transaction" ] || fail 'Unexpected pending transaction'
+echo 'pending' >"$base/transaction"
 require_success luci-i18n-adguardhome-manager-zh-cn
+[ "$(cat "$base/transaction")" = pending ] || fail 'Locale consumed a core transaction'
+rm "$base/transaction"
 [ "$original" = "$(writer)" ] && [ ! -e "$disk" ] ||
 	fail 'Locale-only transaction stopped or checkpointed RAM'
 require_success luci-app-adguardhome-manager
 cp /test/staged-release "$release"
 check_running plugin
-logread | grep -F 'Verified stopped RAM checkpoint from package upgrade' >/dev/null ||
-	fail 'Unchanged stopped checkpoint was copied twice'
-[ /proc/self/fd/173 -ef "$work/data" ] && [ "$(cat "$disk")" = initial ] ||
-	fail 'Plugin-only reinstall lost the RAM handoff'
+logread | grep -F 'Preserved the verified running core and DNS during manager upgrade' >/dev/null ||
+	fail 'Compatible upgrade did not preserve the live writer'
+[ /proc/self/fd/173 -ef "$work/data" ] && [ "$original" = "$(writer)" ] &&
+	[ "$(cat "$live")" = initial ] && [ ! -e "$disk" ] ||
+	fail 'Plugin-only reinstall stopped or checkpointed the RAM writer'
 exec 173<&-
-echo 'ok - locale preserved the writer and main package reused the RAM directory'
+echo 'ok - locale and main package preserved the live RAM writer without disk copy'
+apply_luci_settings false
+[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] && [ "$original" = "$(writer)" ] ||
+	fail 'Plugin-only reinstall invalidated the startup fingerprint'
 
 echo before >"$live"
 echo error >/test/tag
@@ -156,20 +185,37 @@ op install ok 1.0.3
 [ "$(cat "$base/previous/data/upgrade-sentinel")" = before ] || fail 'Stale snapshot'
 # 1.0.3 may normalize YAML once on first load.
 cp -p "$base/previous/data/upgrade-sentinel" /test/clean
+cp -p "$base/previous/sums" /test/sums
 printf corrupt >"$base/previous/data/upgrade-sentinel"
 op rollback stale 1.0.1
+head -n 7 /test/sums >"$base/previous/sums"
+op rollback stale 1.0.1
 cp -p /test/clean "$base/previous/data/upgrade-sentinel"
+cat /test/sums /test/sums >"$base/previous/sums"
+op rollback stale 1.0.1
+cp -p /test/sums "$base/previous/sums"
 echo unrelated >"$base/previous/data/extra"
 op rollback stale 1.0.1
 rm "$base/previous/data/extra"
 # The original writer has started, but completion of its manager was lost.
 # Reconcile the healthy RAM writer in place, even before the snapshot rename.
 cmd=/usr/share/luci-app-adguardhome/core-manager.sh
-anchor=/usr/share/luci-app-adguardhome/core-snapshot.uc
 wd=/etc/AdGuardHome
 tx=$(cat /proc/sys/kernel/random/uuid)
 live_id=$(cat "$base/previous/target")
 fingerprint=${live_id%%:*}
+[ ! -e "$work/data/.agh-core-generation" ] || fail 'RAM reused the persistent storage marker'
+marker="$wd/data/.agh-core-generation"
+mv "$marker" /test/marker
+if ucode "$anchor" anchor "$wd" "$live_id" >/dev/null || [ -e "$marker" ]; then
+	fail 'Accepted a missing marker or recreated it on verification'
+fi
+(umask 077; cat /proc/sys/kernel/random/uuid >"$marker")
+chown 853:853 "$marker"
+if ucode "$anchor" anchor "$wd" "$live_id" >/dev/null; then
+	fail 'An unchanged inode with a different storage generation was accepted'
+fi
+mv /test/marker "$marker"
 ucode "$anchor" anchor "$wd" "$fingerprint:prior-boot:1" >/dev/null ||
 	fail 'Stable volume did not survive a simulated boot'
 if ucode "$anchor" anchor "$wd" "different:prior-boot:1" >/dev/null; then
@@ -237,8 +283,11 @@ mv /test/original "$wd"
 # not prevent recovery. Leave unrelated files alone.
 rm "$yaml"
 (umask 077; echo partial >"$wd/.agh-restore.$tx")
+echo later >"$wd/data/after-interruption"
 "$coordinator" start && "$coordinator" install_check && [ ! -e "$base/transaction" ] &&
 	[ -d "$base/previous" ] && [ ! -e "$base/retired" ] && [ -s "$yaml" ] &&
 	[ ! -e "$wd/.agh-restore.$tx" ] && [ "$(cat "$disk")" = second ] ||
 	fail 'Cold recovery of interrupted switch'
+grep -qx later "$base"/rescued.*/data/after-interruption ||
+	fail 'Recovery discarded data written after the interrupted switch'
 echo 'CORE_PACKAGE_OK initial=verified modes=local,ram rollback=manual,failed,interrupted locale=unchanged'

@@ -64,6 +64,7 @@ run_bounded() {
 	shift 3
 	if [ "$operation" = AGHMemorySave ]; then
 		case " $* " in *" --fsync "*) ;; *) return 1 ;; esac
+		case " $* " in *" --inplace "*|*" --append"*) return 1 ;; esac
 		printf '%s\n' "$@" >"$temporary/last-rsync"
 		if grep -Fqx -- '--exclude-from=-' "$temporary/last-rsync"; then
 			cat >"$temporary/excludes"
@@ -76,10 +77,6 @@ run_bounded() {
 		[ "${FAIL_TRANSFER:-0}" != 1 ] || return 1
 		[ "$executable" = /usr/bin/rsync ] || return 1
 		LC_ALL=C "$executable" --stats "$@" <"$temporary/excludes" >"$temporary/stats"
-	elif [ "$operation" = AGHLogDelta ]; then
-		case " $* " in *" --ignore-times --inplace --no-whole-file --fsync "*) ;; *) return 1 ;; esac
-		[ "${FAIL_DELTA:-0}" != 1 ] || return 1
-		LC_ALL=C "$executable" --stats "$@" >"$temporary/stats"
 	elif [ "$executable" = /bin/sh ]; then
 		busybox ash "$@"
 	else
@@ -338,18 +335,19 @@ cmp "$source/other/querylog.json.1" "$target/other/querylog.json.1"
 	# An append with a changed prefix must repair both. Even if the file
 	# shrinks back to its original length the delta may not skip it.
 	eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" querylog_before_writeback)"
-	querylog_guard() { [ "$1" = save ] && echo 'nested dir delta0'; }
+	querylog_guard() { [ "$1" = save ]; }
 	name='nested dir/querylog.json'
 	dd if=/dev/urandom of="$source/$name" bs=65536 count=32 2>/dev/null
 	cp -p "$source/$name" "$target/$name"
 	printf 'changed' | dd of="$source/$name" conv=notrunc 2>/dev/null
 	printf 'append' >>"$source/$name"
-	FAIL_DELTA=1
+	before="$(sha256sum "$target/$name")"
+	FAIL_TRANSFER=1
 	if memory_copy_live_data_locked; then exit 1; fi
-	! cmp -s "$source/$name" "$target/$name"
-	FAIL_DELTA=0
+	[ "$(sha256sum "$target/$name")" = "$before" ]
+	FAIL_TRANSFER=0
 	memory_copy_live_data_locked
-	grep -Fqx -- "--exclude=/$name" "$temporary/last-rsync"
+	! grep -Fqx -- "--exclude=/$name" "$temporary/last-rsync"
 	cmp "$source/$name" "$target/$name"
 	[ "$(stat_value 'Literal data')" -lt 65536 ]
 	printf 'another' | dd of="$source/$name" conv=notrunc 2>/dev/null

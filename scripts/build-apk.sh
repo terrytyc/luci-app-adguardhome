@@ -83,7 +83,7 @@ source_name=$package_name-$package_version.tar.gz
 # Only the separate x86_64 first-install artifact carries the official archive.
 # Derive its pin from the same revision as the runtime and integration tests.
 if [[ -n ${FULL_CORE_ARCHIVE:-} ]]; then
-	[[ $package_version == 4.0.1 ]] || die 'review the core pin and revision before building another full APK'
+	[[ $package_version == 4.0.2 ]] || die 'review the core pin and revision before building another full APK'
 	archive_sha=$(git -C "$REPO" show "$source_commit:scripts/prepare-test-runtime.sh" |
 		awk '$1=="fetch" && $2=="core.tar.gz"{print $3}')
 	[[ $archive_sha =~ ^[0-9a-f]{64}$ ]] || die 'ambiguous core archive pin'

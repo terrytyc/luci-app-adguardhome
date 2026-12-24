@@ -86,11 +86,24 @@ jobs:
           sudo env AGH_SCENARIO=profile AGH_PROFILE_DNS=1 bash scripts/tests/target-apk.integration.sh \
             "$RUNNER_TEMP/luci-full-runtime" "$RUNNER_TEMP/real-apks"
 
-      - name: Test standalone APK and feed signatures
+      - name: Build x86_64 bootstrap APK and test both signed channels
         run: |
+          set -euo pipefail
+          rt="$RUNNER_TEMP/luci-full-runtime"
+          out="$RUNNER_TEMP/full-apk"
+          SDK="$RUNNER_TEMP/openwrt-sdk" FULL_CORE_ARCHIVE="$rt/core.tar.gz" \
+            TMPDIR="$RUNNER_TEMP" OUTPUT_DIR="$out" NO_DEPS=1 JOBS=2 bash scripts/build-apk.sh
           sudo bash scripts/tests/package-signing.integration.sh \
-            "$RUNNER_TEMP/luci-full-runtime/apk/sbin/apk.static" "$RUNNER_TEMP/real-apks" \
-            "$RUNNER_TEMP/luci-full-runtime" "$RUNNER_TEMP/offline-input"
+            "$rt/apk/sbin/apk.static" "$RUNNER_TEMP/real-apks" "$rt" "$RUNNER_TEMP/offline-input" "$out"
+
+      - name: Upload tested full APK separately from the lightweight feed
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: full-apk-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/full-apk/*-x86_64-full.apk
+          if-no-files-found: error
+          compression-level: 0
 
       - name: Upload offline inputs from the tested installation
         if: github.event_name == 'push'

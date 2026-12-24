@@ -178,6 +178,9 @@ function same(src, dst, depth) {
 			count++;
 		}
 		for (let name; (name = b.read()) != null; ) {
+			// The persistent core-switch generation is deliberately absent in RAM.
+			if (!depth && name == '.agh-core-generation')
+				continue;
 			if (name != '.' && name != '..' && --count < 0)
 				return false;
 		}

@@ -146,6 +146,21 @@ lock_core_start() {
 		[ ! -L /etc/luci-app-adguardhome-core/transaction ]
 }
 
+# Building an image skips live APK post-install hooks. Seed once on the
+# target, after uci-defaults and before taking the shared core start lock.
+# Never replace an existing receipt or interfere with transaction recovery.
+if [ "${action:-}" = boot ] &&
+   [ -f /usr/share/luci-app-adguardhome/bootstrap.tar.gz ] &&
+   [ ! -e /etc/luci-app-adguardhome-core/active ] &&
+   [ ! -L /etc/luci-app-adguardhome-core/active ] &&
+   [ ! -e /etc/luci-app-adguardhome-core/transaction ]; then
+	/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh seed \
+		/usr/share/luci-app-adguardhome/bootstrap.tar.gz || {
+		log_error "Bundled core initialization failed. Check free space and the core status before retrying."
+		exit 1
+	}
+fi
+
 case "${action:-}" in
 	start|boot|restart|reload|trace|stop|shutdown|network_ready|tls_refresh|tls_prepare|\
 	check_config|normalize_config|yaml_update|memory_prepare|memory_cleanup|memory_checkpoint)
@@ -153,7 +168,7 @@ case "${action:-}" in
 	apk_commit)
 		# An unrelated transaction cannot restart a worker during a switch.
 		# Its pre-commit hook still enforces the pending UCI check.
-		if [ "${1:-}" = post-commit ]; then lock_core_start || exit 1; fi ;;
+		if [ "${1:-}" = post-commit ]; then lock_core_start || APK_SWITCH_BUSY=1; fi ;;
 esac
 
 prepare_managed_config_snapshot_dir() {
@@ -1541,6 +1556,7 @@ memory_copy_data_to_runtime() {
 	run_bounded 120 2 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHMemoryCopy -x /usr/bin/rsync -- -rtp --sparse \
+		--exclude='/.agh-core-generation' \
 		--include='/filters/*/' \
 		--include='/filters/.*[!0-9]*.txt*' \
 		--include='/filters/.*.txt*[!0-9]*' \
@@ -1909,21 +1925,35 @@ memory_writeback_plan() {
 # A controlled upgrade can be deferred while a working resolver is still
 # online. Explicit stops and shutdowns still attempt a last write-back.
 memory_restart_space() {
-	local verdict revision
-	querylog_writer_current || return 0
+	local verdict revision candidate AGH_OLD_IDS=""
+	querylog_writer_current || official_running || return 0
 	case "${QUERYLOG_PROCESS_STATE:-}" in T|t|Z|X) return 0 ;; esac
 	# The integration lock cannot block a user committing directly via UCI.
 	# Revalidate even on a timeout, before the caller can write new settings.
 	revision="$(uci_config_revision "$OFFICIAL_CONFIG")" || return 1
+	# Forecast with the same exclusions as the stopped transfer. A current
+	# rule, a referenced ID or an ambiguous YAML keeps the backup chargeable.
+	if [ -d "$MEMORY_DATA_DIR/filters" ] && [ ! -L "$MEMORY_DATA_DIR/filters" ]; then
+		for candidate in "$MEMORY_DATA_DIR"/filters/[1-9]*.txt.old; do
+			[ -f "$candidate" ] && [ ! -e "${candidate%.old}" ] || continue
+			AGH_OLD_IDS="$(memory_collect_old_rules "$MEMORY_DATA_DIR" "$MEMORY_BACKING_WORK_DIR" plan)" || return 1
+			break
+		done
+	fi
+	export AGH_OLD_IDS
 	verdict="$(memory_writeback_plan "$MEMORY_DATA_DIR" "$MEMORY_BACKING_WORK_DIR/data" preview 2>/dev/null)" || {
-		[ "${1:-}" != upgrade ] || return 1
-		verdict=""
+		log_error "Cannot verify capacity for the stopped RAM copy; retry when storage is stable"
+		return 1
 	}
 	uci_revision_matches "$OFFICIAL_CONFIG" "$revision" || {
 		SETTINGS_CONFLICT=1
 		return 1
 	}
-	case "$verdict" in shortfall|readonly) querylog_writer_current || return 0 ;; *) return 0 ;; esac
+	case "$verdict" in
+		shortfall|readonly) querylog_writer_current || official_running || return 0 ;;
+		"") return 0 ;;
+		*) return 1 ;;
+	esac
 	if [ "$verdict" = readonly ]; then
 		memory_stop_error "persistent storage is read-only; RAM write-back is unavailable" || :
 		return 5
@@ -1938,7 +1968,6 @@ memory_copy_live_data_locked() (
 	local backing_fd=/proc/self/fd/9
 	local backing_device backing_inode core_pid="" require_live="${1:-1}"
 	local QUERYLOG_SKIP_RELATIVE="" QUERYLOG_SKIP_CURRENT=0 skip_dir plan phase=online
-	local QUERYLOG_DELTA=""
 	local verified="" unchanged=""
 	[ "$MEMORY_ACTIVE" = 1 ] || exit 2
 	[ -n "$MEMORY_BACKING_WORK_DIR" ] || exit 1
@@ -2040,20 +2069,16 @@ memory_copy_live_data_locked() (
 		[ "$QUERYLOG_SKIP_CURRENT" = 0 ] ||
 			set -- "$@" "--exclude=/${skip_dir}querylog.json"
 	fi
-	if [ -n "$QUERYLOG_DELTA" ]; then
-		[ -n "$core_pid" ] || exit 1
-		set -- "$@" "--exclude=/$QUERYLOG_DELTA"
-	fi
 	# Both the stopped rule list and the online verification list contain
 	# only validated names. Do not expand large manifests on the command line.
 	[ -z "$AGH_OLD_IDS$unchanged" ] || set -- "$@" --exclude-from=-
 	[ -z "$core_pid" ] || [ "$(official_pid)" = "$core_pid" ] || exit 1
-	# A failed transfer must leave the previous database intact. rsync's
-	# normal local transfer fsyncs a sibling temporary file before rename.
-	# Only the verified growing query log below uses an in-place delta.
+	# A growing log can be a new rotation with a different prefix. Use
+	# one block-delta pass and fsync a sibling before every replacement.
 	set -- /sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
 		-n AGHMemorySave -x /usr/bin/rsync -- \
 		-rtpc "$@" --sparse --no-whole-file --fsync --max-delete=0 \
+		--exclude='/.agh-core-generation' \
 		--include='/filters/*/' \
 		--include='/filters/.*[!0-9]*.txt*' \
 		--include='/filters/.*.txt*[!0-9]*' \
@@ -2066,19 +2091,6 @@ memory_copy_live_data_locked() (
 		printf '/%s\n' $unchanged | run_bounded 120 2 "$@" || exit 1
 	else
 		run_bounded 120 2 "$@" || exit 1
-	fi
-	if [ -n "$QUERYLOG_DELTA" ]; then
-		# Growth made a transfer mandatory. Force a block delta, preserving
-		# transfer checksums even if the log was rotated/replaced meanwhile.
-		# Do not use --append: the existing prefix might be different.
-		[ "$(official_pid)" = "$core_pid" ] &&
-			[ -f "$source/$QUERYLOG_DELTA" ] && [ ! -L "$source/$QUERYLOG_DELTA" ] &&
-			[ -f "$target/$QUERYLOG_DELTA" ] && [ ! -L "$target/$QUERYLOG_DELTA" ] || exit 1
-		run_bounded 120 2 \
-			/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
-			-n AGHLogDelta -x /usr/bin/rsync -- \
-			-tp --sparse --ignore-times --inplace --no-whole-file --fsync --max-delete=0 \
-			-- "$source/$QUERYLOG_DELTA" "$target/$QUERYLOG_DELTA" || exit 1
 	fi
 	run_bounded 5 1 \
 		/sbin/start-stop-daemon -S -c "${ADGUARD_UID}:${ADGUARD_GID}" \
@@ -2129,6 +2141,7 @@ memory_quarantine_stopped_conflicts_locked() (
 			for source_path do
 				relative="${source_path#"$source"/}"
 				[ "$relative" != "$source_path" ] || exit 1
+				case "$relative" in .agh-core-generation|.agh-core-generation/*) continue ;; esac
 				target_path="$target/$relative"
 				[ -e "$target_path" ] || continue
 				if [ -f "$source_path" ]; then
@@ -2341,6 +2354,7 @@ memory_prune_stopped_data_locked() (
 				[ "$relative" != "$path" ] || exit 1
 				discard=0
 				case "$relative" in
+					.agh-core-generation|.agh-core-generation/*) continue ;;
 					filters/.[0-9]*.txt[0-9]*)
 						name="${relative#filters/.}"
 						id="${name%%.txt*}"; suffix="${name#*.txt}"
@@ -4305,6 +4319,16 @@ restart_shared_dnsmasq() (
 		UCI_CONFIG_DIR="$uci_private_dir" /etc/init.d/dnsmasq restart >/dev/null 2>&1
 )
 
+# An external PassWall start may miss the saved upstream. Check only on
+# explicit reconciliation, Apply, interface readiness or a cold UI probe,
+# never on periodic monitor ticks. The worker verifies the saved master
+# switch and automatic policy and does not restart anything in probe mode.
+passwall_mismatch() {
+	[ "${passwall_sync:-1}" = 1 ] && [ -n "$1" ] &&
+		{ [ -s /tmp/etc/passwall/var ] || [ -s /tmp/etc/passwall2/var ]; } &&
+		/bin/sh /usr/share/luci-app-adguardhome/passwall.sh "" "$1" probe
+}
+
 # Coalesce withdrawal and reapplication under one lock. Check the cached
 # endpoint even after a same-port restart to heal previously missed updates.
 queue_passwall() {
@@ -5473,7 +5497,9 @@ apk_preserve_manual_stop() {
 	[ "${APK_SCRIPT:-}:${PKG_UPGRADE:-}:${pkgname:-}" = post-upgrade:1:luci-app-adguardhome-manager ] || return 1
 	case "${action:-}" in start|install_check) ;; *) return 1 ;; esac
 	snapshot="$NORMALIZER_RUNTIME_DIR/apk-core-before"
-	[ -f "$YAML_JOB_RUNTIME_DIR/removing" ] || return 1
+	# Bundled-core verification also runs after the maintenance gate was
+	# released. It still needs the same post-upgrade and APK parent proof.
+	[ "$action" = install_check ] || [ -f "$YAML_JOB_RUNTIME_DIR/removing" ] || return 1
 	[ -f "$snapshot" ] && root_private_directory "$NORMALIZER_RUNTIME_DIR" &&
 		bounded_private_file "$snapshot" && IFS= read -r resume <"$snapshot" || return 1
 	case "$resume" in stopped:*) ;; *) return 1 ;; esac
@@ -5571,6 +5597,9 @@ overview_status() {
 			0) [ "$redirect_mode" = none ] && integration=none || integration=ready ;;
 			1) integration=pending ;;
 		esac
+		if [ "$integration:$redirect_mode" = ready:dnsmasq-upstream ] && passwall_mismatch "$dns_port"; then
+			integration=split
+		fi
 	fi
 	[ "$https_port" = 0 ] || ! web_listening "$https_port" || https=1
 	[ "$http_port" = 0 ] || ! web_listening "$http_port" || http=1
@@ -7385,14 +7414,6 @@ querylog_before_writeback() {
 		*) case "/$QUERYLOG_SKIP_RELATIVE/" in *//*|*/./*|*/../*) return 1 ;; esac ;;
 	esac
 	case "$count" in
-		delta0|delta1)
-			QUERYLOG_DELTA="$QUERYLOG_SKIP_RELATIVE/querylog.json"
-			[ "$QUERYLOG_SKIP_RELATIVE" != . ] || QUERYLOG_DELTA=querylog.json
-			if [ "$count" = delta0 ]; then
-				QUERYLOG_SKIP_RELATIVE=""
-				return 0
-			fi
-			;;
 		1) ;;
 		2) QUERYLOG_SKIP_CURRENT=1 ;;
 		3) QUERYLOG_SKIP_CURRENT=2 ;;
@@ -7730,7 +7751,8 @@ settings_update_locked() {
 	   sync_monitor_instance; then
 		# Re-enabling automatic refresh must also check an already healthy
 		# dnsmasq endpoint. A preference change never invalidates the core.
-		if [ "$old_sync:${passwall_sync:-1}:$redirect_mode" = 0:1:dnsmasq-upstream ]; then
+		if [ "${passwall_sync:-1}:$redirect_mode" = 1:dnsmasq-upstream ] &&
+		   { [ "$old_sync" = 0 ] || passwall_mismatch "$dns_port"; }; then
 			PW_DNS_NEW="$dns_port"
 		fi
 		SETTINGS_CORE_RESTARTED=0
@@ -7900,8 +7922,52 @@ official_unregistered() {
 		[ "$listing" = '{}' ]
 }
 
+# The package manager replaces the supervisor script, never the independent
+# executable. Reuse the live process only in this post-upgrade, with the same
+# writer, startup inputs, verified query-log binding and matching service code.
+apk_reuse_live_writer() {
+	local proof="$YAML_JOB_RUNTIME_DIR/live-upgrade" pid identity previous checksum
+	local record="$NORMALIZER_RUNTIME_DIR/querylog-runtime" signature yaml before after
+	local QUERYLOG_PROCESS QUERYLOG_START_PATH OFFICIAL_SOCKET_SNAPSHOT_READY=0
+	local applied="$NORMALIZER_RUNTIME_DIR/applied-runtime" baseline=""
+	[ "${APK_SCRIPT:-}:${PKG_UPGRADE:-}:${pkgname:-}:${action:-}" = post-upgrade:1:luci-app-adguardhome-manager:start ] &&
+		[ "$service_enabled" = 1 ] && [ "$memory_requested" = "$MEMORY_ACTIVE" ] &&
+		root_private_directory "$YAML_JOB_RUNTIME_DIR" &&
+		root_private_file "$YAML_JOB_RUNTIME_DIR/removing" 0 && root_private_file "$proof" 512 &&
+		root_private_directory "$NORMALIZER_RUNTIME_DIR" && bounded_private_file "$record" || return 1
+	{ IFS= read -r identity && IFS= read -r previous && IFS= read -r checksum; } <"$proof" || return 1
+	[ "$(sha256sum "$OFFICIAL_SERVICE")" = "$checksum" ] &&
+		{ IFS='|' read -r pid signature && IFS='|' read -r yaml before; } <"$record" &&
+		[ "$pid" = "$identity" ] && querylog_writer_current &&
+		validate_work_dir_mount_dependency "$persistent_work_dir" &&
+		load_runtime_dns_port && official_socket_snapshot &&
+		[ "${OFFICIAL_SOCKET_PIDS# }" = "${pid%%:*}" ] &&
+		OFFICIAL_SOCKET_SNAPSHOT_READY=1 integration_status_locked "$dns_port" "$redirect_mode" || return 1
+	# An old core may have canonicalized its configuration. Its log record
+	# still authenticates the post-start bytes, but must not authorize a new
+	# Apply baseline where none was previously established.
+	[ -n "$before" ] && [ "$(core_runtime_fingerprint previous-worker "$previous")" = "$before" ] &&
+		after="$(core_runtime_fingerprint)" &&
+		[ "$(core_runtime_fingerprint previous-worker "$previous")" = "$before" ] || return 1
+	identity="$(core_runtime_identity)" || return 1
+	QUERYLOG_START_PATH="${signature##*|}"
+	querylog_bind_runtime "$after" && querylog_process_identity "${pid%%:*}" &&
+		[ "$pid" = "$QUERYLOG_PROCESS" ] && [ "$(core_runtime_identity)" = "$identity" ] || return 1
+	if root_private_file "$applied" 128 && IFS= read -r baseline <"$applied" &&
+	   [ "$baseline" = "$identity $before" ]; then
+		remember_core_runtime "$after" || log_error "Unable to refresh the live writer baseline"
+	fi
+	# An older manager may already have missed an automatic endpoint change.
+	# Only queue the mismatched branch, after releasing the service lock.
+	if [ "$redirect_mode" = dnsmasq-upstream ] && passwall_mismatch "$dns_port"; then
+		PW_DNS_NEW="$dns_port"
+	fi
+	log_error "Preserved the verified running core and DNS during manager upgrade"
+	return 0
+}
+
 orchestrate_core_locked() {
-	local runtime_fingerprint="" validation=full
+	local runtime_fingerprint="" validation=full ram_origin="" ram_settings
 	# Force Apply has already checked and stopped the writer under this lock.
 	# The stopped checkpoint still validates its source and destination.
 	if [ "${2:-}" = stopped ]; then
@@ -7928,8 +7994,20 @@ orchestrate_core_locked() {
 	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_paths_verified || return 1
 	if [ "${2:-}" = reload ] && [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
 		memory_restart_space || return 1
+		if [ "$service_enabled:$memory_requested" = 1:0 ] &&
+		   [ "$MEMORY_BACKING_WORK_DIR" = "$persistent_work_dir" ] &&
+		   { querylog_writer_current || official_running; }; then
+			ram_origin="$MEMORY_BACKING_WORK_DIR"
+		fi
 	fi
 	disable_official_if_linked || return 1
+	if [ "${APK_SCRIPT:-}:${action:-}" = post-upgrade:start ] &&
+	   [ -f "$YAML_JOB_RUNTIME_DIR/live-upgrade" ]; then
+		apk_reuse_live_writer && return 0
+		# A genuine input change requires a cold restart. The old pre-hook
+		# left this generation live, so no stopped write-back was budgeted.
+		[ "$MEMORY_ACTIVE" != 1 ] || memory_restart_space upgrade || return $?
+	fi
 	clear_recorded_integration_locked || return 1
 	[ "${MEMORY_ACTIVE:-0}" != 1 ] || memory_verify_running_mount "" stop || return 1
 	# Only Force Apply already stopped the service under this lock. Check
@@ -7961,8 +8039,21 @@ orchestrate_core_locked() {
 	fi
 	if [ "$service_enabled" != 1 ] && [ "$MEMORY_ACTIVE" = 1 ]; then
 		memory_deactivate_locked || return 1
-	else
-		memory_reconcile_requested_storage_locked || return 1
+	elif ! memory_reconcile_requested_storage_locked; then
+		# A CLI switch can race a full disk after preview. Resume only
+		# the retained generation on its original path. Keep the committed
+		# request for a retry and still report a failed transition.
+		# DNS withdrawal legitimately changes ownership markers in UCI.
+		# Compare the requested settings independently of those markers.
+		if [ -n "$ram_origin" ] && ram_settings="$(settings_current_revision)" &&
+		   read_settings full && [ "$service_enabled:$MEMORY_ACTIVE" = 1:1 ] &&
+		   [ "$(settings_current_revision)" = "$ram_settings" ] &&
+		   [ "$ram_origin" = "$MEMORY_BACKING_WORK_DIR" ] &&
+		   [ "$ram_origin" = "$persistent_work_dir" ] && official_stopped; then
+			load_runtime_dns_port && resume_core_and_dns && sync_monitor_instance ||
+				log_error "Unable to resume the retained RAM writer after the storage switch failed"
+		fi
+		return 1
 	fi
 	if [ "$service_enabled" != 1 ]; then
 		if [ "${previous_work_dir%/}" != "$work_dir" ] && [ -f "$config_file" ]; then
@@ -8127,6 +8218,10 @@ reconcile_core_locked() {
 	fi
 	OFFICIAL_SOCKET_SNAPSHOT_READY=1
 	if DNSMASQ_MONITOR=1 integration_matches_desired; then
+		if [ "${action:-}:$redirect_mode" = reconcile:dnsmasq-upstream ] &&
+		   passwall_mismatch "$dns_port"; then
+			PW_DNS_NEW="$dns_port"
+		fi
 		# The active YAML is always the persistent file, including RAM-data mode.
 		if [ -n "${NORMALIZER_RUNTIME_DIR:-}" ] && [ -f "$NORMALIZER_RUNTIME_DIR/querylog-runtime" ] &&
 		   ! querylog_writer_current; then
@@ -8276,6 +8371,10 @@ apk_reconcile_locked() {
 			if [ "$mode" = dnsmasq-upstream ]; then
 				services="$(ubus -t 2 -S call service list '{"name":"dnsmasq"}' 2>/dev/null)" || return 1
 				case "$services" in *'"running":false'*) reconcile_core_locked "${2:-}" || return $? ;; esac
+				if [ -z "${PW_DNS_OLD:-}${PW_DNS_NEW:-}" ] && managed_enabled "${CONFIG_luci_passwall_sync-1}" &&
+				   passwall_mismatch "${CONFIG_luci_managed_dnsmasq_upstream:-}"; then
+					PW_DNS_NEW="$CONFIG_luci_managed_dnsmasq_upstream"
+				fi
 			fi
 		fi
 		monitors_running && return 0
@@ -8369,6 +8468,14 @@ apk_commit() {
 				;;
 		esac
 		current="$(core_package_fingerprint "$resume")" || return 1
+		if [ "${APK_SWITCH_BUSY:-0}" = 1 ]; then
+			# A pending core recovery must not turn an unrelated successful
+			# install into a post-commit error. Require the complete pre-image
+			# (including firmware) and never touch a service without the lock.
+			[ "$operation" != remove ] && [ "$previous" = "$current" ] || return 1
+			rm -f "$snapshot"
+			return
+		fi
 		case "$previous" in
 			*firmware=*)
 				if [ "${previous##*firmware=}" != "${current##*firmware=}" ]; then
@@ -8404,6 +8511,7 @@ apk_commit() {
 	fi
 	# Also check enabled=0 with no monitor, and first installation where this
 	# hook did not exist at pre-commit. Do not recursively invoke apk here.
+	[ "${APK_SWITCH_BUSY:-0}" != 1 ] || return 1
 	if ! run_locked apk_reconcile_locked "$changed"; then
 		log_error "Unable to reconcile AdGuard Home after the APK transaction"
 		return 1
@@ -8800,7 +8908,10 @@ monitor_needed() {
 }
 
 declare_monitor_instance() {
-	local command
+	local command version=""
+	# Refresh only the two shell monitors when their release changes.
+	# The separately supervised core keeps its DNS sockets and RAM writer.
+	IFS= read -r version 2>/dev/null </usr/share/luci-app-adguardhome/version || version=""
 	for command in monitor querylog_monitor; do
 		procd_open_instance "$command"
 		if [ "$command" = querylog_monitor ]; then
@@ -8810,6 +8921,7 @@ declare_monitor_instance() {
 		fi
 		procd_set_param stdout 1
 		procd_set_param stderr 1
+		[ -z "$version" ] || procd_set_param env "AGH_MONITOR_VERSION=$version"
 		procd_set_param respawn 3600 5 0
 		procd_set_param term_timeout 5
 		procd_close_instance

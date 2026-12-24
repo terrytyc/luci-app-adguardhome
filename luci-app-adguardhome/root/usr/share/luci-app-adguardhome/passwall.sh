@@ -6,7 +6,7 @@
 old="$1" new="$2" dispatch="${3:-}"
 case "$dispatch" in
 	'') case "$old$new" in ''|*[!0-9]*) exit 1 ;; esac ;;
-	event|switch|retry|remove) ;;
+	event|switch|retry|remove|probe) ;;
 	*) exit 1 ;;
 esac
 
@@ -26,12 +26,15 @@ read_direct() {
 		# under the same bounded retry policy as a concurrent UCI edit.
 		[ "$cache" -ef /proc/self/fd/0 ] || return 2
 	} <"$cache" || return 1
+	# An active default ACL can be published before its direct endpoint.
+	# Do not acknowledge a withdrawal during that partial rewrite.
+	[ "$active" = 1 ] || return 1
 	case "$direct" in
 		\'*\') direct="${direct#\'}"; direct="${direct%\'}" ;;
 		\"*\") direct="${direct#\"}"; direct="${direct%\"}" ;;
-		*) return 1 ;;
+		*) direct="" ;;
 	esac
-	[ "$active" = 1 ] && [ -n "$direct" ]
+	[ -n "$direct" ] || return 2
 }
 
 stale_direct() {
@@ -50,7 +53,7 @@ stale_direct() {
 needs_refresh() {
 	local mode transaction result=0 config=/etc/config/aghmanager
 	target="$new"
-	if [ -n "$dispatch" ]; then
+	if [ -n "$dispatch" ] && [ "$dispatch" != probe ]; then
 		if [ ! "$receipt" -ef /proc/self/fd/6 ]; then
 			# A sleeping edit owner inherits the merged request. Its
 			# target is determined below from the committed owner.
@@ -62,13 +65,23 @@ needs_refresh() {
 	[ -x "$service" ] || return 1
 	# PassWall removes its cache while restarting. Probe its lock without
 	# holding it across the service call or delaying the coordinator.
-	[ ! -f "$lock" ] || /usr/bin/flock -s -n 9 9<"$lock" || return 2
-	read_direct || {
-		[ "$?" != 2 ] || return 2
+	# A read-only probe may observe the old generation. Only the worker can
+	# act on it, after obtaining this lock and reading the endpoints again.
+	[ "$dispatch" = probe ] || [ ! -f "$lock" ] || /usr/bin/flock -s -n 9 9<"$lock" || return 2
+	if read_direct; then
+		[ "$deferred" = 1 ] || stale_direct || return 1
+	elif [ "$?" != 2 ]; then
 		[ "$attempts" = 0 ] && return 1
 		return 3
-	}
-	[ "$deferred" = 1 ] || stale_direct || return 1
+	elif [ -n "$direct" ]; then
+		# Replaced inode, possibly containing a new owner.
+		return 2
+	else
+		# Check the saved policy before waiting on a missing field. A
+		# manual resolver or disabled app should not leave a pending event.
+		# The final read below always requires a real endpoint to act.
+		[ -z "$old" ] || direct="127.0.0.1#$old"
+	fi
 	[ "$dispatch" = remove ] || [ ! -e /var/run/luci-app-adguardhome-yaml/removing ] || return 2
 	# A core-only APK transaction has its own pre-stop gate. A stale marker
 	# from an interrupted transaction must not suppress fallback forever.
@@ -265,6 +278,12 @@ sync_direct() {
 		passwall) key=LOCAL_DNS option=direct_dns_mode ;;
 		passwall2) key=DIRECT_DNS option=direct_dns_protocol ;;
 	esac
+	# A one-shot read under the coordinator's existing integration lock.
+	# No writes, waits or service calls, even on an indeterminate read.
+	if [ "$dispatch" = probe ]; then
+		needs_refresh && return 0
+		case "$?" in 2|4|5) return 0 ;; *) return 1 ;; esac
+	fi
 	# Wait out maintenance or pending edits without blocking newer events.
 	# One shared budget covers failures and successful no-ops.
 	for delay in $delays; do
@@ -359,6 +378,10 @@ refresh_running() {
 }
 
 case "$dispatch" in
+	probe)
+		[ -n "$new" ] || exit 1
+		sync_direct passwall || sync_direct passwall2
+		exit $? ;;
 	remove)
 		result=0
 		refresh_running passwall || result=1

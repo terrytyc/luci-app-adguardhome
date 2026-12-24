@@ -78,6 +78,10 @@ if [[ $mode == full ]]; then
 	export UCODE_LOADER
 	export UCODE_LIBRARY_PATH=$ucode_library_path
 	export ADGUARDHOME_TEST_UCI_ROOT=$TARGET_ROOT
+else
+	# A developer may already have exported the full-suite runtime.
+	# Do not enter target-only tests without their loader in light mode.
+	unset ADGUARDHOME_TEST_UCI_ROOT
 fi
 
 shopt -s nullglob

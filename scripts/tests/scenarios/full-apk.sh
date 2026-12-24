@@ -21,9 +21,24 @@ full_apk list --installed | grep -F "$name-$version-r1 x86_64 " >/dev/null ||
 # The isolated machine has no upstream network. Hold the scheduled check's
 # lock explicitly during reinstall instead of racing a real offline timeout.
 sh "$share/core-manager.sh" auto_off || fail 'Unable to disable scheduled checks'
+# Offline image assembly skips postinst. Reproduce the target at first boot.
+rm "$bin" "$active"
+rmdir "${bin%/*}"
+mv "${active%/*}" /test/saved-core-metadata
+"$op" boot && sha256sum -c /test/core.sha256 && ! core_pid &&
+	[ "$(sh "$share/core-manager.sh" version)" = 1.0.3 ] ||
+	fail 'First offline boot did not provision a disabled trusted core'
+inode=$(ls -i "$bin" | awk '{print $1}')
+"$op" boot && [ "$inode" = "$(ls -i "$bin" | awk '{print $1}')" ] && ! core_pid ||
+	fail 'Repeated boot replaced the firmware core or enabled the service'
+sh "$share/core-manager.sh" auto_off || fail 'Unable to disable checks after boot'
 uci set aghmanager.config.enabled=1
 uci set aghmanager.luci.redirect=none
 uci commit aghmanager
+# This migrates from schema 34 with an upstream that differs from the
+# shipped template. Startup must still distinguish a later real edit.
+sed -i 's/114\.114\.114\.114/192.0.2.12/' "$yaml"
+grep -q '192\.0\.2\.12' "$yaml" || fail 'Missing test upstream'
 "$op" start && "$op" install_check && nslookup localhost. 127.0.0.1:53335 >/dev/null ||
 	fail 'Bundled core failed DNS startup'
 before=$(core_pid)
@@ -32,6 +47,11 @@ apply_luci_settings false
 	[ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] &&
 	[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = false ] ||
 	fail 'First ordinary Apply did not reuse the bundled core'
+sed -i 's/192\.0\.2\.12/192.0.2.13/' "$yaml"
+apply_luci_settings false
+[ -n "$(core_pid)" ] && [ "$(core_pid)" != "$before" ] &&
+	[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = true ] ||
+	fail 'A real upstream edit was mistaken for startup normalization'
 "$op" stop && ! core_pid || fail 'Full APK stop'
 
 # A second add of the same file is a no-op. Remove and install it again

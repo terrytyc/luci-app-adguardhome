@@ -386,7 +386,7 @@ for change in capacity force-capacity yaml-drift preview-edit preview-pending la
 	esac
 	[ "$rc" = 1 ]
 	if [ "$change" = late-recovery-edit ]; then [ "$STORED_INTERVAL" = 180 ] || exit 1; fi
-	if [ "$change" = late-respawn ]; then assert_count 0 preview; else assert_count 1 preview; fi
+	assert_count 1 preview
 ); done
 
 # A concurrent committed edit still belongs to the user if the failure is

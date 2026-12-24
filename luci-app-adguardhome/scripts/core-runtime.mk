@@ -55,6 +55,63 @@ core_runtime_fingerprint() (
 			print(sha256(substr(y, 0, a + 6) + join("\n", old) + substr(y, b)));
 		' "$$snapshot")" || exit 1
 	fi
+	if [ "$${1:-}" = previous-migration ]; then
+		# Recreate the exact schema-35 checker output for a customized
+		# template. This only runs after a readiness fingerprint mismatch.
+		# Compare its full bytes, never accept a newly observed hash alone.
+		yaml_hash="$$(/usr/bin/ucode -e '
+			import { readfile } from "fs";
+			import { sha256 } from "digest";
+			let y = readfile(ARGV[0], 65537);
+			if (!y || match(y, /[\t\r]/) || length(y) > 65536 || substr(y, -1) != "\n" ||
+				index(y, "\nschema_version: 35\n") < 0) exit(1);
+			let lines = split(y, "\n"), i = 0;
+			pop(lines);
+			let extra = {
+				"filtering.max_http_size": "256MB", "filtering.rewrites": "[]",
+				"tls.certificate_path": "\"\"", "tls.private_key_path": "\"\"", "tls.server_name": "\"\""
+			};
+			// The migrator sorts mapping keys. Keep scalar bytes and list order,
+			// including the fields of each canonical user/filter record.
+			function block(indent, path) {
+				if (length(indent) > 16) exit(1);
+				let map = {}, list = [], seen = {};
+				while (i < length(lines) && index(lines[i], indent) == 0) {
+					let line = lines[i++], item = substr(line, length(indent));
+					if (index(item, "- ") == 0) {
+						if (length(map)) exit(1);
+						if (match(item, /^- [a-z0-9_]+: /)) {
+							if (!match(path, /^(users|filters|whitelist_filters)\.$$/)) exit(1);
+							lines[--i] = indent + "  " + substr(item, 2);
+							push(list, indent + "- " + substr(block(indent + "  ", path), length(indent) + 2));
+						} else {
+							if (!match(item, /^- [^ |>&*!#].*$$/)) exit(1);
+							push(list, line + "\n");
+						}
+						continue;
+					}
+					let m = match(item, /^([a-z0-9_]+):( (.*))?$$/);
+					if (!m || length(list) || exists(seen, m[1])) exit(1);
+					seen[m[1]] = true;
+					let key = path + m[1];
+					if (exists(extra, key) && m[3] == extra[key]) {
+						delete extra[key];
+						continue;
+					}
+					if (m[2] && match(m[3], /^[|>&*!#]/)) exit(1);
+					map[m[1]] = line + "\n" + (m[2] ? "" : block(indent + "  ", key + "."));
+				}
+				if (length(list)) return join("", list);
+				if (!length(map)) exit(1);
+				let out = "";
+				for (let k in sort(keys(map))) out += map[k];
+				return out;
+			}
+			let original = block("", "");
+			if (i != length(lines) || length(extra)) exit(1);
+			print(sha256(original));
+		' "$$snapshot")" || exit 1
+	fi
 	if [ "$${1:-}" = previous-protection ]; then
 		# A protection toggle is persisted by the core itself. Reconstruct
 		# only the opposite canonical value. Every other byte, including
@@ -96,7 +153,15 @@ core_runtime_fingerprint() (
 	# Only the official section affects the core. DNS mode and the RAM timer
 	# belong to the coordinator; all other official options remain significant.
 	official="$$(uci -q show "$${OFFICIAL_CONFIG}.$${OFFICIAL_SECTION}")" || exit 1
-	package="$$(core_package_fingerprint)" || exit 1
+	if [ "$${1:-}" = previous-worker ]; then
+		# Only APK may have replaced this byte-identical service script.
+		# The binary, YAML, TLS and actual data directories must still match.
+		package="$$(LC_ALL=C ls -lni "$$CORE_BINARY")" || exit 1
+		package="$$package
+$$2"
+	else
+		package="$$(core_package_fingerprint)" || exit 1
+	fi
 	memory_backing_identity "$$work_dir" || exit 1
 	work_identity="$${MEMORY_IDENTITY_DEVICE}:$${MEMORY_IDENTITY_INODE}"
 	if [ -e "$${work_dir}/data" ] || [ -L "$${work_dir}/data" ]; then
@@ -163,7 +228,8 @@ remember_core_runtime() {
 	# the caller. A mismatch leaves the next Apply on the full lifecycle.
 	if [ "$$fingerprint" != "$$expected" ]; then
 		[ "$$(/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh version)" = 1.0.3 ] &&
-			[ "$$(core_runtime_fingerprint previous-tls)" = "$$expected" ] &&
+			{ [ "$$(core_runtime_fingerprint previous-tls)" = "$$expected" ] ||
+			  [ "$$(core_runtime_fingerprint previous-migration)" = "$$expected" ]; } &&
 			[ "$$(core_runtime_fingerprint)" = "$$fingerprint" ] || return 1
 	fi
 	[ "$$(core_runtime_identity)" = "$$identity" ] || return 1

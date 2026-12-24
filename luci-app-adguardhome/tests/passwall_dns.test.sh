@@ -25,6 +25,7 @@ logger() { printf '%s\n' "$*" >>"$box/log"; }
 sleep() {
 	echo "$1" >>"$box/delays"
 	case "$scenario:$1" in
+		partial:5) cp "$box/complete" "$box/tmp/etc/$app/var" ;;
 		late_cache:5) cp "$box/fresh" "$box/tmp/etc/$app/var" ;;
 		stale_cache:5) cp "$box/stale" "$box/tmp/etc/$app/var" ;;
 		stopped:5) rm -f "$box/tmp/etc/$app/var" ;;
@@ -180,6 +181,10 @@ check() {
 	: >"$box/log"
 	cache "$4" >"$box/tmp/etc/$app/var"
 	if [ "$scenario" = acl ]; then sed -i '/ENABLED_DEFAULT_ACL/d' "$box/tmp/etc/$app/var"; fi
+	if [ "$scenario" = partial ]; then
+		cp "$box/tmp/etc/$app/var" "$box/complete"
+		sed -i '/^LOCAL_DNS=/d;/^DIRECT_DNS=/d' "$box/tmp/etc/$app/var"
+	fi
 	if [ -n "$target_port" ] && [ "$scenario" != user_default ]; then
 		cache "127.0.0.1#$target_port"
 	else
@@ -203,7 +208,7 @@ check() {
 		failed|noop|mixed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15')" ] ;;
 		locked|pending|pending_pw|edit|late_pending|late_dhcp_pending|read_failed) [ "$(cat "$box/delays")" = "$(printf '1\n5\n15\n30\n60\n120\n240')" ] ;;
 		deferred_off) [ ! -e "$box/tmp/.uci/$app" ] || exit 1 ;;
-		transient|late_cache|stale_cache|missing|disable|stopped|superseded|late_disable|late_manual|late_commit|late_dhcp|late_off|upgrade_off|retry_off)
+		partial|transient|late_cache|stale_cache|missing|disable|stopped|superseded|late_disable|late_manual|late_commit|late_dhcp|late_off|upgrade_off|retry_off)
 			[ "$(cat "$box/delays")" = "$(printf '1\n5')" ] ;;
 		empty_field) [ "$(grep -c 'empty automatic DNS address' "$box/log")" = 1 ] &&
 			[ "$(cat "$box/delays")" = 1 ] || exit 1 ;;
@@ -221,6 +226,7 @@ for app in passwall passwall2; do
 	mkdir -p "$box/tmp/etc/$app"
 	ln -s "$box/service" "$box/etc/init.d/$app"
 	check start '' 53335 "$isp" restart
+	check partial 53335 '' "$agh" restart
 	check stop 53335 '' "$agh" restart
 	check off '' 53335 "$isp"
 	check off 53335 53335 "$isp"

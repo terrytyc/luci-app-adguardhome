@@ -210,12 +210,9 @@ function file_growth(src, dst, block) {
 	return size > used ? size - used : 0;
 }
 
-function log_delta(i, a, b) {
-	return i == 1 && (ARGV[4] == 'online' || ARGV[4] == 'verify-online') &&
-		a && b && a.size > b.size && b.size >= 1048576;
-}
-
-function growth(from, dest, first, block, equal) {
+// rsync renames each sibling before receiving the next. Only the largest
+// overlap is concurrent with net growth, across ordinary files and logs.
+function growth(from, dest, first, block, equal, reserved) {
 	let bytes = 0, temporary = 0;
 	if (from) {
 		for (let i = first; i < length(FILES); i++) {
@@ -223,12 +220,12 @@ function growth(from, dest, first, block, equal) {
 				continue;
 			let a = log_stat(from, FILES[i]), b = log_stat(dest, FILES[i]);
 			let amount = file_growth(a, b, block);
-			if (a && b && !log_delta(i, a, b))
+			if (a && b)
 				temporary = max(temporary, file_growth(a, null, block) - amount);
 			bytes += amount;
 		}
 	}
-	return (bytes + temporary + 1023) / 1024;
+	return (bytes + max(0, temporary - (reserved || 0)) + 1023) / 1024;
 }
 
 // Compare only when the conservative budget would require cleanup.
@@ -332,7 +329,7 @@ function sparse_stamp(src, dst) {
 		src.mtime, src.ctime, dst.mtime, dst.ctime ]);
 }
 
-function sparse_candidate(list, name, amount, src, dst) {
+function sparse_candidate(list, name, amount, overlap, src, dst) {
 	let rows = list.rows, low = 0, high = length(rows);
 	while (low < high) {
 		let mid = int((low + high) / 2);
@@ -344,13 +341,14 @@ function sparse_candidate(list, name, amount, src, dst) {
 	}
 	let stamp = sparse_stamp(src, dst);
 	let cost = length(name) + length(stamp) + 64;
-	splice(rows, low, 0, { name, amount, stamp, cost });
+	splice(rows, low, 0, { name, amount, overlap, stamp, cost });
 	list.cost += cost;
 	list.savings += amount;
 	while (list.cost > 65536) {
 		let last = pop(rows);
 		list.cost -= last.cost;
 		list.savings -= last.amount;
+		list.needed = max(list.needed, last.overlap);
 	}
 }
 
@@ -379,6 +377,8 @@ function verify_sparse_candidates(list, source, backing, key, block, bytes, skip
 			push(skip, row.name);
 			bytes -= row.amount;
 		}
+		else
+			list.needed = max(list.needed, row.overlap);
 	}
 	return bytes;
 }
@@ -411,6 +411,8 @@ function walk(source, backing, visit) {
 			continue;
 		let name = parent.prefix + leaf, path = parent.base + leaf;
 		let src = lstat(path);
+		if (name == '.agh-core-generation')
+			continue;
 		if (parent.prefix == 'filters/' && match(leaf, /^\.[0-9]+\.txt[0-9]+$/)) {
 			if (src?.type == 'file' || (!src && error() == 'No such file or directory'))
 				continue;
@@ -440,25 +442,13 @@ function walk(source, backing, visit) {
 	}
 }
 
-// A running writer may change the tree at any time. Reject only a clear
-// shortfall and never grant permission to write or unlink from this check.
-// Usually even the entire occupied tmpfs fits, so skip the extra tree walk.
-function preview_needed(source, backing, block) {
-	let fs = statvfs(backing);
-	if (fs && (fs.flag & 1)) {
-		print('readonly\n');
-		return false;
-	}
-	let ram = statvfs(source), disk = capacity(backing, fs);
-	if (!ram?.files || ram.ffree > ram.files || !ram.frsize || ram.bfree > ram.blocks)
-		return true;
-	let files = ram.files - ram.ffree;
-	let used = (ram.blocks - ram.bfree) * ram.frsize + files * block;
-	return disk.free * 1024 < used || (disk.inodes != null && disk.inodes < files);
-}
-
+// A running writer may change the tree. Preview never grants permission
+// to write or unlink, even if both managed logs could be reclaimed.
 function preview_shortfall(backing, key, bytes, entries) {
 	let available = capacity(backing);
+	if (available.free >= (bytes + 1023) / 1024 &&
+	    (available.inodes == null || available.inodes >= entries))
+		return false;
 	// Assume the most generous outcome of the real stopped log policy.
 	// Never count holes as reclaimed blocks or an unknown inode total as zero.
 	let dir = key == '.' ? backing : backing + '/' + key;
@@ -472,17 +462,19 @@ function preview_shortfall(backing, key, bytes, entries) {
 				available.inodes++;
 		}
 	}
-	if (available.free < (bytes + 1023) / 1024 ||
-	    (available.inodes != null && available.inodes < entries))
-		print('shortfall\n');
+	return available.free < (bytes + 1023) / 1024 ||
+		(available.inodes != null && available.inodes < entries);
 }
 
 // Only the managed log pair is accounted for separately. A slash cannot be
 // a relative filename. Report a conflict only after a complete, safe walk.
 function plan(source, backing, key, block, phase) {
-	let preview = phase == 'preview';
-	if (preview && !preview_needed(source, backing, block))
+	let verify = phase == 'verify' || phase == 'preview-verify';
+	let preview = phase == 'preview' || phase == 'preview-verify';
+	if (preview && (statvfs(backing)?.flag & 1)) {
+		print('readonly\n');
 		return;
+	}
 	let bytes = 0, conflict = false, sparse = false, creating = 0;
 	let temporary = 0, uncertain = 0, replacing = false;
 	let prefix = key == '.' ? '' : key + '/';
@@ -502,9 +494,6 @@ function plan(source, backing, key, block, phase) {
 			remember_pair(cache, name, src, dst);
 		if (log)
 			return;
-		// Only the stopped planner can prove a rule backup obsolete.
-		if (preview && src.type == 'file' && match(name, /^filters\/[0-9]+\.txt\.old$/))
-			return;
 		if (!dst)
 			creating++;
 		let amount = file_growth(src, dst, block);
@@ -514,9 +503,7 @@ function plan(source, backing, key, block, phase) {
 			// and one transient inode. On a tight disk, verify equal pairs
 			// before sacrificing logs for temporary space we may not need.
 			let overlap = file_growth(src, null, block) - amount;
-			// preview_needed already skipped healthy volumes. Even with zero
-			// net growth, a changed equal-size DB needs room before shutdown.
-			if (src.size == dst.size && (preview || phase == 'verify' ||
+			if (src.size == dst.size && (verify ||
 			    (!amount && phase == 'verify-online'))) {
 				if (sparse_equal(source + '/' + name, backing + '/' + name, src, dst))
 					return;
@@ -525,25 +512,25 @@ function plan(source, backing, key, block, phase) {
 				uncertain = max(uncertain, overlap);
 				return;
 			}
-			if (overlap || src.size != dst.size || preview || phase == 'verify') {
-				temporary = max(temporary, overlap);
-				replacing = true;
+			if (amount && src.size == dst.size) {
+				// Live: only omit a stable pair for this one copy, with an
+				// anchored rsync exclusion. Never cache sparse comparisons.
+				let stable = online && length(name) <= 160 &&
+					match(name, /^[A-Za-z0-9_./-]+$/) && src.uid == 853 && dst.uid == 853 &&
+					src.nlink == 1 && dst.nlink == 1 && src.mode == dst.mode &&
+					src.ctime && dst.ctime && src.ctime < now - 1 && dst.ctime < now - 1;
+				if (stable && phase == 'verify-online') {
+					candidates ??= { rows: [], cost: 0, savings: 0, needed: -1 };
+					sparse_candidate(candidates, name, amount, overlap, src, dst);
+					bytes += amount;
+					return;
+				}
+				if (phase == 'preview' || phase == 'stopped' || (phase == 'online' && stable))
+					sparse = true;
 			}
-		}
-		if (amount && src.type == 'file' && dst && src.size == dst.size) {
-			// Live: only omit a stable pair for this one copy, with an exact,
-			// anchored rsync exclusion. A concurrent edit cannot consume the
-			// unbudgeted holes; the next pass checks it again. Never cache it.
-			let stable = online && length(name) <= 160 &&
-				match(name, /^[A-Za-z0-9_./-]+$/) && src.uid == 853 && dst.uid == 853 &&
-				src.nlink == 1 && dst.nlink == 1 && src.mode == dst.mode &&
-				src.ctime && dst.ctime && src.ctime < now - 1 && dst.ctime < now - 1;
-			if (stable && phase == 'verify-online') {
-				candidates ??= { rows: [], cost: 0, savings: 0 };
-				sparse_candidate(candidates, name, amount, src, dst);
-			}
-			if (phase == 'stopped' || (phase == 'online' && stable))
-				sparse = true;
+			// Even a completely unallocated destination occupies its inode.
+			temporary = max(temporary, overlap);
+			replacing = true;
 		}
 		bytes += amount;
 	});
@@ -553,20 +540,34 @@ function plan(source, backing, key, block, phase) {
 		sparse = true;
 	}
 	bytes += temporary;
+	if (!conflict && candidates) {
+		bytes = verify_sparse_candidates(candidates, source, backing, key, block, bytes, skip);
+		if (candidates.needed >= 0) {
+			bytes += max(0, candidates.needed - temporary);
+			temporary = max(temporary, candidates.needed);
+			replacing = true;
+		}
+	}
 	if (replacing)
 		creating++;
 	if (preview) {
-		if (!conflict)
-			preview_shortfall(backing, key, bytes, creating);
+		// tmpfs blocks do not bound sparse logical lengths. Always count
+		// metadata, but read matching-size files only on a tight volume.
+		if (!conflict && preview_shortfall(backing, key, bytes, creating)) {
+			if (phase == 'preview' && sparse)
+				return plan(source, backing, key, block, 'preview-verify');
+			print('shortfall\n');
+		}
 		return;
 	}
-	if (!conflict && candidates)
-		bytes = verify_sparse_candidates(candidates, source, backing, key, block, bytes, skip);
 	// Defer the joint capacity check until save: the free count and the
 	// set of log files may change while validating the source.
 	if (creating && !conflict && !access(backing, 'w'))
 		die('Cannot write to RAM backing directory\n');
-	print(conflict ? 'conflict' : (creating ? 'inodes=' + creating + ' ' : '') +
+	// The optional suffix is the reusable overlap in bytes. Its presence
+	// also reserves a temporary inode, even when the overlap is zero.
+	let overlap = replacing && key != '/' ? ':' + temporary : '';
+	print(conflict ? 'conflict' : (creating ? 'inodes=' + creating + overlap + ' ' : '') +
 		(sparse ? 'sparse ' : '') + ((bytes + 1023) / 1024) + ' ' + key);
 	if (cache)
 		for (let row in cache.largest) {
@@ -601,7 +602,7 @@ function report_cleanup(file) {
 	warn(message);
 }
 
-function protect(dir, memory, from, fallback, required, block, live, check_inodes, new_entries, initial_capacity) {
+function protect(dir, memory, from, fallback, required, block, live, check_inodes, new_entries, initial_capacity, reserved) {
 	let volume = dir;
 	if (!directory(dir)) {
 		// A missing destination has no files of its own to unlink. Estimate
@@ -627,7 +628,7 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 				let name = FILES[j], a = log_stat(from, name), b = log_stat(dir, name);
 				if (b) {
 					eligible++;
-					if (a && !log_delta(j, a, b)) {
+					if (a && reserved === null) {
 						if (a.size == b.size && a.mode == b.mode &&
 						    sparse_equal(from + '/' + name, dir + '/' + name, a, b))
 							equal[j] = true;
@@ -648,7 +649,7 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 		}
 		if (!missing && disk >= required && (ram == null || ram >= 0) &&
 		    !(check_inodes && available.inodes === 0 && on_tmp_volume(volume))) {
-			let extra = growth(from, dir, i, block, equal);
+			let extra = growth(from, dir, i, block, equal, reserved);
 			// Check equal sparse logs only if their worst-case allocation
 			// would otherwise force deletion. Omit each verified pair for
 			// this transfer only, so a concurrent change cannot fill a hole.
@@ -659,7 +660,7 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 					    sparse_equal(from + '/' + name, dir + '/' + name, a, b))
 						equal[j] = true;
 				}
-				extra = growth(from, dir, i, block, equal);
+				extra = growth(from, dir, i, block, equal, reserved);
 			}
 			if (disk >= required + extra)
 				break;
@@ -809,8 +810,6 @@ function main(mode, work, backing, arg) {
 	if (!signature || signature != bound || (stopped && stopped != revision)) {
 		if (live)
 			exit(3);
-		if (mode == 'plan' && ARGV[4] == 'preview')
-			return;
 		path = null;
 	}
 	let internal = path && (path == data || index(path, data + '/') == 0) && directory(path);
@@ -831,11 +830,13 @@ function main(mode, work, backing, arg) {
 		plan(arg, backing, key, block, ARGV[4]);
 		return;
 	}
-	let required = 0, new_entries = 0, initial_capacity = null;
+	let required = 0, new_entries = 0, initial_capacity = null, reserved = null;
 	if (mode == 'save') {
-		let pending = match(arg || '', /^inodes=(\d+) /);
+		let pending = match(arg || '', /^inodes=(\d+)(:(\d+))? /);
 		if (pending) {
 			new_entries = int(pending[1]);
+			if (pending[2])
+				reserved = int(pending[3]);
 			arg = substr(arg, length(pending[0]));
 		}
 		let fields = match(arg || '', /^(sparse )?(\d+) (.+)$/);
@@ -844,11 +845,21 @@ function main(mode, work, backing, arg) {
 		if (ARGV[4] == 'online' || ARGV[4] == 'verify-online')
 			check_live_headroom(data, internal ? path : null);
 		required = int(fields[2]);
+		if (reserved != null && (!new_entries || reserved > required * 1024))
+			die('Invalid RAM replacement budget\n');
 		if (fields[1]) {
 			initial_capacity = capacity(backing);
-			let logs = internal ? growth(path, backing + substr(path, length(data)), 0, block) : 0;
+			let dest = internal ? backing + substr(path, length(data)) : null;
+			let logs = internal ? growth(path, dest, 0, block, null, reserved) : 0;
+			let entries = new_entries;
+			// Verify before sacrificing a rotation for an inode tentatively
+			// charged to an equal sparse pair and also needed by a new log.
+			if (internal && initial_capacity.inodes != null && initial_capacity.inodes < entries + length(FILES))
+				for (let name in FILES)
+					if (log_stat(path, name) && !log_stat(dest, name))
+						entries++;
 			if (initial_capacity.free < required + logs ||
-			    (initial_capacity.inodes != null && initial_capacity.inodes < new_entries)) {
+			    (initial_capacity.inodes != null && initial_capacity.inodes < entries)) {
 				print('verify-sparse\n');
 				return;
 			}
@@ -864,17 +875,8 @@ function main(mode, work, backing, arg) {
 	if (mode == 'disk' || mode == 'live' || !internal)
 		return;
 	let target = backing + substr(path, length(data));
-	let skip = protect(target, false, saving ? path : null, backing, required, block, null, false, new_entries, initial_capacity);
-	// With a growing current log, the normal rsync -c sender hashes the
-	// entire source before the size difference already forces a transfer.
-	// Use a forced, verified delta for that file only. No prefix is trusted.
-	if (saving && skip < 2 && (ARGV[4] == 'online' || ARGV[4] == 'verify-online')) {
-		let a = log_stat(path, FILES[1]), b = log_stat(target, FILES[1]);
-		if (log_delta(1, a, b)) {
-			print(key + ' delta' + skip + '\n');
-			return;
-		}
-	}
+	let skip = protect(target, false, saving ? path : null, backing, required, block, null, false,
+		new_entries, initial_capacity, reserved);
 	if (skip && saving)
 		print(key + ' ' + skip + '\n');
 }

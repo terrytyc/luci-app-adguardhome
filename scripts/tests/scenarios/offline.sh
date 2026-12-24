@@ -34,6 +34,22 @@ exec 7>&-
 [ "${#token}" = 32 ] && [ "$(jsonfilter -s "$state" -e '@.token')" = "$token" ] &&
 	[ "$(jsonfilter -s "$state" -e '@.result')" = busy ] && [ ! -e "$base/no-auto" ] ||
 	fail "Busy worker returned unrelated result $state"
+sh "$share/core-manager.sh" auto_off || fail 'CLI operation after contention failed'
+state=$(ubus -S call luci.adguardhome get_core_state)
+[ "$(jsonfilter -s "$state" -e '@.result')" = ok ] &&
+	[ "$(jsonfilter -s "$state" -e '@.auto_check')" = false ] ||
+	fail 'Rejected operation shadowed a newer CLI result'
+# A reused PID with the same start tick still does not own the worker lock.
+sleep 15 &
+other=$!
+tick=$(awk '{print $22}' "/proc/$other/stat")
+printf '%s install switching - - %s stale\n' "$other" "$tick" >"$run/state"
+state=$(ubus -S call luci.adguardhome get_core_state)
+kill "$other"
+wait "$other" 2>/dev/null || :
+[ "$(jsonfilter -s "$state" -e '@.busy')" = false ] &&
+	[ "$(jsonfilter -s "$state" -e '@.result')" = interrupted ] ||
+	fail 'Reused PID held the UI in a busy state'
 uci set aghmanager.config.enabled=1
 uci set aghmanager.luci.redirect=none
 uci commit aghmanager
