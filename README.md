@@ -14,7 +14,7 @@
 
 - **作为 dnsmasq 上游（默认）**　dnsmasq 将默认查询转给 AdGuard Home。
 
-  使用 PassWall / PassWall2 时，将直连 DNS 设为「自动」，并在本插件勾选「Passwall直连DNS联动」。直连查询交给 AdGuard Home 过滤和解析。停用服务或检测到核心故障时，分流插件按原有逻辑自动选择直连 DNS，核心恢复后再切回。代理 DNS 不变。
+  在 PassWall / PassWall2 中将直连 DNS 设为「自动」，并在本插件勾选「Passwall直连DNS联动」。AdGuard Home 启停或出现故障时，本插件会按需通知分流服务重新选择直连 DNS，避免因沿用失效的上游地址导致解析失败。
 
 - **重定向 53 端口**　将局域网 TCP/UDP 53 请求转给 AdGuard Home，可能与分流规则冲突。
 - **无**　自行配置 DNS，插件不改动 dnsmasq 和防火墙。
