@@ -12,7 +12,7 @@ trap 'rm -rf "$test_tmp"' EXIT
 
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
-for name in memory_backing_identity run_locked run_locked_body open_integration_lock_descriptor; do
+for name in memory_backing_identity run_locked run_locked_body finish_dns_handoff open_integration_lock_descriptor; do
 	eval "$(function_body "$init_file" "$name")"
 done
 

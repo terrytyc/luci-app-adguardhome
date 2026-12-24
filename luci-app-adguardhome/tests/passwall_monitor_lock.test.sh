@@ -8,7 +8,7 @@ trap 'rm -rf "$box"' EXIT HUP INT TERM
 . "$here/lib/function-body.sh"
 init_source "$here/../root/etc/init.d/AdGuardHome" |
 	sed "s|/var/lock/|$box/|g" >"$box/init"
-for name in run_locked run_locked_body open_integration_lock_descriptor monitor_interval_locked monitor_dns_wait \
+for name in run_locked run_locked_body finish_dns_handoff open_integration_lock_descriptor monitor_interval_locked monitor_dns_wait \
 	reconcile_core_locked integration_matches_desired dnsmasq_live_repair_allowed dnsmasq_integration_matches \
 	dnsmasq_repair_lock dnsmasq_recover_registered clear_recorded_integration_locked clear_managed_dnsmasq_upstream passwall_dns_idle; do
 	eval "$(function_body "$box/init" "$name")"

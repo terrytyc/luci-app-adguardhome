@@ -98,11 +98,13 @@ const custom = loadOperation();
 	assert.equal(fast.hidden(), 1, 'a successful Apply must release the modal immediately');
 	assert.equal(fast.rendered.length, 1);
 	assert.equal(feedback.textContent, 'Configuration changes applied.');
+	const expireFirst = fast.timers.values().next().value.callback;
 	const second = fast.operation.start();
 	assert.equal(feedback.textContent, '', 'the next operation retires any previous feedback');
 	fast.operation.success('stale', first, feedback);
 	assert.equal(feedback.textContent, '');
 	fast.operation.success('done', second, feedback);
+	expireFirst();
 	assert.equal(feedback.textContent, 'done');
 	fast.advanceOne();
 	assert.equal(feedback.textContent, '');
@@ -125,19 +127,22 @@ assert.equal(state.operation._modalContent, state.rendered.at(-1).child,
 	'a pending operation without a timer must still own its visible modal');
 
 state.operation.success(undefined, initialTicket);
-assert.equal(state.rendered.at(-1).child.text, 'Configuration changes applied.');
-assert.deepEqual(state.rendered.at(-1).classes, [ 'alert-message', 'notice' ]);
-assert.equal(state.rendered.at(-1).headingRemoved, true, 'success status must not retain an empty title');
-assert.equal(state.hidden(), 0);
-state.advanceOne();
-assert.equal(state.hidden(), 1, 'success status must close automatically');
+assert.equal(state.hidden(), 1, 'missing feedback must still release the pending modal immediately');
 assert.equal(state.operation._modalContent, null);
+assert.equal(state.timers.size, 0);
+const feedback = { isConnected: false, textContent: '' };
+state.operation.success('stale', null, feedback);
+assert.equal(feedback.textContent, '');
+assert.equal(state.rendered.length, 1, 'never open a replacement modal for a missing or detached target');
+assert.equal(state.timers.size, 0);
 
-state.operation.success('saved, reload required');
-assert.equal(state.rendered.at(-1).child.text, 'saved, reload required');
-assert.deepEqual(state.rendered.at(-1).classes, [ 'alert-message', 'notice' ]);
+feedback.isConnected = true;
+state.operation.success('saved, reload required', null, feedback);
+assert.equal(feedback.textContent, 'saved, reload required');
+assert.equal(state.timers.values().next().value.delay, 2000);
 state.advanceOne();
-assert.equal(state.hidden(), 2, 'custom success status must close automatically');
+assert.equal(feedback.textContent, '');
+assert.equal(state.hidden(), 1, 'expiring a status must not dismiss another modal');
 
 const errorText = 'failed: <img src=x onerror=alert(1)> & text';
 state.operation.failure(errorText);
@@ -149,10 +154,10 @@ assert.equal(state.rendered.at(-1).headingRemoved, true, 'failure status must no
 assert.equal(state.timers.size, 0, 'failure status must remain until dismissed');
 const dismissFailure = state.rendered.at(-1).content[1].children[0].attrs.click;
 dismissFailure();
-assert.equal(state.hidden(), 3, 'failure status must close by explicit action');
+assert.equal(state.hidden(), 2, 'failure status must close by explicit action');
 
 const staleTicket = state.operation.start();
-state.operation.success('first result', staleTicket);
+state.operation.success('first result', staleTicket, feedback);
 const staleClose = state.timers.values().next().value.callback;
 const currentTicket = state.operation.start();
 assert.equal(state.timers.size, 0,
@@ -171,7 +176,7 @@ assert.equal(state.timers.size, 0);
 state.rendered.at(-1).content[1].children[0].attrs.click();
 assert.equal(state.hidden(), 4);
 
-state.operation.success('saved');
+state.operation.success('saved', null, feedback);
 state.rendered.at(-1).child.isConnected = false;
 state.advanceOne();
 assert.equal(state.hidden(), 4, 'the result timer must not close a subsequent YAML confirmation');

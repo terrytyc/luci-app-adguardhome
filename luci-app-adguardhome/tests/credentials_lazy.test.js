@@ -45,7 +45,11 @@ function loadOverview() {
 			if (message) preparations.push(String(message));
 			return scope;
 		},
-		success(_message, ticket) { assert.equal(ticket, scope); events.push('operation-success'); },
+		success(_message, ticket, feedback) {
+			assert.equal(ticket, scope);
+			assert.equal(feedback, view.settingsFeedback);
+			events.push('operation-success');
+		},
 		failure(message) { failures.push(String(message)); },
 		async waitForJob(statusFn, token, currentScope, messages, makeError) {
 			assert.equal(currentScope, scope);
@@ -128,6 +132,7 @@ function loadOverview() {
 	const view = vm.runInContext('(function() {\n' + source + '\n})()', context,
 		{ filename: overviewPath });
 	view.pageScope = scope;
+	view.settingsFeedback = { isConnected: true };
 	view.committedSettings = { revision: 'a'.repeat(64) };
 	return {
 		view, bcrypt, credentialReply, moduleReply, handlers, events, nodes, modals, failures, timers, preparations,

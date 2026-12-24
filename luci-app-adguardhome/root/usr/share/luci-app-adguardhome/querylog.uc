@@ -263,10 +263,10 @@ function sparse_equal(from, to, src, dst) {
 	return equal;
 }
 
-// The monitor remembers a bounded set of previously verified file pairs in
-// its own process only. A manual/stop copy always rechecks the full content.
-// Only use local filesystems with normal Linux ctime semantics.
-function scheduled_cache(previous, source, backing) {
+// Scheduled copies remember pairs in the monitor. A warm restart instead
+// compares bytes in its own preview and consumes that proof once, possibly
+// within the same second. Both need normal local Linux ctime semantics.
+function pair_cache(previous, source, backing, restart) {
 	let a = lstat(source), b = lstat(backing);
 	if (!a || !b)
 		return null;
@@ -283,9 +283,10 @@ function scheduled_cache(previous, source, backing) {
 	let id = join(':', [ a.dev.major, a.dev.minor, a.inode, dev, b.inode ]);
 	let old = split(previous, ','), last = int(old[0]), elapsed = up - int(old[1]);
 	let drift = now - last - elapsed;
-	if (old[2] != id || elapsed <= 0 || drift < -1 || drift > 1)
+	if (old[2] != id || drift < -1 || drift > 1 ||
+	    (restart ? (elapsed < 0 || elapsed > 30 || now < last) : elapsed <= 0))
 		old = [];
-	return { old, next: [ now, up, id ], largest: [], now };
+	return { old, next: [ now, up, id ], largest: [], now, restart, dev };
 }
 
 function remember_pair(cache, name, src, dst) {
@@ -297,6 +298,10 @@ function remember_pair(cache, name, src, dst) {
 	    src.size < 1048576 || src.size != dst.size || src.mode != dst.mode ||
 	    src.mtime != dst.mtime || length(name) > 160 ||
 	    !match(name, /^([A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+\.(txt|json|json\.1)$/))
+		return;
+	// Never exempt the active log or a database from the stopped checksum.
+	if (cache.restart && (match(name, /\.json$/) ||
+	    dst.dev.major + ':' + dst.dev.minor != cache.dev))
 		return;
 	for (let st in [ src, dst ])
 		if (!st.ctime || st.ctime >= cache.now - 1 || st.mtime >= cache.now - 1 ||
@@ -314,7 +319,33 @@ function remember_pair(cache, name, src, dst) {
 		pop(rows);
 	let pair = join(':', [ src.inode, dst.inode, src.size, src.mode,
 	                       src.mtime, src.ctime, dst.ctime ]);
-	splice(rows, pos, 0, { size: src.size, name, pair });
+	let row = { size: src.size, name, pair };
+	if (cache.restart) {
+		row.src = src;
+		row.dst = dst;
+	}
+	splice(rows, pos, 0, row);
+}
+
+function compare_before_stop(cache, source, backing) {
+	// Bound both the read volume and metadata. The comparator streams in
+	// 64 KiB chunks and checks paths and held descriptors after its reads.
+	let budget = 128 * 1024 * 1024;
+	for (let row in cache.largest) {
+		if (row.size > budget)
+			continue;
+		budget -= row.size;
+		try {
+			if (sparse_equal(source + '/' + row.name, backing + '/' + row.name, row.src, row.dst))
+				push(cache.next, row.pair);
+		}
+		catch (e) {
+			// Rotation or replacement during preview needs a normal copy.
+			return;
+		}
+	}
+	if (length(cache.next) > 3)
+		print('restart:' + join(',', cache.next) + '\n');
 }
 
 function identity(st) {
@@ -479,7 +510,10 @@ function plan(source, backing, key, block, phase) {
 	let temporary = 0, uncertain = 0, replacing = false;
 	let prefix = key == '.' ? '' : key + '/';
 	let online = phase == 'online' || phase == 'verify-online';
-	let cache = online && ARGV[5] ? scheduled_cache(ARGV[5], source, backing) : null;
+	let restart = (phase == 'preview' && ARGV[5] == 'restart') ||
+		(phase == 'stopped' && index(ARGV[5] || '', 'restart:') == 0);
+	let cache = restart ? pair_cache(substr(ARGV[5], 8), source, backing, true) :
+		(online && ARGV[5] ? pair_cache(ARGV[5], source, backing, false) : null);
 	let skip = [], now = time();
 	let candidates = null;
 	walk(source, backing, (name, src, dst) => {
@@ -558,6 +592,8 @@ function plan(source, backing, key, block, phase) {
 				return plan(source, backing, key, block, 'preview-verify');
 			print('shortfall\n');
 		}
+		else if (!conflict && cache)
+			compare_before_stop(cache, source, backing);
 		return;
 	}
 	// Defer the joint capacity check until save: the free count and the
@@ -571,12 +607,14 @@ function plan(source, backing, key, block, phase) {
 		(sparse ? 'sparse ' : '') + ((bytes + 1023) / 1024) + ' ' + key);
 	if (cache)
 		for (let row in cache.largest) {
-			push(cache.next, row.pair);
+			if (!restart)
+				push(cache.next, row.pair);
 			if (index(cache.old, row.pair) >= 3)
 				push(skip, row.name);
 		}
-	if (!conflict && (length(skip) || (cache && length(cache.largest))))
-		print('|', cache && length(cache.largest) ? join(',', cache.next) : '', '|', join(' ', skip));
+	let renewed = !restart && cache && length(cache.largest);
+	if (!conflict && (length(skip) || renewed))
+		print('|', renewed ? join(',', cache.next) : '', '|', join(' ', skip));
 	print('\n');
 }
 

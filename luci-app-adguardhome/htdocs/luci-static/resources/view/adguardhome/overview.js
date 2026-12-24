@@ -136,7 +136,7 @@ function waitForYamlUpdate(token, scope) {
 		unknown: _('The credential update returned an unknown job state.'),
 		unavailable: _('The credential update is still running, but its status is temporarily unavailable: %s. Do not submit it again; reload this page later.'),
 		pending: _('The credential update is still running. Do not submit it again; reload this page later.'),
-	}, uncertainCredentialUpdateError);
+	}, uncertainCredentialUpdateError, operation.yamlChangeDelays);
 }
 
 function waitForSettingsUpdate(token, scope, forceRestart) {
@@ -866,14 +866,14 @@ return view.extend({
 				unknown: _('The memory write-back returned an unknown job state.'),
 				unavailable: _('The memory write-back status is temporarily unavailable: %s'),
 				pending: _('The memory write-back is still running.'),
-			}, uncertainMemoryWritebackError);
+			}, uncertainMemoryWritebackError, operation.writeDelays);
 			if (result?.indeterminate === true)
 				throw uncertainMemoryWritebackError(typeof result?.error === 'string' && result.error
 					? _(result.error) : undefined);
 			if (result?.ok !== true)
 				throw new Error(typeof result?.error === 'string' && result.error
 					? _(result.error) : _('The server rejected the memory write-back.'));
-			operation.success(_('Memory data written back.'), operationTicket);
+			operation.success(_('Memory data written back.'), operationTicket, this.settingsFeedback);
 		} catch (error) {
 			if (operation.isPageInactiveError(error) || !operation.isPageActive(scope))
 				return;
@@ -1093,7 +1093,7 @@ return view.extend({
 					? _(result.error)
 					: _('The server rejected the credential update.'));
 
-			operation.success(undefined, operationTicket);
+			operation.success(undefined, operationTicket, this.settingsFeedback);
 		} catch (error) {
 			if (operation.isPageInactiveError(error) || !operation.isPageActive(scope))
 				return;

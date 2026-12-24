@@ -79,8 +79,14 @@ return baseclass.extend({
 	_pageShowGuard: null,
 	_bfcacheReloading: false,
 
+	// Let short writes finish before the first read. A YAML change can
+	// restart the core, so check at 1, 3 and 4 seconds. Both schedules
+	// rejoin the normal cadence without adding requests to long jobs.
+	writeDelays: [ 650, 1350 ],
+	yamlChangeDelays: [ 1000, 2000, 1000 ],
+
 	stylesheet() {
-		return L.resource('adguardhome/style.css') + '?v=caba5c87cb4f';
+		return L.resource('adguardhome/style.css') + '?v=8d357c1eb0a6';
 	},
 
 	_installPageShowGuard() {
@@ -299,9 +305,9 @@ return baseclass.extend({
 			 this.isPageActive(ticket.scope));
 	},
 
-	_show(type, message, spinning) {
+	_show(type, message) {
 		const classes = [ 'alert-message', type ];
-		if (spinning)
+		if (type === 'notice')
 			classes.push('spinning');
 
 		const content = E('p', {}, [ message ]);
@@ -322,8 +328,8 @@ return baseclass.extend({
 	},
 
 	_hide() {
-		// LuCI reuses the same dialog for all views. A success timer or
-		// a late close event must not dismiss another prompt in its place.
+		// LuCI reuses the same dialog for all views. A late completion
+		// or close event must not dismiss another prompt in its place.
 		const content = this._modalContent;
 		this._modalContent = null;
 		if (content && content.isConnected !== false)
@@ -335,7 +341,7 @@ return baseclass.extend({
 		const generation = ++this._generation;
 		const ticket = { generation, scope: this._activeScope };
 		if (this._ticketActive(ticket))
-			this._show('notice', String(message ?? _('Applying configuration changes…')), true);
+			this._show('notice', String(message ?? _('Applying configuration changes…')));
 		return ticket;
 	},
 
@@ -346,25 +352,21 @@ return baseclass.extend({
 		const generation = ++this._generation;
 		if (!this.isPageActive())
 			return;
-		const text = String(message ?? _('Configuration changes applied.'));
-		if (feedback?.isConnected) {
-			this._hide();
-			this._feedback = feedback;
-			feedback.textContent = text;
-		} else {
-			this._show('notice', text, false);
-		}
+		// Only pending operations need the overlay. Even a missing status
+		// region must not make the next navigation click dismiss a modal.
+		this._hide();
+		if (!feedback?.isConnected)
+			return;
+		this._feedback = feedback;
+		feedback.textContent = String(message ?? _('Configuration changes applied.'));
 
 		const configured = Number(L.env?.apply_display);
 		const seconds = Number.isFinite(configured) && configured > 0
 			? configured
 			: DEFAULT_RESULT_DISPLAY_SECONDS;
 		this._timer = window.setTimeout(() => {
-			if (generation === this._generation) {
-				this._timer = null;
+			if (generation === this._generation)
 				this._clearTimer();
-				this._hide();
-			}
 		}, seconds * 1000);
 	},
 
@@ -375,6 +377,6 @@ return baseclass.extend({
 		this._generation++;
 		if (!this.isPageActive())
 			return;
-		this._show('error', String(message ?? _('Unknown error')), false);
+		this._show('error', String(message ?? _('Unknown error')));
 	},
 });

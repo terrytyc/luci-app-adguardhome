@@ -249,7 +249,7 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 	done
 )
 
-# Only a slow first transition gets two early retries. Keep
+# Only a slow first listener transition gets two early retries. Keep
 # the original number of one-second waits, including when the timer is absent.
 (
 	eval "$(function_body "$init_file" wait_for_core_stopped)"
@@ -293,19 +293,23 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 			[ "$rc" = 0 ]
 			[ "$(grep -c '^sleep:1$' "$events" || :)" = "$((misses - short))" ]
 		fi
-		probes=0
+	done
+	# Stopping has its own bounded backoff. Recheck both writer guards
+	# after each wait and use whole seconds if the short timer fails.
+	early_core_retry() { [ "$1" = stop ] || exit 1; record "early:$2"; }
+	official_stopped() { probes=$((probes + 1)); [ "$probes" -gt "$misses" ]; }
+	adguard_uid_process_exists() { return 1; }
+	for misses in 0 1 2 3 4 5 6 100; do
 		: >"$events"
-		official_stopped() { probes=$((probes + 1)); [ "$probes" -gt "$misses" ]; }
-		adguard_uid_process_exists() { return 1; }
-		rc=0
+		probes=0 rc=0 short="$misses"
+		[ "$short" -le 5 ] || short=5
 		wait_for_core_stopped || rc=$?
-		[ "$(grep -c '^early:' "$events")" = "$short" ]
-		[ "$(grep '^early:' "$events" | tail -1)" = "early:$short" ]
-		if [ "$path" = never ]; then
-			[ "$rc" = 1 ] && [ "$probes" = 12 ] || exit 1
+		[ "$(grep '^early:' "$events" || :)" = "$(printf 'early:%s\n' 15 30 60 120 240 | head -n "$short")" ]
+		if [ "$misses" = 100 ]; then
+			[ "$rc:$probes" = 1:15 ]
 			[ "$(grep -c '^sleep:1$' "$events")" = 10 ]
 		else
-			[ "$rc" = 0 ]
+			[ "$rc:$probes" = "0:$((misses + 1))" ]
 			[ "$(grep -c '^sleep:1$' "$events" || :)" = "$((misses - short))" ]
 		fi
 	done
@@ -314,7 +318,12 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 	official_stopped() { return 0; }
 	adguard_uid_process_exists() { return 0; }
 	if wait_for_core_stopped; then exit 1; fi
-	[ "$(grep -c '^early:' "$events")" = 2 ]
+	[ "$(grep -c '^early:' "$events")" = 5 ]
+	[ "$(grep -c '^sleep:1$' "$events")" = 10 ]
+	: >"$events"
+	early_core_retry() { record unavailable; return 1; }
+	if wait_for_core_stopped; then exit 1; fi
+	[ "$(grep -c '^unavailable$' "$events")" = 1 ]
 	[ "$(grep -c '^sleep:1$' "$events")" = 10 ]
 )
 
@@ -549,6 +558,10 @@ events="${test_tmp}/monitor"
 	querylog_check_running() { record "guard:$ROUND"; }
 	reconcile_core_locked() {
 		record "reconcile:$ROUND"
+		# An owned DNS change wakes the next round in two seconds. Even
+		# a stable/missing PID hint must not defer recovery for 30s.
+		# Lock waits win, failed repairs back off, due RAM writes still run.
+		case "$ROUND" in 3|6|8|9|10) DNS_APPLIED_REVISION=committed ;; esac
 		case "$ROUND" in 6|7) PW_DNS_DEFERRED=4 ;; 8|14) PW_DNS_DEFERRED=5 ;; esac
 		MONITOR_SETTINGS_READY=1
 		service_enabled=1
@@ -611,6 +624,7 @@ events="${test_tmp}/monitor"
 	monitor_wait() {
 		case "$ROUND" in
 			6|7|8|14) [ "$*" = 1 ] || exit 1 ;;
+			3|10) [ "$*" = 2 ] || exit 1 ;;
 			*) [ "$*" = 30 ] || exit 1 ;;
 		esac
 		record "state:${ROUND}:${next_writeback}:${last_interval}"

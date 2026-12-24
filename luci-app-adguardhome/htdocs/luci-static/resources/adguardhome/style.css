@@ -103,6 +103,7 @@
 
 .adguardhome-view .adguardhome-feedback {
 	position: fixed;
+	box-sizing: border-box;
 	z-index: 100;
 	bottom: calc(5rem + env(safe-area-inset-bottom, 0px));
 	left: 50%;
@@ -124,7 +125,8 @@
 }
 
 .adguardhome-view .adguardhome-feedback:empty {
-	display: none;
+	/* Keep the status region present before its first announcement. */
+	padding: 0;
 }
 
 .adguardhome-view .adguardhome-management {

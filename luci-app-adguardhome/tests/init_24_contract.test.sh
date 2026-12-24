@@ -153,6 +153,8 @@ settings_values_body="$(function_body "$init_file" settings_values_revision)"
 		fi
 	}
 	check_core_config_file() { [ "$scenario" != validation ]; }
+	mktemp() { printf '%s\n' "$protocol_tmp"; }
+	snapshot_config_file() { [ "$scenario" != backup ]; }
 	official_running() { return 0; }
 	clear_recorded_integration_locked() { touched=1; return 1; }
 	resume_yaml_runtime() { [ "$scenario" = cleanup-restored ]; }
@@ -164,7 +166,7 @@ settings_values_body="$(function_body "$init_file" settings_values_revision)"
 		[ "$1" = "$token" ] || return 1
 		printf '%s\n' "$2" >>"$states"
 	}
-	for scenario in validation settings mount stage hash-read hash-conflict cleanup cleanup-restored; do
+	for scenario in validation settings mount stage hash-read hash-conflict backup cleanup cleanup-restored; do
 		: >"$states"
 		touched=0
 		# Values from an earlier call must not affect this job's classification.

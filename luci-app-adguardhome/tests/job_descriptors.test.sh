@@ -20,7 +20,7 @@ awk -v helper_dir="$script_dir/../scripts" \
 	-f "$script_dir/../scripts/expand-helpers.awk" "$init_file" >"$test_tmp/init.expanded"
 for name in entry_metadata root_private_directory root_private_file monitor_timer_open run_bounded \
 	yaml_job_lock_file_is_private yaml_job_lock_fd_valid \
-	prepare_job_descriptors open_integration_lock_descriptor run_locked run_locked_body \
+	prepare_job_descriptors open_integration_lock_descriptor run_locked run_locked_body finish_dns_handoff \
 	installation_complete settings_update; do
 	eval "$(function_body "$test_tmp/init.expanded" "$name")"
 done
@@ -99,7 +99,7 @@ for stage_fd in 187 193; do (
 # records and lock acquisition. Stub out the underlying service operations.
 for name in yaml_job_hash_valid yaml_job_token_valid yaml_job_runtime_is_private \
 	yaml_job_file_is_private yaml_job_pending_matches write_yaml_job_state \
-	close_integration_lock_descriptor run_yaml_locked cleanup_yaml_job_stage \
+	close_integration_lock_descriptor run_yaml_locked finish_dns_handoff cleanup_yaml_job_stage \
 	yaml_update_job_locked yaml_update_job \
 	memory_writeback_locked_command memory_writeback_job_locked memory_writeback_job; do
 	eval "$(function_body "$test_tmp/init.expanded" "$name")"

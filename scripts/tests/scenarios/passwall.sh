@@ -118,12 +118,37 @@ if [ "$ram" = 0 ]; then
 	echo 'ok - local stop preserved pending edits and restored DNS'
 fi
 
+dns_supervisor() {
+	ubus -S call service list '{"name":"dnsmasq"}' | jsonfilter -e '@.dnsmasq.instances[*].pid'
+}
+
+# These restarts configure the fixture outside AGH. procd can return
+# before the previous instance exits or the new one binds both sockets.
+# Synchronize on the replacement, never retry an incorrect DNS answer.
+restart_fixture_dnsmasq() (
+	local before current
+	before=$(dns_supervisor)
+	[ -n "$before" ] || exit 1
+	/etc/init.d/dnsmasq restart || exit 1
+	for delay in 0 1 1 1; do
+		[ "$delay" = 0 ] || sleep "$delay"
+		current=$(dns_supervisor || :)
+		[ -n "$current" ] && [ "$current" != "$before" ] && [ ! -d "/proc/$before" ] || continue
+		set +u
+		. /lib/functions.sh
+		. /etc/init.d/AdGuardHome
+		config_load dhcp && wait_for_dnsmasq_frontend "${conf##*.}"
+		exit $?
+	done
+	exit 1
+)
+
 # This file adds a conditional rule, not a second default. Keep it
 # through the shared-mode APK and external restart tests below.
 echo 'server=/conditional.example.org/127.0.0.3#53' >/tmp/conditional.servers
 uci set 'dhcp.@dnsmasq[0].serversfile=/tmp/conditional.servers'
 uci commit dhcp
-/etc/init.d/dnsmasq restart
+restart_fixture_dnsmasq || fail 'External dnsmasq replacement did not become ready'
 check_answer standalone.conditional.example.org 127.0.0.1 192.0.2.10 &&
 	check_answer standalone.other.example.org 127.0.0.1 192.0.2.9 &&
 	"$coordinator" install_check || fail 'Conditional servers file disrupted ordinary DNS'
@@ -219,10 +244,6 @@ check_route() {
 		fail "Proxy query leaked after $phase"
 	fi
 	echo "ok - $phase: proxy via Xray only, direct via $target"
-}
-
-dns_supervisor() {
-	ubus -S call service list '{"name":"dnsmasq"}' | jsonfilter -e '@.dnsmasq.instances[*].pid'
 }
 
 # Simulate a dead core after procd has exhausted its respawn attempts.
@@ -533,7 +554,7 @@ if [ "$ram" = 0 ]; then
 	frag="$dir/dnsmasq-$app.conf"
 	printf 'server=127.0.0.3#53\nno-resolv\n' >"$frag"
 	saved=$(sha256sum "$frag")
-	/etc/init.d/dnsmasq restart
+	restart_fixture_dnsmasq || fail 'External dnsmasq replacement did not become ready'
 	check_answer custom.conditional.example.org 127.0.0.1 192.0.2.10 || fail 'Missing custom resolver'
 	expect_overview pending
 	front=$(dns_supervisor)
@@ -545,7 +566,7 @@ if [ "$ram" = 0 ]; then
 	rm "$frag"
 	uci delete 'dhcp.@dnsmasq[0].serversfile'
 	uci commit dhcp
-	/etc/init.d/dnsmasq restart
+	restart_fixture_dnsmasq || fail 'External dnsmasq replacement did not become ready'
 	check_answer ordinary.example.org 127.0.0.1 192.0.2.9 || fail 'Missing ordinary upstream'
 fi
 mv /tmp/uninstalled "/etc/init.d/$app"
@@ -574,6 +595,71 @@ apply_luci_settings true
 	fail 'Restart or Force Apply replaced the verified same-port system resolver'
 check_route separate-restart "$direct" "$standalone"
 [ "$(cat /tmp/pw.calls)" = start ] || fail 'Unnecessary PassWall restart in redirect mode'
+
+# Exercise the same RPCs as LuCI with the actual core, once in RAM and
+# once on disk. Every route probe uses a fresh name to avoid cache hits.
+(
+	yaml=/etc/AdGuardHome/AdGuardHome.yaml
+	runtime=/var/run/luci-app-adguardhome
+	split=$(sha256sum "$conf" "$pw/var" /tmp/direct.conf /etc/config/aghmanager)
+	check_yaml_route() {
+		check_route "$1" "$direct" "$standalone"
+		[ "$frontend" = "$(dns_supervisor)" ] && [ "$route" = "$(sha256sum /etc/config/dhcp)" ] &&
+			[ "$split" = "$(sha256sum "$conf" "$pw/var" /tmp/direct.conf /etc/config/aghmanager)" ] &&
+			[ "$(cat /tmp/pw.calls)" = start ] || fail "Changed DNS routing during $1"
+		[ -n "$pid" ] && [ "$pid" = "$(core_pid)" ] &&
+			grep -q "^$pid:" "$runtime/querylog-runtime" && [ ! -e "$runtime/querylog-paused" ] ||
+			fail "Lost the writer or its query log guard during $1"
+	}
+	pid=$(core_pid)
+	check_yaml_route before-yaml
+	for changed in true false; do
+		before=$pid
+		exec 182<"$yaml"
+		request=$(ubus -S call luci.adguardhome get_yaml | ucode -e '
+			let y = json(require("fs").stdin.read("all"));
+			if (!y.content || !y.sha256) exit(1);
+			let content = y.content;
+			if (ARGV[0] == "true") {
+				content = replace(content, /\n  cache_ttl_max: \d+\n/, "\n  cache_ttl_max: 3541\n");
+				if (content == y.content) exit(1);
+			}
+			printf("%J", { content, sha256: y.sha256 });
+		' "$changed") || fail 'Cannot prepare same-port YAML'
+		job=$(ubus -S call luci.adguardhome set_yaml "$request" | jsonfilter -e '@.token') ||
+			fail 'Same-port YAML job rejected'
+		for attempt in $(seq 1 30); do
+			reply=$(ubus -S call luci.adguardhome get_yaml_update "{\"token\":\"$job\"}") ||
+				fail 'Unable to poll YAML job'
+			[ "$(jsonfilter -s "$reply" -e '@.state')" != done ] || break
+			sleep 1
+		done
+		[ "$(jsonfilter -s "$reply" -e '@.ok')" = true ] &&
+			[ "$(jsonfilter -s "$reply" -e '@.restarted')" = "$changed" ] &&
+			grep -qx '  cache_ttl_max: 3541' "$yaml" || fail "Unexpected YAML result: $reply"
+		pid=$(core_pid)
+		if [ "$changed" = true ]; then
+			[ "$before" != "$pid" ] || fail 'Changed YAML did not replace the writer'
+		else
+			[ "$before" = "$pid" ] && [ /proc/self/fd/182 -ef "$yaml" ] ||
+				fail 'Identical YAML replaced the writer or the file'
+		fi
+		exec 182<&-
+		check_yaml_route "yaml-changed-$changed"
+	done
+
+	# Model an SSH edit which passes the port probe but fails --check-config.
+	# Check the still-serving writer before putting the good bytes back.
+	cp -p "$yaml" /tmp/yaml-good
+	sed 's/^  cache_ttl_max: 3541$/  cache_ttl_max: [/' /tmp/yaml-good >"$yaml"
+	grep -Fqx '  port: 53335' "$yaml" && grep -Fqx '  cache_ttl_max: [' "$yaml" ||
+		fail 'Invalid YAML fixture did not retain the DNS port'
+	if "$coordinator" restart; then fail 'Restart accepted malformed YAML'; fi
+	check_yaml_route yaml-rejected
+	cat /tmp/yaml-good >"$yaml"
+	cmp -s /tmp/yaml-good "$yaml" && "$coordinator" install_check || fail 'YAML restoration failed'
+	check_yaml_route yaml-restored
+)
 check_core_loss separate- "$standalone"
 
 # A frozen core still owns its sockets. Stop only the real executable,

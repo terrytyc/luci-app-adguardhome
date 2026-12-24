@@ -86,7 +86,7 @@ finish() {
 	# A signal can arrive after stop but before the pre-image is complete.
 	# Still holding all three locks, restore the previous running intent.
 	if [ "$IN_SWITCH" = 1 ] && [ -f "$MARK" ] && [ "$RESULT" = interrupted ]; then
-		recover_switch || RESULT=recovery_required
+		recover_checked || :
 	fi
 	case "$STAGE" in /usr/libexec/agh-manager/.agh-new.??????) rm -rf "$STAGE" ;; esac
 	if [ "$RESULT" != ok ]; then
@@ -255,7 +255,18 @@ journal() {
 	publish "$MARK" "$1 $RESUME $OLD $WANT $TARGET $TX" && sync
 }
 complete() {
-	sync && rm -f "$MARK" && sync && cleanup_pending
+	sync && rm -f "$MARK" && sync || return 1
+	# The transaction is durable. Retry leftover snapshots before the next
+	# switch, never attempt another restore without a journal.
+	cleanup_pending || logger -t AdGuardHome "Core snapshot cleanup deferred until the next switch" || :
+}
+complete_commit() {
+	local held
+	complete || return 1
+	if [ -f "$BASE/hold" ] && read -r held <"$BASE/hold" && [ "$held" = "$WANT" ]; then
+		rm -f "$BASE/hold" || :
+	fi
+	RESULT=ok
 }
 resume_checked() {
 	# The boot/start caller of recover performs startup itself. A failed or
@@ -298,7 +309,7 @@ recover_switch() {
 		[ -d "$PREV" ] && [ "$(cat "$PREV/version")" = "$OLD" ] &&
 			snapshot_ok "$PREV" || return 1
 		if [ "$(trust)" = "$WANT" ] && [ -s "$YAML" ]; then
-			resume_checked && complete
+			resume_checked && complete_commit
 			return
 		fi
 		mv "$PREV" "$NEXT" || return 1
@@ -314,6 +325,13 @@ recover_switch() {
 		[ ! -e "$PREV" ] && mv "$BASE/retired" "$PREV" || return 1
 	fi
 	resume_checked && complete
+}
+recover_checked() {
+	[ -e "$MARK" ] && recover_switch && return 0
+	# A failed final sync is still an error, but there is no journal to replay.
+	RESULT=failed
+	[ ! -e "$MARK" ] || RESULT=recovery_required
+	return 1
 }
 check_inactive_yaml() (
 	# The live file may be owned by either root or the service account.
@@ -345,11 +363,7 @@ activate() {
 }
 commit() {
 	[ ! -e "$PREV" ] || mv "$PREV" "$BASE/retired" || return 1
-	mv "$NEXT" "$PREV" && complete || return 1
-	if [ -f "$BASE/hold" ] && read -r held <"$BASE/hold" && [ "$held" = "$WANT" ]; then
-		rm -f "$BASE/hold" || :
-	fi
-	return 0
+	mv "$NEXT" "$PREV" && complete_commit
 }
 
 install_candidate() {
@@ -436,29 +450,27 @@ switch_core() {
 	TARGET=$(anchor) && read -r TX </proc/sys/kernel/random/uuid || fail config
 	IN_SWITCH=1
 	if ! journal preparing; then
-		[ ! -e "$MARK" ] || recover_switch || fail recovery_required
+		[ ! -e "$MARK" ] || recover_checked || exit 1
 		fail space
 	fi
 	if [ "$RESUME" = 1 ]; then
 		rc=0
 		AGH_CORE_PREFLIGHT=1 svc stop || rc=$?
 		if [ "$rc" != 0 ] || ! stopped; then
-			recover_switch || fail recovery_required
+			recover_checked || exit 1
 			case "$rc" in 3|5) fail space ;; esac
 			fail failed
 		fi
 	fi
 	if ! paths || ! capture || ! snapshot_ok "$NEXT" || ! hold_release || ! journal switching; then
-		recover_switch || fail recovery_required
+		recover_checked || exit 1
 		fail space
 	fi
 	phase switching || :
-	if activate && commit; then
-		RESULT=ok
-	elif recover_switch; then
+	if ! activate || ! commit; then
+		# Replaying an already renamed and verified candidate sets RESULT=ok.
 		RESULT=recovered
-	else
-		fail recovery_required
+		recover_checked || exit 1
 	fi
 }
 
@@ -497,7 +509,7 @@ if [ "$ACTION" = recover ]; then
 	[ -e "$MARK" ] || { RESULT=ok; exit 0; }
 	exec 7>>"$RUN/switch.lock"
 	flock -xn 7 && writer_lock || fail busy
-	recover_switch || fail recovery_required
+	recover_checked || exit 1
 	RESULT=ok
 	exit 0
 fi

@@ -228,7 +228,7 @@ monitor_pair() {
 # APK reinstall the tested version file and both scripts in place.
 release_file=/usr/share/luci-app-adguardhome/version
 release_id=$(cat "$release_file")
-prior_id=4.0.3
+prior_id=4.0.4
 [ "$prior_id" != "$release_id" ] || fail 'Monitor test must cross a release boundary'
 echo "$prior_id" >"$release_file"
 uci set 'dhcp.@dnsmasq[0].port=5053'

@@ -9,12 +9,26 @@ trap 'rm -rf "$test_tmp"' EXIT
 
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
-scanner_body="$(function_body "$init_file" adguard_uid_process_exists)"
-# Substitute only the procfs fixture root; parsing and all guards stay real.
+source_body="$(function_body "$init_file" adguard_uid_process_exists)"
+# Exercise the shell fallback even on hosts with a local ucode installation.
 # shellcheck disable=SC2016
-scanner_body="$(printf '%s\n' "$scanner_body" |
-	sed 's#/proc/\[0-9\]\*/task/\[0-9\]\*/status#"$status_root"/[0-9]*/task/[0-9]*/status#')"
+scanner_body="$(printf '%s\n' "$source_body" |
+	sed 's#/usr/bin/ucode#"$test_tmp/not-installed"#g;
+	     s#/proc/\[0-9\]\*/task/\[0-9\]\*/status#"$status_root"/[0-9]*/task/[0-9]*/status#')"
 eval "$scanner_body"
+if [ -n "${ADGUARDHOME_TEST_UCI_ROOT:-}" ]; then
+	cat >"$test_tmp/ucode" <<'EOF'
+#!/bin/sh
+exec "$UCODE_LOADER" --library-path "$UCODE_LIBRARY_PATH" "$UCODE" \
+	-L "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode" "$@"
+EOF
+	chmod +x "$test_tmp/ucode"
+	# shellcheck disable=SC2016
+	eval "$(printf '%s\n' "$source_body" |
+		sed 's/^adguard_uid_process_exists()/ucode_scan()/;
+		     s#/usr/bin/ucode#"$test_tmp/ucode"#g;
+		     s#"$ADGUARD_UID" /proc#"$ADGUARD_UID" "$status_root"#')"
+fi
 ADGUARD_UID=853
 calls="${test_tmp}/awk-calls"
 : >"$calls"
@@ -59,6 +73,9 @@ status_record() {
 expect_result() {
 	local expected="$1" reason="$2" before rc=0
 	before="$(wc -l <"$calls")"
+	if [ -x "$test_tmp/ucode" ] && [ -z "${status_mode:-}" ]; then
+		expect_ucode "$expected" "$reason"
+	fi
 	adguard_uid_process_exists || rc=$?
 	if [ "$rc" != "$expected" ]; then
 		printf 'builtin UID scan mismatch (%s): expected %s, got %s\n' \
@@ -75,11 +92,20 @@ expect_result() {
 		exit 1
 	fi
 }
+expect_ucode() {
+	local rc=0
+	ucode_scan || rc=$?
+	if [ "$rc" != "$1" ]; then
+		printf 'ucode UID scan mismatch (%s): expected %s, got %s\n' "$2" "$1" "$rc" >&2
+		exit 1
+	fi
+}
 
 new_tree
 expect_result 1 empty-procfs
 for record in \
 	'Uid: 0 0 0 0\n' \
+	'Name:\tother\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\n' \
 	'Name:\tother\nState:\tS (sleeping)\nUid:\t1000\t1000\t1000\t1000\n' \
 	'  Uid: 1000 1000 1000 1000  \n' \
 	'Uid: 1000 1000 1000 1000' \
@@ -100,6 +126,9 @@ for record in \
 done
 for record in \
 	'Uid: 853 0 0 0\n' \
+	'Name:\tUid:\nUid:\t0\t0\t0\t853\n' \
+	'Name:\ttest\nUid:\t0\t0\t0\t0\textra\n' \
+	'Uid: malformed\nUid:\t0\t0\t0\t0\n' \
 	'Uid: 0 853 0 0\n' \
 	'Uid: 0 0 853 0\n' \
 	'Uid: 0 0 0 853\n' \
@@ -130,6 +159,32 @@ expect_result 1 all-threads-quiet
 [ "$(wc -l <"$calls")" -eq "$((before + 3))" ]
 status_record 10 11 'Uid: 1000 853 1000 1000\n'
 expect_result 0 non-leader-thread
+
+if [ -x "$test_tmp/ucode" ]; then
+	new_tree
+	status_record 10 10 'Name:\tother\nUid:\t0\t0\t0\t0\n'
+	ADGUARD_UID=0 expect_ucode 0 root-target
+	file="$status_root/10/task/10/status"
+	printf '%500s\nUid: 0 0 0 1000\n' '' >"$file"
+	expect_ucode 0 truncated-last-field
+	printf 'Name:\tother\nUid:\t0\t0\t0\t0\n%1024s' '' >"$file"
+	expect_ucode 1 large-status-valid-prefix
+	rm "$file"
+	expect_ucode 1 vanished-status
+	mkdir "$file"
+	expect_ucode 0 unreadable-status
+	new_tree
+	mkdir "$status_root/10"
+	expect_ucode 1 vanished-tasks
+	: >"$status_root/10/task"
+	expect_ucode 0 unreadable-tasks
+	new_tree
+	rmdir "$status_root"
+	expect_ucode 0 missing-proc-root
+	printf '#!/bin/sh\nexit 42\n' >"$test_tmp/ucode"
+	expect_ucode 0 interpreter-failure
+	printf 'ok - bounded ucode thread scan, disappearance and fail-closed errors\n'
+fi
 
 # Deterministically model metadata races, instead of requiring a non-root test
 # runner or timing a process exit.  Only the two filesystem predicates change.

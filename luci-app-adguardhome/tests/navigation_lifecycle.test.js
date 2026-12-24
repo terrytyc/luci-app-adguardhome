@@ -383,7 +383,7 @@ async function testYamlSubmissions() {
 		'unverified': { state: 'done', ok: false, indeterminate: true, error: 'The YAML update result could not be confirmed. Check the plugin log and reload the current YAML before editing it again.' },
 		'interrupted': { state: 'done', ok: false, indeterminate: true, error: 'The YAML update was interrupted; reload the current YAML before editing it again' },
 	};
-	for (const kind of [ 'success', 'cas-rejected', 'response-lost', 'bad-token', 'reload-failure', 'missing-content', 'bad-revision', 'leave-request', 'leave-status', 'leave-reload', ...Object.keys(terminalFailures) ]) {
+	for (const kind of [ 'success', 'unchanged', 'cas-rejected', 'response-lost', 'bad-token', 'reload-failure', 'missing-content', 'bad-revision', 'leave-request', 'leave-status', 'leave-reload', ...Object.keys(terminalFailures) ]) {
 		const state = loadOperation();
 		const scope = state.operation.createPageScope();
 		const oldHash = 'a'.repeat(64), newHash = 'b'.repeat(64), token = 'c'.repeat(32);
@@ -429,9 +429,10 @@ async function testYamlSubmissions() {
 		});
 		Object.assign(view, {
 			pageScope: scope, yamlHash: oldHash, yamlPath: path, yamlEditor: { value: draft, style: {} },
+			yamlFeedback: { isConnected: true },
 			yamlLineNumbers: { style: {} }, yamlHighlight: { children: [], style: {} },
 			yamlEditorFrame: { style: { setProperty() {} }, classList: { toggle() {} } }, highlightNotice: {},
-			loadedYaml: '# active YAML\n', editorNotice: {}, draftStatus: {},
+			loadedYaml: kind === 'unchanged' ? committed : '# active YAML\n', editorNotice: {}, draftStatus: {},
 			pathValue: {}, reloadButton: {}, saveButton: {}, resetButton: {},
 		});
 		await view.saveYaml();
@@ -439,15 +440,18 @@ async function testYamlSubmissions() {
 		assert.equal(accepted, kind !== 'cas-rejected');
 		if (terminalFailures[kind])
 			assert.ok(view.translatedMessages.includes(terminalFailures[kind].error), 'fixed RPC failure messages must enter LuCI translation');
-		if (kind === 'success') {
+		if (kind === 'success' || kind === 'unchanged') {
 			assert.equal(view.yamlEditor.value, committed);
+			assert.equal(state.timerDelays[0], kind === 'unchanged' ? 650 : 1000);
 			assert.equal(view.yamlHash, newHash);
 			assert.equal(view.pathValue.textContent, '/etc/AdGuardHome/AdGuardHome.yaml');
 			assert.equal(reads, 1, 'reload the authoritative YAML after a confirmed save');
 			assert.deepEqual(polls, [ [ token ] ], 'read the completed job once without consuming it');
 			assert.equal(view.saveButton.disabled, false);
 			assert.equal(view.yamlEditor.readOnly, false);
-			assert.equal(state.rendered.at(-1).text, 'Configuration changes applied.');
+			assert.equal(view.yamlFeedback.textContent, 'Configuration changes applied.');
+			assert.equal(state.rendered.length, 1);
+			assert.equal(state.hidden(), 1);
 		} else if ([ 'reload-failure', 'leave-reload', 'missing-content', 'bad-revision' ].includes(kind)) {
 			assert.equal(view.yamlEditor.value, draft, 'failed post-save reload preserves the draft');
 			assert.equal(view.yamlHash, '');
@@ -497,6 +501,26 @@ async function testYamlSubmissions() {
 			}
 		}
 		state.operation._clearTimer();
+	}
+}
+
+async function testYamlPolling() {
+	for (const [ changed, hidden, expected ] of [
+		[ false, false, [ 650, 2000, 4000, 6000, 8000 ] ],
+		[ true, false, [ 1000, 3000, 4000, 6000, 8000 ] ],
+		[ true, true, [ 0, 2000, 4000, 6000, 8000 ] ],
+	]) {
+		const state = loadOperation();
+		state.document.hidden = hidden;
+		const timestamps = [];
+		const view = loadView('yaml', state.operation, {}, {
+			get_yaml_update() {
+				timestamps.push(state.timerDelays.reduce((sum, delay) => sum + delay, 0));
+				return timestamps.length === expected.length ? { state: 'done', ok: true } : { state: 'running' };
+			},
+		});
+		await view.waitForYamlUpdate('c'.repeat(32), state.operation.createPageScope(), changed);
+		assert.deepEqual(timestamps, expected, 'early reads must not add requests to a long YAML job');
 	}
 }
 
@@ -560,15 +584,24 @@ async function testYamlReadback() {
 			},
 			get_yaml_update: () => ({ state: 'done', ok: true, sha256: finalHash }),
 		});
-		view.render(await view.load());
+		const root = view.render(await view.load());
+		assert.ok(root.children.includes(view.yamlFeedback));
+		assert.equal(view.yamlFeedback.attrs.role, 'status');
+		view.yamlFeedback.isConnected = true;
 		const editor = view.yamlEditor;
 		Object.assign(editor, { value: draft, selectionStart: 2, selectionEnd: 6, scrollLeft: 7, scrollTop: 24 });
 		view.refreshYamlEditor();
+		assert.equal(view.beforeUnloadListenerCount(), 1);
+		assert.equal(state.listeners.get('click').length, 1);
 		await view.saveYaml();
 		assert.deepEqual(calls, [ 'read', [ 'save', draft, oldRevision ], 'read' ]);
 		if (kind === 'migrated') {
 			assert.equal(editor.value, migrated, 'the job hash identifies the final file, even if the core migrated it');
-			assert.equal(state.rendered.at(-1).text, 'Configuration changes applied.');
+			assert.equal(view.yamlFeedback.textContent, 'Configuration changes applied.');
+			assert.equal(state.rendered.length, 1, 'a successful readback must never open a second modal');
+			assert.equal(state.hidden(), 1, 'navigation must work before the success notice expires');
+			assert.equal(state.listeners.get('click').length, 0);
+			assert.equal(view.beforeUnloadListenerCount(), 0);
 		} else {
 			assert.equal(view.yamlEditor, editor);
 			assert.equal(editor.value, draft, kind);
@@ -638,6 +671,7 @@ async function testMemoryWriteback() {
 		const committed = { revision };
 		Object.assign(view, {
 			pageScope: scope, memoryWritebackAvailable: true, memoryWritebackButton: {},
+			settingsFeedback: { isConnected: true },
 			committedSettings: committed,
 			settingsMap: { draft, reset() { assert.fail('write-back must not reset form drafts'); },
 				parse() { assert.fail('write-back must not parse unsaved settings'); } },
@@ -668,7 +702,10 @@ async function testMemoryWriteback() {
 			const uncertain = [ 'bad-token', 'request-lost', 'status-lost', 'indeterminate', 'missing-acceptance', 'missing-outcome' ].includes(kind);
 			assert.equal(view.memoryWritebackButton.disabled, uncertain);
 			if (kind === 'success' || kind === 'reused') {
-				assert.equal(state.rendered.at(-1).text, 'Memory data written back.');
+				assert.equal(view.settingsFeedback.textContent, 'Memory data written back.');
+				assert.equal(state.timerDelays[0], 650, 'let a short write-back finish before polling');
+				assert.equal(state.rendered.length, 1);
+				assert.equal(state.hidden(), 1);
 				assert.deepEqual(calls, [ [ 'writeback', revision ], [ 'status', token ] ]);
 			} else {
 				assert.match(state.rendered.at(-1).text, /Unable to write back memory data:/);
@@ -1872,6 +1909,7 @@ async function main() {
 
 	await testYamlTemplateReset();
 	await testYamlSubmissions();
+	await testYamlPolling();
 	await testYamlPayloadLimits();
 	await testYamlReadback();
 	await testMemoryWriteback();

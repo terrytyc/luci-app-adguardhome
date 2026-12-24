@@ -53,24 +53,24 @@ apk add --upgrade luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-
 
 ### 带核心的单文件 APK
 
-[4.0.4 完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.4/luci-app-adguardhome-manager-4.0.4-r1-x86_64-full.apk) 供 **x86_64 首装** 使用。管理器、简体中文和 [AdGuard Home 官方 Linux amd64 v1.0.3](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) 在同一个包中。插件版本仍是 4.0.4，APK 修订号为 r1。固件打包使用独立的签名索引 `/firmware/packages.adb`，包含完整版及配套中文包。固件首次启动会在本机校验并释放核心。路由器只订阅上方普通源，后续升级保留受管核心。
+[4.0.5 完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.5/luci-app-adguardhome-manager-4.0.5-r1-x86_64-full.apk) 供 **x86_64 首装** 使用。管理器、简体中文和 [AdGuard Home 官方 Linux amd64 v1.0.3](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) 在同一个包中。插件版本仍是 4.0.5，APK 修订号为 r1。固件打包使用独立的签名索引 `/firmware/packages.adb`，包含完整版及配套中文包。固件首次启动会在本机校验并释放核心。路由器只订阅上方普通源，后续升级保留受管核心。
 
-1. 在电脑上下载完整版及其 [.sha256 校验文件](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.4/luci-app-adguardhome-manager-4.0.4-r1-x86_64-full.apk.sha256)。将本项目[签名公钥](keys/public-key.pem)放到路由器的 `/etc/apk/keys/terrytyc-adguardhome.pem`。已配置本项目软件源的设备可复用原公钥。
+1. 在电脑上下载完整版及其 [.sha256 校验文件](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.5/luci-app-adguardhome-manager-4.0.5-r1-x86_64-full.apk.sha256)。将本项目[签名公钥](keys/public-key.pem)放到路由器的 `/etc/apk/keys/terrytyc-adguardhome.pem`。已配置本项目软件源的设备可复用原公钥。
 2. 在 LuCI 软件包管理器上传完整 APK。安装时不从 GitHub 下载核心。系统仍须已装依赖或能使用匹配的固件软件源，包含 rsync、flock、curl、gpgv2 和 ucode-mod-digest 等。完全断网且缺少依赖时请用下方离线套件。
 3. 在「服务 → AdGuard Home」核对已安装的核心，设置密码和 DNS 集成方式后启用。受管核心和 APK 内的首装归档分开保存，后者约占 12.3 MiB。重装会保留已验证的受管核心。日后通过「核心管理」在线检查或下载新版本仍需访问 GitHub。
 
-**后续更新**　直接上传文件可能把 APK world 锁定在这个文件的摘要。按上文配置好项目软件源后，运行以下命令改为按版本更新，并为将来的轻量主包安装独立中文包。最低版本约束可防止退回较低的 4.0.4 主包。
+**后续更新**　直接上传文件可能把 APK world 锁定在这个文件的摘要。按上文配置好项目软件源后，运行以下命令改为按版本更新，并为将来的轻量主包安装独立中文包。最低版本约束可防止退回较低的 4.0.5 主包。
 
 ```sh
-apk add --upgrade 'luci-app-adguardhome-manager>=4.0.4-r1' luci-i18n-adguardhome-manager-zh-cn
+apk add --upgrade 'luci-app-adguardhome-manager>=4.0.5-r1' luci-i18n-adguardhome-manager-zh-cn
 ```
 
 ### 含官方核心的离线首装
 
-从 [4.0.4 发布页](https://github.com/terrytyc/luci-app-adguardhome/releases/tag/v4.0.4) 下载 `adguardhome-manager-4.0.4-linux-amd64-offline.tar.gz` 和同名的 `.sha256` 校验文件。将两个文件放进路由器上的独立目录，在该目录执行以下命令。
+从 [4.0.5 发布页](https://github.com/terrytyc/luci-app-adguardhome/releases/tag/v4.0.5) 下载 `adguardhome-manager-4.0.5-linux-amd64-offline.tar.gz` 和同名的 `.sha256` 校验文件。将两个文件放进路由器上的独立目录，在该目录执行以下命令。
 
 ```sh
-file=adguardhome-manager-4.0.4-linux-amd64-offline.tar.gz
+file=adguardhome-manager-4.0.5-linux-amd64-offline.tar.gz
 sha256sum -c "$file.sha256" && tar -xzf "$file" && sh "${file%.tar.gz}/install.sh"
 ```
 
@@ -78,7 +78,7 @@ sha256sum -c "$file.sha256" && tar -xzf "$file" && sh "${file%.tar.gz}/install.s
 
 ### 更新和回滚
 
-4.0.4 在管理器版本变化时让系统重新载入两个监控脚本。满足热升级条件时，核心和 DNS 仍可持续运行。普通应用不会重复替换同版本监控。
+4.0.4 起，在管理器版本变化时让系统重新载入两个监控脚本。满足热升级条件时，核心和 DNS 仍可持续运行。普通应用不会重复替换同版本监控。
 
 插件和中文包通过 APK 更新。核心管理页可检查最新稳定版、安装、升级及回滚。默认每天按路由器本地时间 04:00 检查一次，安装前需要手动确认。下载包校验 SHA-256，解压后再验证官方二进制签名。切换运行中的核心会短暂停服。**手动回滚同时恢复相应版本的 YAML 和 data，之后的修改可能丢失。**
 
@@ -110,7 +110,9 @@ sha256sum -c "$file.sha256" && tar -xzf "$file" && sh "${file%.tar.gz}/install.s
 
 普通应用和切换 DNS 接入方式会先核对核心进程、启动配置、数据目录和监听状态。能够复用已稳定运行的核心时，切换只更新接入链路。重启后，同一个核心进程的 TCP 和 UDP 监听必须连续三次通过检查。首次启动时核心可能重新整理 YAML。对于已验证的默认模板转换，插件会核对转换前后两份文件的完整摘要。自定义 YAML 发生其他改写时，下一次普通应用可能保守地重新启动一次。设置页确认成功后会立即恢复操作，短暂显示结果。如果在 SSH 里改过设置，先记下要保留的草稿，再点“重置”读取最新值。切回页面时不会自动覆盖草稿。升级插件后请刷新原先打开的 LuCI 页面。
 
-4.0.3 起，在 dnsmasq 上游模式下，强制应用或修改详细日志等操作需要重启核心。若接管状态正常，工作目录、模式和监听端口也符合复用条件，插件会保留原有转发配置。核心重新监听前，少量直连查询可能需要重试。若启动迟迟未就绪，插件会撤销接管。主动停用时，若勾选了直连 DNS 联动，插件会在关闭旧监听前尝试通知使用自动直连 DNS 的 PassWall 或 PassWall2。
+4.0.5 起，YAML、账号和内存回写成功后在页面内提示，可直接切换页面。同目录、同模式下重启运行中的核心会先检查 YAML。普通语法错误会中止重启，保留当前服务。
+
+4.0.3 起，在 dnsmasq 上游模式下，强制应用或修改详细日志等操作需要重启核心。若接管状态正常，工作目录、模式和监听端口也符合复用条件，插件会保留原有转发配置。同端口保存 YAML 也会复用已核实的链路。满足条件时，插件会启动临时 dnsmasq，为发往 127.0.0.1 上原 AGH 端口的 UDP 查询提供短时重试。它不缓存应答，只向原端口查询。临时 nftables 规则只匹配回环流量，带有超时限制，任务结束自动清理。该保护不覆盖 TCP、IPv6、端口变更、迁移和独立的停止与启动。组件不支持时沿用常规重启，客户端可能需要重试。若启动迟迟未就绪，插件会撤销接管。主动停用时，若勾选了直连 DNS 联动，插件会在关闭旧监听前尝试通知使用自动直连 DNS 的 PassWall 或 PassWall2。
 
 启用服务后，即使 DNS 模式选“无”且定时回写设为 `0`，插件也会监测查询日志占用的空间。关闭定时回写仍可手动回写，正常停止时也会回写。通过 SSH 修改 UCI 后，请执行 `/etc/init.d/AdGuardHome reload` 应用设置。手改 YAML 里的 DNS 端口后，如果重启因空间不足被拒，只要原核心、原监听和接管记录仍匹配，监控会保留旧入口。释放空间后请再次执行 `/etc/init.d/AdGuardHome restart` 使新端口生效。
 

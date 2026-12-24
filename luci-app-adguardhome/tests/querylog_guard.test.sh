@@ -417,6 +417,24 @@ exec 187>&-
 		esac
 		rm "$pause_file" "$alerts"
 	done
+	# Only the first unverified binding inside a coordinator transaction
+	# can defer its warning. Keep protection paused and cap the grace.
+	(
+		INTEGRATION_LOCK="$fixture/held"
+		exec 8>"$INTEGRATION_LOCK"
+		flock -x 8
+		querylog_check_running() { return 3; }
+		monitor_wait() {
+			[ -e "$pause_file" ] || exit 92
+			case "$1" in
+				5) [ ! -e "$alerts" ] || exit 93 ;;
+				15) grep -q 'process is unverified' "$alerts" && exit 0; exit 94 ;;
+				*) exit 95 ;;
+			esac
+		}
+		querylog_monitor
+	)
+	rm "$pause_file" "$alerts"
 	querylog_check_running() { QUERYLOG_CHECK_STAGE="space probe"; return 124; }
 	(querylog_monitor)
 	[ -e "$pause_file" ]

@@ -77,6 +77,10 @@ run_bounded() {
 		[ "${FAIL_TRANSFER:-0}" != 1 ] || return 1
 		[ "$executable" = /usr/bin/rsync ] || return 1
 		LC_ALL=C "$executable" --stats "$@" <"$temporary/excludes" >"$temporary/stats"
+	elif [ "$operation" = AGHDataPlan ] && [ "$executable" = /usr/bin/ucode ]; then
+		[ "$1" = /usr/share/luci-app-adguardhome/querylog.uc ] || return 1
+		shift
+		planner "$@"
 	elif [ "$executable" = /bin/sh ]; then
 		busybox ash "$@"
 	else
@@ -363,6 +367,79 @@ eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_copy_s
 eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" memory_save_stopped_data_locked)"
 memory_durability_barrier() { :; }
 memory_quarantine_stopped_conflicts_locked() { return 1; }
+# A warm restart may move byte comparisons before stop, but never infer
+# equality from size and mtime. Exercise the real planner and rsync stdin.
+if [ -n "${ADGUARDHOME_TEST_UCI_ROOT:-}" ] && [ "$(id -u)" = 0 ]; then (
+	for name in memory_writeback_plan memory_restart_space; do
+		eval "$(function_body "$script_dir/../root/etc/init.d/AdGuardHome" "$name")"
+	done
+	planner() {
+		"$UCODE_LOADER" --library-path "$UCODE_LIBRARY_PATH" "$UCODE" \
+			-L "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode" \
+			"$script_dir/../root/usr/share/luci-app-adguardhome/querylog.uc" "$@"
+	}
+	MEMORY_WORK_DIR="$temporary/hot" MEMORY_BACKING_WORK_DIR="$temporary/disk"
+	persistent_work_dir="$MEMORY_BACKING_WORK_DIR" MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
+	source="$MEMORY_DATA_DIR" target="$persistent_work_dir/data"
+	mkdir -p "$source/filters" "$target/filters"
+	printf 'querylog:\n  dir_path: ""\nfilters: []\n' >"$persistent_work_dir/AdGuardHome.yaml"
+	for name in querylog.json.1 querylog.json stats.db filters/1.txt diff.txt edited.txt replaced.txt; do
+		dd if=/dev/zero of="$source/$name" bs=65536 count=16 2>/dev/null
+		cp -p "$source/$name" "$target/$name"
+	done
+	printf x | dd of="$source/diff.txt" bs=1 seek=1048575 conv=notrunc 2>/dev/null
+	touch -r "$target/diff.txt" "$source/diff.txt"
+	printf 'obsolete\n' >"$source/filters/20.txt.old"
+	chown -R 853:853 "$source" "$target"
+	sleep 2
+	DNS_HANDOFF=allow service_enabled=1 memory_requested=1 MEMORY_STATE_VALIDATED=1
+	OFFICIAL_CONFIG=aghmanager
+	root_private_directory() { return 1; }
+	querylog_writer_current() { return 0; }
+	querylog_load_binding() { AGH_QUERYLOG_BINDING="$(planner bind "$persistent_work_dir")"; }
+	uci_config_revision() { echo revision; }
+	uci_revision_matches() { return 0; }
+	memory_restart_space upgrade
+	[ -z "$RAM_RESTART_PAIRS" ]
+	AGH_CORE_TRANSACTION=1 memory_restart_space
+	[ -z "$RAM_RESTART_PAIRS" ]
+	AGH_PLUGIN_UPGRADE=1 memory_restart_space
+	[ -z "$RAM_RESTART_PAIRS" ]
+	requested_memory=0 memory_restart_space
+	[ -z "$RAM_RESTART_PAIRS" ]
+	requested_work_dir=/new-path memory_restart_space
+	[ -z "$RAM_RESTART_PAIRS" ]
+	(
+		memory_writeback_plan() {
+			[ "$3" = preview ] && [ -z "${4:-}" ]
+		}
+		memory_restart_space
+		[ -z "$RAM_RESTART_PAIRS" ]
+	)
+	memory_restart_space
+	[ -n "$RAM_RESTART_PAIRS" ]
+	# Expired or mismatched data-root identities force a full comparison
+	# even when the individual file stamps would still match.
+	for invalid in "restart:1,1,${RAM_RESTART_PAIRS#*,*,}" \
+			"$(printf '%s' "$RAM_RESTART_PAIRS" | cut -d, -f1,2),0,${RAM_RESTART_PAIRS#*,*,*,}"; do
+		plan="$(memory_writeback_plan "$source" "$target" stopped "$invalid")"
+		case "$plan" in *'|'*) exit 1 ;; esac
+	done
+	printf y | dd of="$source/edited.txt" conv=notrunc 2>/dev/null
+	touch -r "$target/edited.txt" "$source/edited.txt"
+	cp -p "$target/replaced.txt" "$target/new"
+	mv "$target/new" "$target/replaced.txt"
+	memory_copy_stopped_data_locked restart
+	[ -z "$RAM_RESTART_PAIRS" ]
+	[ "$(sort "$temporary/excludes")" = "$(printf '/filters/1.txt\n/filters/20.txt.old\n/querylog.json.1')" ]
+	cmp "$source/diff.txt" "$target/diff.txt"
+	cmp "$source/edited.txt" "$target/edited.txt"
+	memory_restart_space
+	[ -n "$RAM_RESTART_PAIRS" ]
+	memory_copy_stopped_data_locked
+	[ ! -s "$temporary/excludes" ]
+	echo 'ok - one-time restart checks, actual byte equality and changed files'
+) fi
 printf 'filters:\n  - id: 200\n    url: https://example.org/rules\n' >"$MEMORY_BACKING_WORK_DIR/AdGuardHome.yaml"
 # No YAML parser or prune pipeline is needed for paired backups. A previous
 # plan that now disagrees must still prevent retiring the RAM generation.

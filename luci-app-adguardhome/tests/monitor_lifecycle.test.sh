@@ -343,53 +343,91 @@ done
 	[ ! -s "$MONITOR_TEST_OFFICIAL_LOG" ]
 )
 
-# A full restart finishes the stopped-core/data boundary, deletes the old
-# coordinator once, and waits for procd before declaring the new monitor.
+# Force Apply only retires the old monitors after the actual orchestration
+# path has restored DNS, published the writer and prepared the new map.
 (
 	eval "$(function_body "$init_file" restart_wrapper_locked)"
+	eval "$(function_body "$init_file" retire_monitor_instances_locked)"
+	eval "$(function_body "$init_file" coordinator_present)"
 	events="$test_tmp/full-restart-events"
+	TEST_RAM=0 TEST_ENABLED=1
 	early_core_retry() { printf 'early\n' >>"$events"; [ "$scenario" != timer-failed ]; }
-	log_error() { printf 'timeout\n' >>"$events"; }
+	log_error() { printf 'error\n' >>"$events"; }
 	stop_wrapper_locked() { printf 'stop-data\n' >>"$events"; [ "$scenario" != stop-failed ]; }
-	orchestrate_core_locked() { [ "$2" = stopped ] || return 1; printf 'start\n' >>"$events"; }
-	jsonfilter() { cat; }
+	official_unregistered() { return 0; }
+	adguard_uid_process_exists() { return 1; }
+	start_official_core() { printf 'start\n' >>"$events"; [ "$scenario" != start-failed ]; }
+	apply_integration_locked() { printf 'dns\n' >>"$events"; }
+	record_ready_core_runtime() { printf 'binding\n' >>"$events"; }
+	json_dump() {
+		printf 'prepare\n' >>"$events"
+		[ "$scenario" != prepare-failed ] || return 1
+		printf '%s\n' "$TX_DEFINITION"
+	}
+	jsonfilter() {
+		IFS= read -r listing && [ "$listing" = '{"AdGuardHome":{}}' ] || return 1
+		printf '{}\n'
+	}
 	sleep() { printf 'wait\n' >>"$events"; }
 	ubus() {
 		case "$*" in
-			*'service delete'*) printf 'delete\n' >>"$events" ;;
+			*'service set'*)
+				if [ "$TEST_ENABLED" = 1 ]; then
+					[ "$4" = "$expected" ] || return 1
+				else
+					[ -z "$4" ] || return 1
+				fi
+				printf 'submit\n' >>"$events"
+				[ "$scenario" != submit-failed ] ;;
+			*'service delete'*) printf 'delete\n' >>"$events"; [ "$scenario" != delete-failed ] ;;
 			*'service list'*)
 				[ "$scenario" != query-failed ] || return 1
 				count="$(cat "$test_tmp/queries")"
 				printf '%s\n' "$((count + 1))" >"$test_tmp/queries"
-				[ "$count" -ge "$cleared" ] || printf 'registered\n'
+				if [ "$scenario:$count" = malformed:1 ]; then
+					printf '{\n'
+				elif [ "$count" -ge "$cleared" ]; then
+					printf '{}\n'
+				else
+					printf '{"AdGuardHome":{}}\n'
+				fi
 				;;
 			*) return 1 ;;
 		esac
 	}
-	for scenario in immediate normal slow timer-failed stuck stop-failed query-failed; do
+	for scenario in absent immediate normal slow timer-failed stuck stop-failed start-failed \
+			prepare-failed query-failed delete-failed malformed submit-failed disabled; do
 		: >"$events"
 		printf '0\n' >"$test_tmp/queries"
-		cleared=2
+		cleared=2 prefix='stop-data\nstart\ndns\nbinding\nprepare' suffix='\ndelete\nearly\nsubmit'
 		case "$scenario" in
-			immediate) cleared=1; expected='stop-data\ndelete\nstart' ;;
-			normal) expected='stop-data\ndelete\nearly\nstart' ;;
-			slow) cleared=3; expected='stop-data\ndelete\nearly\nwait\nstart' ;;
-			timer-failed) expected='stop-data\ndelete\nearly\nwait\nstart' ;;
+			absent) cleared=0; suffix='\nsubmit' ;;
+			immediate) cleared=1; suffix='\ndelete\nsubmit' ;;
+			slow) cleared=3; suffix='\ndelete\nearly\nwait\nsubmit' ;;
+			timer-failed) suffix='\ndelete\nearly\nwait\nsubmit' ;;
+			disabled) TEST_ENABLED=0; prefix='stop-data\nprepare' ;;
 			stuck) cleared=99 ;;
 		esac
 		case "$scenario" in
-			stop-failed|query-failed)
+			stop-failed|start-failed|prepare-failed|query-failed|delete-failed|malformed|submit-failed)
 				if restart_wrapper_locked; then exit 1; fi
-				[ "$(cat "$events")" = stop-data ] ;;
+				case "$scenario" in
+					stop-failed) prefix=stop-data ;;
+					start-failed) prefix='stop-data\nstart\nerror' ;;
+					delete-failed|malformed) prefix="$prefix\ndelete" ;;
+					submit-failed) prefix="$prefix$suffix" ;;
+				esac
+				[ "$(cat "$events")" = "$(printf '%b' "$prefix")" ] ;;
 			stuck)
 				if restart_wrapper_locked; then exit 1; fi
 				[ "$(grep -c '^wait$' "$events")" = 10 ]
 				[ "$(grep -c '^early$' "$events")" = 1 ]
-				[ "$(tail -n 1 "$events")" = timeout ]
-				! grep -q '^start$' "$events" ;;
+				[ "$(tail -n 1 "$events")" = error ]
+				[ "$(head -n 5 "$events")" = "$(printf '%b' "$prefix")" ]
+				! grep -q '^submit$' "$events" ;;
 			*)
 				restart_wrapper_locked
-				[ "$(cat "$events")" = "$(printf '%b' "$expected")" ] ;;
+				[ "$(cat "$events")" = "$(printf '%b' "$prefix$suffix")" ] ;;
 		esac
 	done
 )

@@ -40,7 +40,7 @@ if (process.env.AGH_APK_CSS)
 	styles.push([ 'apk', read(process.env.AGH_APK_CSS) ]);
 
 // Exercise the real load, render, input and stylesheet callbacks. Only LuCI
-// helpers and the read RPC are stubbed. All requests stay inside Playwright.
+// helpers and the YAML RPCs are stubbed. All requests stay inside Playwright.
 async function mount(page, stylesheet, label) {
 	const requests = [];
 	await page.route('**/*', route => {
@@ -69,12 +69,36 @@ async function mount(page, stylesheet, label) {
 			return node;
 		};
 		const L = { resource: value => value, hasViewPermission: () => true };
-		const ui = { createHandlerFn: () => () => {} };
+		const overlay = E('div', { id: 'modal_overlay' });
+		overlay.style.cssText = 'position:fixed;inset:0;z-index:9999;place-items:center;display:none';
+		document.body.append(overlay);
+		const ui = {
+			createHandlerFn: (view, method) => () => view[method](),
+			showModal(title, children) {
+				const dialog = E('div', {}, [ E('h4', {}, title) ].concat(children));
+				overlay.replaceChildren(dialog);
+				document.body.classList.add('modal-overlay-active');
+				overlay.style.display = 'grid';
+				return dialog;
+			},
+			hideModal() {
+				document.body.classList.remove('modal-overlay-active');
+				overlay.style.display = 'none';
+			},
+		};
 		const extend = { extend: definition => definition };
-		const rpc = { declare: ({ method }) => async () => {
-			if (method !== 'get_yaml')
-				throw new Error('Unexpected RPC ' + method);
-			return { content: 'dns:\n  port: 53335\n', sha256: 'a'.repeat(64), path: '/fixture/AdGuardHome.yaml' };
+		let content = 'dns:\n  port: 53335\n';
+		const digest = 'd'.repeat(64);
+		const rpc = { declare: ({ method }) => async next => {
+			if (method === 'get_yaml')
+				return { content, sha256: 'a'.repeat(64), content_sha256: digest, path: '/fixture/AdGuardHome.yaml' };
+			if (method === 'set_yaml') {
+				content = next;
+				return { accepted: true, token: 'c'.repeat(32) };
+			}
+			if (method === 'get_yaml_update')
+				return { state: 'done', ok: true, sha256: digest };
+			throw new Error('Unexpected RPC ' + method);
 		} };
 		const operation = new Function('baseclass', 'ui', 'L', 'E', '_', sources.operation)(
 			extend, ui, L, E, text => text);
@@ -357,6 +381,41 @@ async function checkDraft(page, mobile, native, override) {
 	assert.deepEqual(await page.evaluate(() => window.snapshot()), snapshot);
 }
 
+async function checkSaveNavigation(page, mobile) {
+	await page.locator('textarea').fill('dns:\n  port: 5354\n');
+	await page.locator('.adguardhome-actions .cbi-button-positive').click();
+	await page.locator('#modal_overlay .cbi-button-positive').click();
+	await page.waitForFunction(() => !app.operationBusy && !app.hasDraft());
+	// Put a navigation control directly underneath the notice. A locator
+	// click would retry until an overlay timed out, masking a lost first tap.
+	const point = await page.evaluate(() => {
+		const notice = document.querySelector('.adguardhome-feedback[role="status"]');
+		if (!notice?.textContent || document.body.classList.contains('modal-overlay-active'))
+			throw new Error('Save must release its modal immediately and announce success');
+		const rect = notice.getBoundingClientRect();
+		if (!rect.width || !rect.height || getComputedStyle(notice).pointerEvents !== 'none')
+			throw new Error('Expected a visible, click-through status notice');
+		const link = document.createElement('a');
+		link.href = '#overview';
+		link.textContent = 'Overview';
+		link.style.cssText = 'position:fixed;display:block;z-index:99;left:' + rect.left + 'px;top:' +
+			rect.top + 'px;width:' + rect.width + 'px;height:' + rect.height + 'px';
+		link.addEventListener('click', event => {
+			event.preventDefault();
+			document.body.dataset.navigated = notice.textContent ? 'immediate' : 'late';
+		});
+		document.body.append(link);
+		return { x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 };
+	});
+	if (mobile)
+		await page.touchscreen.tap(point.x, point.y);
+	else
+		await page.mouse.click(point.x, point.y);
+	// Some touch engines dispatch the synthesized click after touchend.
+	await page.waitForFunction(() => document.body.dataset.navigated, null, { timeout: 1500 });
+	assert.equal(await page.getAttribute('body', 'data-navigated'), 'immediate');
+}
+
 async function benchmark(page) {
 	for (const count of [ 100, 1000, 5000, 5001 ]) {
 		const result = await page.evaluate(async count => {
@@ -429,6 +488,8 @@ async function run(name) {
 				if (!override)
 					await checkCaret(page, mobile);
 				await checkDraft(page, mobile, native, override);
+				if (!native && !override)
+					await checkSaveNavigation(page, mobile);
 				assert.deepEqual(errors, []);
 				await page.close();
 			}

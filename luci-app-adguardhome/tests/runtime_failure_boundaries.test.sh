@@ -258,7 +258,7 @@ done
 	resume_yaml_runtime() { printf 'resume:%s\n' "$1" >>"$events"; }
 	sync_monitor_instance() { printf 'monitors\n' >>"$events"; }
 	log_error() { printf 'error:%s\n' "$*" >>"$events"; }
-	# Force Apply removes both monitors before reaching the write-back.
+	# Force Apply must retain both monitors through a failed write-back.
 	eval "$(function_body "$init_file" restart_wrapper_locked)"
 	stop_wrapper_locked() { [ "$*" = '0 restart' ]; }
 	adguard_uid_process_exists() { return 1; }
@@ -278,9 +278,10 @@ done
 			printf 'orchestrator accepted a failed stopped RAM write-back\n' >&2
 			exit 1
 		fi
-		expected='delete\nservice:disable\ncleanup\n'
+		expected='service:disable\ncleanup\n'
 		[ "$official" = '{}' ] || expected="${expected}service:stop\nwait\n"
-		[ "$(cat "$events")" = "$(printf '%b' "${expected}copy\nresume:1\nmonitors")" ] || {
+		[ "$registered" = 1 ] &&
+			[ "$(cat "$events")" = "$(printf '%b' "${expected}copy\nresume:1\nmonitors")" ] || {
 			printf 'orchestrator did not restore service after stopped RAM write-back failure\n' >&2
 			exit 1
 		}

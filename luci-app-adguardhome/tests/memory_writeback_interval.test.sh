@@ -249,7 +249,7 @@ if grep -Fq -- 'memory_begin_live_checkpoint' "$init_file"; then
 fi
 # A normal wrapper restart directly copies to the persistent data directory without
 # tearing down the RAM generation; an orderly stop performs full deactivation.
-printf '%s\n' "$orchestrate_body" | grep -Fq -- 'if ! memory_copy_stopped_data_locked; then' || {
+printf '%s\n' "$orchestrate_body" | grep -Fq -- 'if ! memory_copy_stopped_data_locked restart; then' || {
 	printf 'normal restart no longer writes stopped RAM data directly\n' >&2
 	exit 1
 }

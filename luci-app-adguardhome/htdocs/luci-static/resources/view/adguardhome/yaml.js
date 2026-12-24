@@ -297,6 +297,7 @@ return view.extend({
 		window.addEventListener('orientationchange', checkLayout);
 		window.document?.fonts?.addEventListener('loadingdone', checkLayout);
 		this.editorNotice = E('p', { class: 'adguardhome-warning', role: 'status', hidden: true });
+		this.yamlFeedback = E('div', { class: 'adguardhome-feedback', role: 'status' });
 		this.draftStatus = E('span', { class: 'adguardhome-draft', role: 'status', hidden: true }, _('Unsaved changes'));
 		this.highlightNotice = E('span', { hidden: true }, [
 			_('Syntax highlighting is off for large files or very long lines. Editing and validation remain available.'), ' ',
@@ -431,6 +432,7 @@ return view.extend({
 					this.saveButton,
 				]),
 			]),
+			this.yamlFeedback,
 		]);
 		return pageScope.attach(root, dispose);
 	},
@@ -809,7 +811,7 @@ return view.extend({
 			if (accepted?.accepted !== true || typeof accepted.token !== 'string' || !/^[0-9a-f]{32}$/.test(accepted.token))
 				throw uncertainYamlUpdateError();
 
-			const result = await this.waitForYamlUpdate(accepted.token, scope);
+			const result = await this.waitForYamlUpdate(accepted.token, scope, content !== this.loadedYaml);
 			if (result?.indeterminate === true)
 				throw uncertainYamlUpdateError(typeof result?.error === 'string' && result.error
 					? _(result.error)
@@ -839,7 +841,7 @@ return view.extend({
 				);
 				return;
 			}
-			operation.success(undefined, operationTicket);
+			operation.success(undefined, operationTicket, this.yamlFeedback);
 		} catch (error) {
 			if (operation.isPageInactiveError(error) || !operation.isPageActive(scope))
 				return;
@@ -892,12 +894,12 @@ return view.extend({
 		}
 	},
 
-	async waitForYamlUpdate(token, scope) {
+	async waitForYamlUpdate(token, scope, changed) {
 		return operation.waitForJob(callGetYamlUpdate, token, scope, {
 			unknown: _('The YAML update returned an unknown job state.'),
 			unavailable: _('The YAML update is still running, but its status is temporarily unavailable: %s. Do not submit it again; reload this page later.'),
 			pending: _('The YAML update is still running. Do not submit it again; reload this page later.'),
-		}, uncertainYamlUpdateError);
+		}, uncertainYamlUpdateError, changed ? operation.yamlChangeDelays : operation.writeDelays);
 	},
 
 	handleSaveApply: null,
