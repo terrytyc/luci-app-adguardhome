@@ -20,7 +20,7 @@ cp -a "$runtime/lib/functions.sh" "$runtime/lib/functions" "$runtime/lib/config"
 cp -a "$runtime/usr/lib/ucode" "$root/usr/lib/"
 cp -P "$runtime/usr/lib"/*.so* "$root/usr/lib/"
 cp "$runtime/sbin/"{uci,procd,ubusd,ujail,validate_data} "$root/sbin/"
-cp "$runtime/usr/bin/"{ucode,AdGuardHome,jshn,jsonfilter} "$root/usr/bin/"
+cp "$runtime/usr/bin/"{ucode,jshn,jsonfilter} "$root/usr/bin/"
 mkdir -p "$root/usr/sbin"
 if [[ -x $runtime/usr/sbin/dnsmasq ]]; then
 	cp "$runtime/usr/sbin/dnsmasq" "$root/usr/sbin/"
@@ -42,8 +42,34 @@ cp "$runtime/usr/share/libubox/jshn.sh" "$root/usr/share/libubox/"
 cp "$runtime/etc/"{rc.common,hosts} "$root/etc/"
 printf '\n192.0.2.43 upgrade.test\n' >> "$root/etc/hosts"
 cp -a "$runtime/etc/capabilities" "$root/etc/"
-cp "$runtime/etc/init.d/adguardhome" "$root/etc/init.d/"
-cp "$runtime/etc/config/"{adguardhome,firewall,dhcp} "$root/etc/config/"
+# Install a separate native firmware package so ownership checks see the
+# actual APK database. No package owns the manager's executable.
+mkdir -p "$temporary/vendor/etc/"{init.d,config,capabilities} "$temporary/vendor/usr/bin"
+cp "$runtime/usr/bin/AdGuardHome" "$temporary/vendor/usr/bin/"
+mv "$root/etc/capabilities/adguardhome.json" "$temporary/vendor/etc/capabilities/"
+cp "$runtime/etc/init.d/adguardhome" "$temporary/vendor/etc/init.d/"
+cp "$runtime/etc/config/adguardhome" "$temporary/vendor/etc/config/"
+cat > "$temporary/vendor-post-upgrade" <<'SH'
+#!/bin/sh
+set -e
+# Model the distribution package's post-upgrade autostart. Use a supervised
+# sleeping instance so the firmware service cannot initialize user data.
+uci set adguardhome.config.enabled=1
+uci commit adguardhome
+/etc/init.d/adguardhome enable
+ubus call service set '{"name":"adguardhome","instances":{"adguardhome":{"command":["/bin/sleep","60"]}}}'
+touch /tmp/vendor-restarted
+SH
+"$apk" mkpkg --info name:adguardhome --info version:1.0.0-r1 --info arch:noarch \
+	--files "$temporary/vendor" --script "post-upgrade:$temporary/vendor-post-upgrade" \
+	--output "$temporary/adguardhome-1.0.0-r1.apk" >/dev/null
+mkdir -p "$temporary/unrelated/usr/share"
+echo unrelated > "$temporary/unrelated/usr/share/unrelated"
+"$apk" mkpkg --info name:unrelated --info version:1-r0 --info arch:noarch \
+	--files "$temporary/unrelated" --output "$temporary/unrelated-1-r0.apk" >/dev/null
+"$apk" mkndx --allow-untrusted --output "$temporary/packages.adb" \
+	"$temporary/adguardhome-1.0.0-r1.apk" "$temporary/unrelated-1-r0.apk" >/dev/null
+cp "$runtime/etc/config/"{firewall,dhcp} "$root/etc/config/"
 cp "$busybox" "$root/bin/busybox-static"
 chroot "$root" /bin/busybox-static --install -s /bin
 # Never write through applet links: replace the link itself before copying.
@@ -68,7 +94,7 @@ printf '#!/bin/sh\n[ "$1" = reload ]\n' > "$root/etc/init.d/rpcd"
 chmod 0755 "$root/etc/init.d/rpcd"
 
 {
-	printf 'PKG_NAME:=luci-app-adguardhome\ninclude %s/scripts/*.mk\n' "$package"
+	printf 'PKG_NAME:=luci-app-adguardhome-manager\ninclude %s/scripts/*.mk\n' "$package"
 	awk '/^define / { copying=1 } copying { print } /^endef$/ { copying=0 }' "$package/Makefile"
 	for phase in preinst postinst prerm postrm; do
 		printf '$(file >%s/%s,$(Package/$(PKG_NAME)/%s))\n' "$temporary" "$phase" "$phase"
@@ -78,7 +104,7 @@ chmod 0755 "$root/etc/init.d/rpcd"
 make --no-print-directory -s -f "$temporary/hooks.make"
 for phase in postinst prerm; do
 	{
-		printf '#!/bin/sh\nexport root="" pkgname=luci-app-adguardhome\n. /lib/functions.sh\n'
+		printf '#!/bin/sh\nexport root="" pkgname=luci-app-adguardhome-manager\n. /lib/functions.sh\n'
 		[[ $phase != postinst ]] || printf 'add_group_and_user\n'
 		printf 'default_%s\n' "$phase"
 		cat "$temporary/$phase"
@@ -112,7 +138,7 @@ for revision in 1 2 3 4 5; do
 		> "$payload/usr/share/luci-app-adguardhome/querylog-monitor.sh"
 	awk -v coordinator=1 -f "$package/scripts/querylog-monitor.awk" "$payload/etc/init.d/AdGuardHome" \
 		> "$payload/usr/share/luci-app-adguardhome/monitor.sh"
-	printf '/etc/init.d/AdGuardHome\n/etc/uci-defaults/40_luci-AdGuardHome\n' > "$payload/lib/apk/packages/luci-app-adguardhome.list"
+	printf '/etc/init.d/AdGuardHome\n/etc/uci-defaults/40_luci-AdGuardHome\n' > "$payload/lib/apk/packages/luci-app-adguardhome-manager.list"
 	# Keep package networking out of the fixture; all DNS and HTTP checks use
 	# actual listening sockets in a private network namespace.
 	python3 - "$payload/usr/share/luci-app-adguardhome/default.yaml" <<'PY'
@@ -126,15 +152,17 @@ with open(path, 'w') as stream:
 PY
 	mkdir -p "$payload/etc/AdGuardHome"
 	cp "$payload/usr/share/luci-app-adguardhome/default.yaml" "$payload/etc/AdGuardHome/AdGuardHome.yaml"
-	printf '/etc/AdGuardHome/AdGuardHome.yaml\n/root/.luci-app-adguardhome/\n' > "$payload/lib/apk/packages/luci-app-adguardhome.conffiles"
-	printf '/etc/AdGuardHome/AdGuardHome.yaml %s\n' "$(sha256sum "$payload/etc/AdGuardHome/AdGuardHome.yaml" | cut -d ' ' -f 1)" > "$payload/lib/apk/packages/luci-app-adguardhome.conffiles_static"
+	printf '/etc/config/aghmanager\n/etc/AdGuardHome/AdGuardHome.yaml\n/root/.luci-app-adguardhome/\n' > "$payload/lib/apk/packages/luci-app-adguardhome-manager.conffiles"
+	printf '/etc/AdGuardHome/AdGuardHome.yaml %s\n' "$(sha256sum "$payload/etc/AdGuardHome/AdGuardHome.yaml" | cut -d ' ' -f 1)" > "$payload/lib/apk/packages/luci-app-adguardhome-manager.conffiles_static"
+	mkdir -p "$payload/usr/libexec/agh-manager"
+	mv "$payload/usr/share/luci-app-adguardhome/core-service.sh" "$payload/usr/share/luci-app-adguardhome/aghmanager"
 	find "$payload" -type d -exec chmod 0755 {} +
 	find "$payload" -type f -exec chmod 0644 {} +
-	chmod 0755 "$payload/etc/init.d/AdGuardHome" "$payload/etc/uci-defaults/40_luci-AdGuardHome" \
+	chmod 0755 "$payload/usr/share/luci-app-adguardhome/aghmanager" "$payload/etc/init.d/AdGuardHome" "$payload/etc/uci-defaults/40_luci-AdGuardHome" \
 		"$payload/etc/hotplug.d/acme/95-AdGuardHome" "$payload/lib/apk/commit_hooks.d/90-luci-app-adguardhome"
 	chmod 0700 "$payload/etc/AdGuardHome"
-	chmod 0600 "$payload/etc/AdGuardHome/AdGuardHome.yaml"
-	"$apk" mkpkg --info name:luci-app-adguardhome --info "version:$revision-r0" --info arch:noarch \
+	chmod 0600 "$payload/etc/AdGuardHome/AdGuardHome.yaml" "$payload/etc/config/aghmanager"
+	"$apk" mkpkg --info name:luci-app-adguardhome-manager --info "depends:!luci-app-adguardhome" --info "version:$revision-r0" --info arch:noarch \
 		--files "$payload" --script "pre-install:$temporary/preinst" --script "pre-upgrade:$temporary/pre-upgrade" \
 		--script "post-install:$temporary/postinst-platform" --script "post-upgrade:$temporary/post-upgrade" \
 		--script "pre-deinstall:$temporary/prerm-platform" --script "post-deinstall:$temporary/postrm" \
@@ -210,7 +238,7 @@ apply_settings() {
 core_pid() {
 	local executable
 	for executable in /proc/[0-9]*/exe; do
-		[[ $(readlink "$executable" 2>/dev/null) == /usr/bin/AdGuardHome ]] || continue
+		[[ $(readlink "$executable" 2>/dev/null) == /usr/libexec/agh-manager/AdGuardHome ]] || continue
 		executable=${executable%/exe}
 		printf '%s\n' "${executable##*/}"
 	done
@@ -238,10 +266,11 @@ ram_identity() {
 }
 check_command() {
 	awk -v config="$yaml" -v work="$1" '
-		NR == 1 && $0 != "/usr/bin/AdGuardHome" { exit 1 }
+		NR == 1 && $0 != "/usr/libexec/agh-manager/AdGuardHome" { exit 1 }
 		$0 == "--config" { configs++; if (getline != 1 || $0 != config) exit 1 }
 		$0 == "--work-dir" { dirs++; if (getline != 1 || $0 != work) exit 1 }
-		END { if (configs != 1 || dirs != 1) exit 1 }
+		$0 == "--no-check-update" { updates++ }
+		END { if (updates != 1 || configs != 1 || dirs != 1) exit 1 }
 	'
 }
 check_storage() {
@@ -253,15 +282,17 @@ check_storage() {
 		[[ ! -e $memory && ! -L $memory ]] || fail 'disk mode retained the RAM runtime'
 	fi
 	check_mounts
-	[[ $(run /sbin/uci get adguardhome.config.work_dir) == /etc/AdGuardHome &&
-	   $(run /sbin/uci get adguardhome.config.config_file) == "$yaml" &&
-	   $(run /sbin/uci get adguardhome.luci.run_from_memory) == "$requested" ]] ||
+	[[ $(run /sbin/uci get aghmanager.config.work_dir) == /etc/AdGuardHome &&
+	   $(run /sbin/uci get aghmanager.config.config_file) == "$yaml" &&
+	   $(run /sbin/uci get aghmanager.luci.run_from_memory) == "$requested" ]] ||
 		fail 'storage mode or persistent UCI paths changed unexpectedly'
 	pid=$(core_pid)
+	awk '/^Uid:|^Gid:/ { if ($2 != 853) exit 1; valid++ } /^NoNewPrivs:/ { if ($2 != 1) exit 1; valid++ }
+		END { exit (valid == 3 ? 0 : 1) }' "/proc/$pid/status" || fail 'worker lost its 853/853 identity or no_new_privs'
 	[[ $pid =~ ^[0-9]+$ && /proc/$pid/root$work/data -ef $work/data &&
 	   /proc/$pid/root$yaml -ef $yaml ]] || fail 'core jail has the wrong data or YAML'
-	run /bin/ubus call service list '{"name":"adguardhome"}' |
-		run /usr/bin/jsonfilter -e '@.adguardhome.instances.adguardhome.command[*]' |
+	run /bin/ubus call service list '{"name":"aghmanager"}' |
+		run /usr/bin/jsonfilter -e '@.aghmanager.instances.adguardhome.command[*]' |
 		check_command "$work" || fail 'incorrect procd core command'
 	tr '\0' '\n' < "/proc/$pid/cmdline" | check_command "$work" || fail 'incorrect running core command'
 	for attempt in {1..40}; do
@@ -282,28 +313,103 @@ run /sbin/ubusd > "$temporary/ubusd.log" 2>&1 &
 run /sbin/procd -S > "$temporary/procd.log" 2>&1 &
 for attempt in {1..100}; do run /bin/ubus list service 2>/dev/null | grep -qx service && break; sleep .02; done
 run /bin/ubus list service | grep -qx service || fail 'native procd did not connect'
-run /sbin/uci set adguardhome.config.enabled=0
+run_apk --repository "$temporary/packages.adb" add --initdb adguardhome
+run /etc/init.d/adguardhome enable
+run /sbin/uci set adguardhome.config.enabled=1
+run /sbin/uci set adguardhome.config.gc=83
 run /sbin/uci commit adguardhome
-run_apk add --initdb "$temporary/package-1.apk"
+mkdir -p /etc/adguardhome /var/lib/adguardhome/data
+printf 'vendor-yaml\n' > /etc/adguardhome/adguardhome.yaml
+printf 'vendor-data\n' > /var/lib/adguardhome/data/fixture
+sha256sum /usr/bin/AdGuardHome /etc/capabilities/adguardhome.json /etc/init.d/adguardhome /etc/adguardhome/adguardhome.yaml /var/lib/adguardhome/data/fixture > "$temporary/vendor.sha256"
+run_apk add "$temporary/package-1.apk"
+[[ $(run /sbin/uci get adguardhome.config.enabled) == 0 &&
+   $(run /sbin/uci get adguardhome.config.gc) == 83 &&
+   ! -L /etc/rc.d/S19adguardhome && ! -L /etc/rc.d/K89adguardhome &&
+   ! -e /usr/libexec/agh-manager/AdGuardHome ]] || fail 'manager failed to isolate the firmware service'
+sha256sum -c "$temporary/vendor.sha256" >/dev/null || fail 'manager modified vendor files'
+[[ $(run /sbin/uci get aghmanager.config.enabled) == 0 ]] || fail 'manager not disabled by default'
 [[ ! -e $root/etc/uci-defaults/40_luci-AdGuardHome ]] || fail 'platform did not consume defaults'
 [[ -L $root/etc/rc.d/S18AdGuardHome ]] || fail 'fresh install did not enable coordinator'
 run /etc/init.d/AdGuardHome install_check || fail 'disabled fresh install failed verification'
-! run /etc/init.d/adguardhome running || fail 'disabled fresh install started the core'
+! run /etc/init.d/AdGuardHome isrunning || fail 'disabled fresh install started the core'
 printf 'ok - native fresh disabled install executes defaults and real installation verification\n'
+
+# An unrelated package must not touch an administrator's later choices.
+# Replacing the firmware package itself is different: its post-upgrade
+# script can silently re-enable its service irrespective of the UCI flag.
+run /etc/init.d/adguardhome enable
+run_apk --repository "$temporary/packages.adb" add unrelated
+run /etc/init.d/adguardhome enabled || fail 'unrelated package changed firmware autostart'
+run_apk --repository "$temporary/packages.adb" fix --reinstall adguardhome
+[[ -e /tmp/vendor-restarted && $(run /sbin/uci get adguardhome.config.enabled) == 0 &&
+   $(run /sbin/uci get adguardhome.config.gc) == 83 &&
+   ! -L /etc/rc.d/S19adguardhome && ! -L /etc/rc.d/K89adguardhome ]] ||
+	fail 'firmware package reinstall did not preserve the disabled service'
+[[ $(run /bin/ubus -S call service list '{"name":"adguardhome"}') == '{}' ]] ||
+	fail 'reinstalled firmware instance survived its stop'
+sha256sum -c "$temporary/vendor.sha256" >/dev/null || fail 'firmware repair modified user data'
+printf 'ok - firmware repository reinstall disables only the replaced service, preserving unrelated changes\n'
 
 # Restore an older root-only YAML after installation, then enable for the first
 # time. Exercise the real core migrator, ujail, atomic install and service start.
-installed_schema=$(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml")
-[[ $installed_schema == 35 ]] || fail 'unexpected target schema'
+[[ $(sed -n 's/^schema_version: //p' "$yaml") == 34 ]] || fail 'fresh install rewrote the shipped YAML'
+base=/etc/luci-app-adguardhome-core
+bin=/usr/libexec/agh-manager/AdGuardHome
+mkdir -m 0700 "$base"
+(umask 077; touch "$base/no-auto")
+printf '#!/bin/sh\ntouch /tmp/unmanaged-executed\n' >"$bin"
+chmod 0755 "$bin"
+if run /usr/share/luci-app-adguardhome/aghmanager start_disk "$yaml" ||
+   run /bin/sh /usr/share/luci-app-adguardhome/core-manager.sh trusted; then
+	fail 'unmanaged executable accepted'
+fi
+[[ ! -e /tmp/unmanaged-executed ]] || fail 'the unmanaged fixture ran'
+cp /usr/bin/AdGuardHome "$bin"
+(umask 077; printf '%s 1.0.3\n' "$(sha256sum "$bin" | cut -d ' ' -f1)" >"$base/active")
+run /bin/sh /usr/share/luci-app-adguardhome/core-manager.sh trusted || fail 'firmware receipt rejected'
+# Replacing an independently installed core requires an absent procd
+# registration as well as an absent PID. Simulate a respawn delay.
+service=/etc/init.d/AdGuardHome
+worker=/usr/share/luci-app-adguardhome/aghmanager
+gate=/var/run/luci-app-adguardhome-yaml
+switch=/var/run/luci-app-adguardhome-core/switch.lock
+keep=/lib/upgrade/keep.d/luci-app-adguardhome-manager
+for path in /etc/config/aghmanager "$yaml" "$base/no-auto"; do
+	grep -Fxq "$path" "$keep" || fail "missing sysupgrade settings: $path"
+done
+! grep -Eq '(/active|/previous|/pending|/usr/libexec/agh-manager|/etc/luci-app-adguardhome-core/?)$' "$keep" ||
+	fail 'sysupgrade would restore stale trust data or the rollback image'
+transaction_status() {
+	local status=0
+	AGH_CORE_TRANSACTION=1 run "$service" isrunning >/dev/null || status=$?
+	[[ $status == "$1" ]] || fail "transaction status was $status instead of $1"
+}
+transaction_status 1
+run /bin/ubus call service set '{"name":"aghmanager","instances":{"adguardhome":{"command":["/bin/false"],"respawn":["3600","30","0"]}}}'
+for attempt in {1..100}; do
+	[[ $(run /bin/ubus call service list '{"name":"aghmanager"}' | run /usr/bin/jsonfilter -e '@.aghmanager.instances.adguardhome.running') == false ]] && break
+	sleep .02
+done
+transaction_status 3
+run /bin/ubus call service delete '{"name":"aghmanager"}'
+transaction_status 1
+# An incomplete journal must prevent the external boot path from starting.
+(umask 077; echo install > "$base/transaction")
+if run "$service" boot; then fail 'boot bypassed a failed recovery'; fi
+[[ -e $base/transaction && -z $(core_pid) ]] || fail 'failed recovery erased the pending journal'
+rm "$base/transaction"
+printf 'ok - manager requires a quiescent procd registration and successful boot recovery\n'
+installed_schema=35
 apply_settings template
 [[ $(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml") == "$installed_schema" &&
     -z $(core_pid) ]] || fail 'disabled template save did not migrate offline'
 cp "$root/usr/share/luci-app-adguardhome/default.yaml" "$root/etc/AdGuardHome/AdGuardHome.yaml"
 chown 0:0 "$root/etc/AdGuardHome/AdGuardHome.yaml"
 chmod 0600 "$root/etc/AdGuardHome/AdGuardHome.yaml"
-run /sbin/uci set adguardhome.config.enabled=1
-run /sbin/uci set adguardhome.luci.redirect=none
-run /sbin/uci commit adguardhome
+run /sbin/uci set aghmanager.config.enabled=1
+run /sbin/uci set aghmanager.luci.redirect=none
+run /sbin/uci commit aghmanager
 run /etc/init.d/AdGuardHome start > "$temporary/restored-start.log" 2>&1 || fail 'restored old YAML did not start'
 run /etc/init.d/AdGuardHome install_check || fail 'restored old YAML failed verification'
 [[ $(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml") == "$installed_schema" ]] ||
@@ -312,13 +418,30 @@ apply_settings template
 [[ $(sed -n 's/^schema_version: //p' "$root/etc/AdGuardHome/AdGuardHome.yaml") == "$installed_schema" &&
     -n $(core_pid) ]] || fail 'live template save did not migrate and resume'
 printf 'ok - native RPC template reset, save and schema migration while disabled and running\n'
-run /etc/init.d/AdGuardHome stop > "$temporary/restored-stop.log" 2>&1 || fail 'restored fixture did not stop'
+# A manager holds fd 7 only while switching. Outside actions cannot stop
+# or replace its writer. Its children close that fd and bypass the shared lock.
+original=$(core_pid)
+exec 7>>"$switch"
+run /usr/bin/flock -xn 7 || fail 'startup leaked the shared service lock'
+for action in start restart reload trace stop shutdown boot network_ready tls_refresh; do
+	if run "$service" "$action" 7>&-; then fail "unlocked coordinator action: $action"; fi
+done
+if run "$worker" start_disk "$yaml" 7>&-; then fail 'standalone procd entry bypassed the switch'; fi
+[[ $(core_pid) == "$original" ]] || fail 'unrelated action replaced the switching writer'
+AGH_CORE_TRANSACTION=1 run "$service" stop 7>&- > "$temporary/restored-stop.log" 2>&1 || fail 'transaction did not stop'
+transaction_status 1
+AGH_CORE_TRANSACTION=1 run "$service" start 7>&- || fail 'transaction could not resume'
+AGH_CORE_TRANSACTION=1 run "$service" install_check 7>&- || fail 'transaction failed service verification'
+transaction_status 0
+exec 7>&-
+run "$service" stop || fail 'manual stop failed after transaction'
+printf 'ok - manager switch excludes outside service changes and releases the lock\n'
 apply_settings template
 [[ -z $(core_pid) ]] || fail 'template save undid a manual stop'
 printf 'ok - fresh installation starts a restored root-only YAML through the real schema migrator\n'
 
 # The old coordinator owns a real, supervised listener. Failure to retire its
-# DNS path must stop the package's process sweep, even though APK extracts the
+# DNS path must block package initialization, even though APK extracts the
 # files anyway. Only the resolver restart is replaced by a failure fixture.
 cat > "$root/etc/init.d/dnsmasq" <<'DNS'
 #!/bin/sh /etc/rc.common
@@ -338,9 +461,9 @@ start_service() {
 }
 DNS
 chmod 0755 "$root/etc/init.d/dnsmasq"
-run /sbin/uci set adguardhome.luci.redirect=dnsmasq-upstream
-run /sbin/uci set adguardhome.luci.run_from_memory=1
-run /sbin/uci commit adguardhome
+run /sbin/uci set aghmanager.luci.redirect=dnsmasq-upstream
+run /sbin/uci set aghmanager.luci.run_from_memory=1
+run /sbin/uci commit aghmanager
 run /etc/init.d/AdGuardHome start || fail 'DNS upgrade fixture did not start'
 run /etc/init.d/AdGuardHome install_check || fail 'DNS upgrade fixture was not ready'
 run /etc/init.d/dnsmasq stop
@@ -362,14 +485,14 @@ if "$apk" --root "$root" --arch x86_64 --allow-untrusted --network=no \
 	--repositories-file /dev/null --sync=no add "$temporary/package-2.apk" > "$temporary/failed-upgrade.log" 2>&1; then
 	fail 'APK reported success while DNS withdrawal failed'
 fi
-grep -q 'Unable to withdraw DNS takeover' "$temporary/failed-upgrade.log" || fail 'upgrade did not reach DNS withdrawal'
+grep -q 'Unable to stop AdGuard Home' "$temporary/failed-upgrade.log" || fail 'upgrade did not reach DNS withdrawal'
 [[ -n $dns_core && $(core_pid) == "$dns_core" && -n $dns_monitor && $(monitor_pid) == "$dns_monitor" &&
    -n $dns_query_monitor && $(monitor_pid querylog_monitor) == "$dns_query_monitor" ]] ||
 	fail 'failed DNS withdrawal lost the supervised listener or a monitor'
 check_mounts
 ram_identity > "$temporary/dns-failed.identity"
 cmp "$temporary/dns.identity" "$temporary/dns-failed.identity" || fail 'failed DNS withdrawal changed RAM generation'
-[[ $(run /sbin/uci get adguardhome.luci.managed_dnsmasq_upstream) == 53335 &&
+[[ $(run /sbin/uci get aghmanager.luci.managed_dnsmasq_upstream) == 53335 &&
    -f $root/var/run/luci-app-adguardhome-yaml/install-incomplete ]] || fail 'failed upgrade dropped DNS recovery state'
 if run /etc/init.d/AdGuardHome install_check 2>"$temporary/incomplete.log"; then
 	fail 'Failed upgrade passed installation verification'
@@ -393,7 +516,7 @@ done
 rm "$gate/ram-checkpoint"
 mv "$gate/fixture-marker" "$gate/install-incomplete"
 run /etc/init.d/AdGuardHome stop || fail 'DNS recovery did not complete after restart was repaired'
-if run /sbin/uci -q get adguardhome.luci.managed_dnsmasq_upstream; then fail 'DNS recovery marker remained'; fi
+if run /sbin/uci -q get aghmanager.luci.managed_dnsmasq_upstream; then fail 'DNS recovery marker remained'; fi
 run_apk add "$temporary/package-3.apk"
 run /etc/init.d/AdGuardHome install_check || fail 'repaired DNS upgrade did not start'
 run /etc/init.d/AdGuardHome stop || fail 'recovered DNS service did not stop'
@@ -402,11 +525,11 @@ printf 'ok - failed DNS withdrawal preserves RAM data, core and both monitors, t
 # Enable the existing installation, then upgrade with actual pre/post scripts.
 # The old core is stopped, replaced by the real coordinator and verified once.
 first_start_line=$(( $(wc -l < "$root/tmp/system.log") + 1 ))
-run /sbin/uci set adguardhome.config.enabled=1
-run /sbin/uci set adguardhome.luci.redirect=none
-run /sbin/uci set adguardhome.luci.run_from_memory=1
-run /sbin/uci set adguardhome.luci.memory_writeback_interval=60
-run /sbin/uci commit adguardhome
+run /sbin/uci set aghmanager.config.enabled=1
+run /sbin/uci set aghmanager.luci.redirect=none
+run /sbin/uci set aghmanager.luci.run_from_memory=1
+run /sbin/uci set aghmanager.luci.memory_writeback_interval=60
+run /sbin/uci commit aghmanager
 run /etc/init.d/AdGuardHome start > "$temporary/start.log" 2>&1 || fail 'enabled fixture did not start'
 run /etc/init.d/AdGuardHome install_check || fail 'enabled fixture failed verification'
 check_storage 1
@@ -417,24 +540,19 @@ chown -R 853:853 "$ram/upgrade-cwd"
 	fail 'upgrade sentinel was not confined to RAM'
 ram_identity > "$temporary/upgrade.identity"
 sha256sum "$root/etc/AdGuardHome/AdGuardHome.yaml" > "$temporary/upgrade-yaml.sha256"
-run /sbin/uci show adguardhome | sort > "$temporary/upgrade.uci"
+run /sbin/uci show aghmanager | sort > "$temporary/upgrade.uci"
 upgrade_core=$(core_pid)
 upgrade_monitor=$(monitor_pid)
 upgrade_query=$(monitor_pid querylog_monitor)
 [[ $upgrade_core =~ ^[0-9]+$ && $upgrade_monitor =~ ^[0-9]+$ && $upgrade_query =~ ^[0-9]+$ ]] ||
 	fail 'upgrade fixture lacks a unique core and both monitors'
-# An upgrade invokes the installed coordinator before extracting the fix.
-# Simulate the legacy watchdog and prove only its timeout helper is replaced.
-cat >>"$root/etc/init.d/AdGuardHome" <<'LEGACY'
-if [ "${action:-}" = stop ]; then
-	: >/tmp/legacy-stop-entered
-	run_bounded() (
-		bounded_sleeper=""
-		: >/tmp/legacy-timer-used
-		exit 125
-	)
+# The old coordinator must flush its own stopped generation once, without a
+# legacy adapter or a second write-back by the replacement.
+cat >>"$root/etc/init.d/AdGuardHome" <<'CHECKPOINT'
+if [ "$action" = stop ] && [ "$AGH_PLUGIN_UPGRADE" = 1 ]; then
+	echo stopped >> /tmp/upgrade-wrapper
 fi
-LEGACY
+CHECKPOINT
 # Simulate a separate SSH shell. The package manager itself starts in /
 # without the backing FD, so changing directory in a hook cannot fix this.
 (
@@ -448,18 +566,16 @@ LEGACY
 	[[ -f /tmp/upgrade-checkpoint-ok && $(cat "$backing/upgrade-cwd/sentinel") == write-back-on-upgrade ]] ||
 		fail 'upgrade did not persist RAM writes before coordinator startup'
 )
-[[ -e $root/tmp/legacy-stop-entered && ! -e $root/tmp/legacy-timer-used ]] ||
-	fail 'Old service did not stop using the new timer'
-if [[ -e $gate/ram-checkpoint ]] || compgen -G "$gate/.upgrade-stop.*" >/dev/null; then
-	fail 'Legacy stop wrapper was not removed'
-fi
+[[ $(cat /tmp/upgrade-wrapper) == stopped &&
+   ! -e $gate/ram-checkpoint && ! -e $gate/ram-resume ]] ||
+	fail 'upgrade skipped the coordinator, stopped twice or kept its checkpoint'
 run /etc/init.d/AdGuardHome install_check || fail 'enabled upgrade failed verification'
-run /etc/init.d/adguardhome running || fail 'enabled upgrade lost the core'
+run /etc/init.d/AdGuardHome isrunning || fail 'enabled upgrade lost the core'
 [[ ! -e /proc/$upgrade_core && ! -e /proc/$upgrade_monitor && ! -e /proc/$upgrade_query &&
    $(core_pid) =~ ^[0-9]+$ && $(monitor_pid) =~ ^[0-9]+$ && $(monitor_pid querylog_monitor) =~ ^[0-9]+$ ]] ||
 	fail 'upgrade did not replace the old core and both monitors'
 check_storage 1
-run /sbin/uci show adguardhome | sort > "$temporary/upgraded.uci"
+run /sbin/uci show aghmanager | sort > "$temporary/upgraded.uci"
 cmp "$temporary/upgrade.uci" "$temporary/upgraded.uci" || fail 'upgrade changed the enabled RAM settings'
 [[ -L $root/etc/rc.d/S18AdGuardHome && ! -L $root/etc/rc.d/S19adguardhome ]] || fail 'enabled upgrade boot links are wrong'
 [[ ! -e $root/etc/uci-defaults/40_luci-AdGuardHome ]] || fail 'enabled upgrade retained defaults'
@@ -472,9 +588,9 @@ core_before=$(core_pid)
 monitor_before=$(monitor_pid)
 [[ $core_before =~ ^[0-9]+$ && $monitor_before =~ ^[0-9]+$ ]] || fail 'apply fixture lacks unique core and monitor PIDs'
 query_before=$(monitor_pid querylog_monitor)
-run /sbin/uci set adguardhome.luci.memory_writeback_interval=222
+run /sbin/uci set aghmanager.luci.memory_writeback_interval=222
 if run /etc/init.d/AdGuardHome start; then fail 'pending UCI unexpectedly started'; fi
-run /sbin/uci revert adguardhome
+run /sbin/uci revert aghmanager
 [[ $(core_pid) == "$core_before" && $(monitor_pid) == "$monitor_before" &&
    -n $query_before && $(monitor_pid querylog_monitor) == "$query_before" ]] ||
 	fail 'failed repeat start replaced the core or its monitors'
@@ -582,26 +698,26 @@ tail -n +"$first_start_line" "$root/tmp/system.log" > "$temporary/monitor-start.
 if grep -E 'AdGuardHome: (Unable to check live query log space|Query log path or process is unverified|Live query log space check timed out)' "$temporary/monitor-start.log"; then
 	fail 'query log guard reported a failure on startup, upgrade, force apply or storage switch'
 fi
-run /sbin/uci set adguardhome.config.enabled=0
-run /sbin/uci commit adguardhome
+run /sbin/uci set aghmanager.config.enabled=0
+run /sbin/uci commit aghmanager
 mkdir "$root/etc/EmptyWork"
 apply_settings 0 0 /etc/EmptyWork
-[[ $(run /sbin/uci get adguardhome.config.work_dir) == /etc/EmptyWork ]] || fail 'disabled directory switch failed'
+[[ $(run /sbin/uci get aghmanager.config.work_dir) == /etc/EmptyWork ]] || fail 'disabled directory switch failed'
 run_apk add "$temporary/package-5.apk"
 [[ ! -e $root/etc/EmptyWork/AdGuardHome.yaml && ! -e $root/etc/uci-defaults/40_luci-AdGuardHome &&
    ! -e $root/var/run/luci-app-adguardhome-yaml/removing ]] || fail 'empty disabled upgrade seeded YAML or left a maintenance gate'
-! run /etc/init.d/adguardhome running || fail 'disabled upgrade started the core'
-run /sbin/uci set adguardhome.config.enabled=1
-run /sbin/uci commit adguardhome
+! run /etc/init.d/AdGuardHome isrunning || fail 'disabled upgrade started the core'
+run /sbin/uci set aghmanager.config.enabled=1
+run /sbin/uci commit aghmanager
 run /etc/init.d/AdGuardHome start || fail 'first enabled start after empty upgrade failed'
 [[ -s $root/etc/EmptyWork/AdGuardHome.yaml ]] || fail 'first enabled start did not seed YAML'
 run /etc/init.d/AdGuardHome install_check || fail 'new workdir failed startup verification'
 run /etc/init.d/AdGuardHome stop || fail 'new workdir did not stop'
-run /sbin/uci set adguardhome.config.enabled=0
-run /sbin/uci commit adguardhome
+run /sbin/uci set aghmanager.config.enabled=0
+run /sbin/uci commit aghmanager
 apply_settings 0 0 /etc/AdGuardHome
 run /etc/init.d/AdGuardHome install_check || fail 'disabled upgrade failed verification'
-! run /etc/init.d/adguardhome running || fail 'restoring disabled workdir started the core'
+! run /etc/init.d/AdGuardHome isrunning || fail 'restoring disabled workdir started the core'
 [[ -L $root/etc/rc.d/S18AdGuardHome ]] || fail 'disabled upgrade lost coordinator boot links'
 sha256sum -c "$temporary/upgrade-yaml.sha256" >/dev/null || fail 'disabled upgrade changed user YAML'
 printf 'ok - native disabled upgrade keeps core stopped and coordinator enabled\n'
@@ -612,19 +728,19 @@ printf 'ok - native disabled force apply keeps core and monitor stopped\n'
 
 # A successful uninstall must stop the real RAM core, write back its data, and
 # remove only plugin state. The YAML, user UCI, data and adjacent files remain.
-run /sbin/uci set adguardhome.config.enabled=1
-run /sbin/uci set adguardhome.luci.run_from_memory=1
-run /sbin/uci set adguardhome.luci.memory_writeback_interval=0
+run /sbin/uci set aghmanager.config.enabled=1
+run /sbin/uci set aghmanager.luci.run_from_memory=1
+run /sbin/uci set aghmanager.luci.memory_writeback_interval=0
 # Compare with the user's settings before the RAM jail guard is installed.
 # The complete user list and the absence of both guard entries matter.
 printf 'owned by user\n' > "$root/etc/agh-user-mount"
-run /sbin/uci add_list adguardhome.config.jail_mount=/etc/agh-user-mount
-run /sbin/uci commit adguardhome
-run /sbin/uci export adguardhome | sed '/option managed_/d' > "$temporary/user-uci"
+run /sbin/uci add_list aghmanager.config.jail_mount=/etc/agh-user-mount
+run /sbin/uci commit aghmanager
+run /sbin/uci export aghmanager | sed '/option managed_/d' > "$temporary/user-uci"
 run /etc/init.d/AdGuardHome start > "$temporary/ram-start.log" 2>&1 || fail 'RAM fixture did not start'
 run /etc/init.d/AdGuardHome install_check || fail 'RAM core failed verification'
 check_storage 1
-[[ $(run /sbin/uci get adguardhome.luci.managed_jail_mount) == /etc/AdGuardHome/data ]] ||
+[[ $(run /sbin/uci get aghmanager.luci.managed_jail_mount) == /etc/AdGuardHome/data ]] ||
 	fail 'RAM data guard missing before uninstall'
 printf 'write-back-on-uninstall\n' > "$ram/lifecycle-sentinel"
 chown 853:853 "$ram/lifecycle-sentinel"
@@ -632,12 +748,16 @@ chmod 0600 "$ram/lifecycle-sentinel"
 [[ ! -e $backing/lifecycle-sentinel ]] || fail 'sentinel was not written to RAM'
 printf 'keep-adjacent\n' > "$root/etc/AdGuardHome/adjacent"
 sha256sum "$root/etc/AdGuardHome/AdGuardHome.yaml" "$root/etc/AdGuardHome/adjacent" > "$temporary/user.sha256"
-run_apk del luci-app-adguardhome
-! run /etc/init.d/adguardhome running || fail 'successful uninstall left core running'
+sha256sum "$bin" "$base/active" "$base/no-auto" > "$temporary/managed.sha256"
+run_apk del luci-app-adguardhome-manager
+sha256sum -c "$temporary/managed.sha256" >/dev/null || fail 'uninstall lost the managed executable or trust state'
+[[ ! -e $keep ]] || fail 'uninstall left the manager keep list'
+[[ -z $(core_pid) && -x $bin ]] || fail 'uninstall left a core running or removed the firmware seed'
+sha256sum -c "$temporary/vendor.sha256" >/dev/null || fail 'uninstall changed the firmware service'
 check_mounts
 [[ $(cat "$backing/lifecycle-sentinel") == write-back-on-uninstall ]] || fail 'successful uninstall lost RAM writes'
 sha256sum -c "$temporary/user.sha256" >/dev/null || fail 'successful uninstall changed YAML or adjacent user files'
-run /sbin/uci export adguardhome | sed '/option managed_/d' > "$temporary/removed-uci"
+run /sbin/uci export aghmanager | sed '/option managed_/d' > "$temporary/removed-uci"
 cmp "$temporary/user-uci" "$temporary/removed-uci" || {
 	diff -u "$temporary/user-uci" "$temporary/removed-uci" || :
 	fail 'successful uninstall changed user UCI fields'
@@ -652,7 +772,7 @@ printf 'ok - native successful uninstall stops real core, writes RAM data back a
 printf 'PACKAGE_LIFECYCLE_OK fresh=disabled upgrade=ram-monitor,disabled apply=unchanged,forced,disabled removal=ram-writeback\n'
 SH
 mkdir "$root/test" "$root/.oldroot"
-cp "$temporary/driver.sh" "$temporary/apply.uc" "$temporary/"package-*.apk "$root/test/"
+cp "$temporary/driver.sh" "$temporary/apply.uc" "$temporary/packages.adb" "$temporary/"*.apk "$root/test/"
 timeout --kill-after=2s 180s unshare --mount --pid --net --fork --kill-child bash -c '
 	set -eu
 	mount --make-rprivate /

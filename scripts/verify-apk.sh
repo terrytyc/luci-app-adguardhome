@@ -20,7 +20,7 @@ i18n_apk=$4
 case "$expected_version" in
 	''|*[!0-9A-Za-z.+_~-]*) die "unsafe expected APK version: $expected_version" ;;
 esac
-for command_name in awk basename cat grep mkdir mktemp rm wc; do
+for command_name in awk basename cat grep mkdir mktemp rm tr wc; do
 	command -v "$command_name" >/dev/null 2>&1 ||
 		die "required command is unavailable: $command_name"
 done
@@ -54,7 +54,10 @@ metadata_has_list_item() {
 	awk -v key="$2" -v wanted="$3" '
 		index($0, "  " key ":") == 1 { inside = 1; next }
 		inside && /^    - / {
-			if (substr($0, 7) == wanted) found = 1
+			# apk adbdump quotes negative dependencies in YAML.
+			item = substr($0, 7)
+			if (item ~ /^\047.*\047$/) item = substr(item, 2, length(item) - 2)
+			if (item == wanted) found = 1
 			next
 		}
 		inside { exit }
@@ -105,8 +108,8 @@ main_metadata=$temporary/main.yaml
 i18n_metadata=$temporary/i18n.yaml
 main_root=$temporary/main
 i18n_root=$temporary/i18n
-verify_identity "$main_apk" luci-app-adguardhome "$main_metadata" "$main_root"
-verify_identity "$i18n_apk" luci-i18n-adguardhome-zh-cn \
+verify_identity "$main_apk" luci-app-adguardhome-manager "$main_metadata" "$main_root"
+verify_identity "$i18n_apk" luci-i18n-adguardhome-manager-zh-cn \
 	"$i18n_metadata" "$i18n_root"
 
 # Report both storage costs in CI. Size drift deserves review, but must
@@ -122,22 +125,26 @@ case "$installed" in
 		fi ;;
 esac
 
-metadata_has_list_item "$main_metadata" depends 'adguardhome>=0.107.76-r1' ||
-	die 'main APK lost its versioned adguardhome dependency'
-metadata_has_list_item "$main_metadata" depends dnsmasq ||
-	die 'main APK lost its dnsmasq dependency'
-metadata_has_list_item "$main_metadata" depends firewall4 ||
-	die 'main APK lost its firewall4 dependency'
-metadata_has_list_item "$main_metadata" depends rsync ||
-	die 'main APK lost its rsync dependency'
-metadata_has_list_item "$i18n_metadata" depends luci-app-adguardhome ||
-	die 'zh-cn APK lost its luci-app-adguardhome dependency'
-metadata_has_list_item "$main_metadata" replaces luci-app-AdGuardHome ||
-	die 'main APK lost its luci-app-AdGuardHome file replacement'
+for dependency in dnsmasq firewall4 rsync curl ca-bundle gpgv2; do
+	metadata_has_list_item "$main_metadata" depends "$dependency" ||
+		die "main APK lost its $dependency dependency"
+done
+metadata_has_list_item "$main_metadata" depends '!luci-app-adguardhome' ||
+	die 'main APK lost its luci-app-adguardhome conflict'
+if grep -Eq "^    - '?!?adguardhome(-any)?([<>=~]|'?$)" "$main_metadata"; then
+	die 'main APK must not depend on or conflict with the adguardhome package'
+fi
+if grep -q '^  replaces:' "$main_metadata"; then
+	die 'main APK must not replace other packages'
+fi
+metadata_has_list_item "$i18n_metadata" depends luci-app-adguardhome-manager ||
+	die 'zh-cn APK lost its luci-app-adguardhome-manager dependency'
 
-conffiles=$main_root/lib/apk/packages/luci-app-adguardhome.conffiles
+conffiles=$main_root/lib/apk/packages/luci-app-adguardhome-manager.conffiles
 [ -f "$conffiles" ] && [ ! -L "$conffiles" ] ||
 	die 'main APK conffile manifest is missing or unsafe'
+grep -Fqx '/etc/config/aghmanager' "$conffiles" ||
+	die 'main APK does not preserve its UCI configuration'
 grep -Fqx '/etc/AdGuardHome/AdGuardHome.yaml' "$conffiles" ||
 	die 'main APK does not preserve its active YAML'
 grep -Fqx '/root/.luci-app-adguardhome/' "$conffiles" ||
@@ -146,6 +153,29 @@ version_file=$main_root/usr/share/luci-app-adguardhome/version
 [ -f "$version_file" ] && [ ! -L "$version_file" ] &&
 	[ "$(cat "$version_file")" = "$expected_version" ] ||
 	die 'main APK embedded version does not match package metadata'
+
+# The firmware may seed a managed core. Neither the managed binary nor the
+# independently packaged official service files belong to the manager APK.
+for path in usr/libexec/agh-manager/AdGuardHome usr/bin/AdGuardHome etc/init.d/adguardhome \
+	etc/config/adguardhome etc/capabilities/adguardhome.json etc/sysctl.d/50-adguardhome.conf \
+	etc/uci-defaults/adguardhome lib/upgrade/keep.d/adguardhome; do
+	[ ! -e "$main_root/$path" ] && [ ! -L "$main_root/$path" ] ||
+		die "main APK must not ship /$path"
+done
+for path in etc/config/aghmanager etc/capabilities/aghmanager.json; do
+	[ -f "$main_root/$path" ] && [ -s "$main_root/$path" ] && [ ! -L "$main_root/$path" ] ||
+		die "main APK lost its managed configuration: /$path"
+done
+runtime=$main_root/usr/share/luci-app-adguardhome
+for file in aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc; do
+	[ -f "$runtime/$file" ] && [ -s "$runtime/$file" ] && [ ! -L "$runtime/$file" ] ||
+		die "main APK lost its managed runtime file: $file"
+done
+[ -x "$runtime/aghmanager" ] || die 'managed service is not executable'
+view=adguardhome/core_$(printf '%s' "$expected_version" | tr . _)
+[ -s "$main_root/www/luci-static/resources/view/$view.js" ] &&
+	grep -Fq "\"$view\"" "$main_root/usr/share/luci/menu.d/luci-app-adguardhome.json" ||
+	die 'main APK lost the versioned core management page'
 
 # Check the actual package. The SDK csstidy can drop the @container guard
 # while leaving its mobile rules in the desktop stylesheet.
@@ -178,12 +208,8 @@ for hook in pre-install pre-upgrade; do
 		grep -Fq 'pending_uci_changes="$(uci -q changes 2>/dev/null)"' \
 			"$guard_script" || die "$hook UCI guard no longer checks all default deltas"
 	done
-	if ! grep -Fq 'run_bounded 180 5 /etc/init.d/AdGuardHome stop' "$temporary/main-$hook"; then
-		grep -Fq 'run_bounded "$coordinator_left" 5 /bin/sh -c' "$temporary/main-$hook" &&
-			grep -Fq '"$1" stop 2>&1 >/dev/null |' "$temporary/main-$hook" &&
-			grep -Fq 'AGHStop /etc/init.d/AdGuardHome' "$temporary/main-$hook" ||
-			die "main APK $hook lost safe coordinator stop"
-	fi
+	grep -Fq 'run_bounded 180 5 env AGH_PLUGIN_UPGRADE=1 /etc/init.d/AdGuardHome stop' \
+		"$temporary/main-$hook" || die "main APK $hook lost safe coordinator stop"
 done
 for hook in post-install post-upgrade; do
 	grep -Fq default_postinst "$temporary/main-$hook" ||

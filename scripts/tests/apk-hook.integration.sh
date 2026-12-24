@@ -62,18 +62,19 @@ awk -v helper_dir="$helper_dir" -f "$helper_dir/expand-helpers.awk" "$init" >"$t
 cat >"$root/etc/init.d/AdGuardHome" <<'SH'
 #!/bin/sh
 set -eu
-CORE_BINARY=/usr/bin/AdGuardHome
-OFFICIAL_SERVICE=/etc/init.d/adguardhome
-OFFICIAL_CONFIG=adguardhome
-PLUGIN_CONFIG=adguardhome
+CORE_BINARY=/usr/libexec/agh-manager/AdGuardHome
+OFFICIAL_SERVICE=/usr/share/luci-app-adguardhome/aghmanager
+OFFICIAL_CONFIG=aghmanager
+PLUGIN_CONFIG=aghmanager
 OFFICIAL_SECTION=config
 YAML_JOB_RUNTIME_DIR=/var/run/luci-app-adguardhome-yaml
 NORMALIZER_RUNTIME_DIR=/var/run/luci-app-adguardhome
 uci_guard_no_delta() { return 0; }
 config_load() { [ "$1" = "$PLUGIN_CONFIG" ] && read -r CONFIG_config_enabled </fixture-enabled; }
 validate_loaded_merged_sections() { return 0; }
+monitors_running() { return 0; }
 official_running() { [ -f /core-running ]; }
-# Model procd independently of the official core PID. A manual coordinator
+# Model procd independently of the worker PID. A manual coordinator
 # stop removes the object. Losing only the supervised core leaves it present.
 ubus() {
 	[ "$*" = '-t 2 -S call service list {"name":"AdGuardHome"}' ] || return 1
@@ -92,24 +93,25 @@ for name in entry_metadata root_private_directory root_private_file bounded_priv
 	function_body "$temporary/init.expanded" "$name" >>"$root/etc/init.d/AdGuardHome"
 done
 cat >>"$root/etc/init.d/AdGuardHome" <<'SH'
-[ "$#" = 2 ] && [ "$1" = apk_commit ] || exit 90
+{ [ "$#" = 2 ] || [ "$#" = 4 ]; } && [ "$1" = apk_commit ] || exit 90
 read -r enabled </fixture-enabled
 printf 'hook:%s:enabled=%s\n' "$2" "$enabled" >>/events
-apk_commit "$2"
+shift; apk_commit "$@"
 SH
 chmod 0755 "$root/etc/init.d/AdGuardHome"
 cat >"$temporary/post-upgrade" <<'SH'
 #!/bin/sh
 set -eu
 printf 'core:post-upgrade\n' >>/events
-/etc/init.d/adguardhome start
+/usr/share/luci-app-adguardhome/aghmanager start
 SH
 
+mkdir -p "$root/usr/libexec/agh-manager"
+printf 'managed binary\n' >"$root/usr/libexec/agh-manager/AdGuardHome"
+sha256sum "$root/usr/libexec/agh-manager/AdGuardHome" > "$temporary/managed.sha256"
 for revision in 1 2 3; do
 	payload=$temporary/payload-$revision
-	mkdir -p "$payload/etc/init.d" "$payload/usr/bin"
-	printf '#!/bin/sh\nprintf "dummy core v%s\\n"\n' "$revision" >"$payload/usr/bin/AdGuardHome"
-	chmod 0755 "$payload/usr/bin/AdGuardHome"
+	mkdir -p "$payload/usr/share/luci-app-adguardhome"
 	{
 		printf '#!/bin/sh\nset -eu\nversion=%s\n' "$revision"
 		cat <<'SH'
@@ -117,22 +119,22 @@ printf 'core:%s:v%s\n' "$1" "$version" >>/events
 case "$1" in
 	start) : >/core-running ;;
 	stop) rm -f /core-running ;;
-	enable) ln -sf ../init.d/adguardhome /etc/rc.d/S99adguardhome ;;
-	disable) rm -f /etc/rc.d/S99adguardhome ;;
+	enable) ln -sf /usr/share/luci-app-adguardhome/aghmanager /etc/rc.d/S99aghmanager ;;
+	disable) rm -f /etc/rc.d/S99aghmanager ;;
 	*) exit 92 ;;
 esac
 SH
-	} >"$payload/etc/init.d/adguardhome"
-	chmod 0755 "$payload/etc/init.d/adguardhome"
-	"$apk" mkpkg --info name:adguardhome-hook-test --info "version:$revision.0-r0" \
+	} >"$payload/usr/share/luci-app-adguardhome/aghmanager"
+	chmod 0755 "$payload/usr/share/luci-app-adguardhome/aghmanager"
+	"$apk" mkpkg --info name:luci-app-adguardhome-manager --info "version:$revision.0-r0" \
 		--info arch:noarch --files "$payload" --script "post-upgrade:$temporary/post-upgrade" \
-		--output "$temporary/adguardhome-hook-test-$revision.0-r0.apk" >"$temporary/mkpkg-$revision.log" 2>&1 || {
+		--output "$temporary/luci-app-adguardhome-manager-$revision.0-r0.apk" >"$temporary/mkpkg-$revision.log" 2>&1 || {
 		cat "$temporary/mkpkg-$revision.log" >&2; die "could not build dummy core $revision";
 	}
 done
 
 "$apk" mkndx --allow-untrusted --output "$temporary/packages.adb" \
-	"$temporary"/adguardhome-hook-test-*.apk
+	"$temporary"/luci-app-adguardhome-manager-*.apk
 
 apk_transaction() {
 	"$apk" --root "$root" --arch x86_64 --allow-untrusted --network=no \
@@ -141,20 +143,20 @@ apk_transaction() {
 		cat "$temporary/apk.log" >&2; die 'native APK transaction failed';
 	}
 }
-apk_transaction add --initdb adguardhome-hook-test=1.0-r0
+apk_transaction add --initdb luci-app-adguardhome-manager=1.0-r0
 cp "$hook" "$root/lib/apk/commit_hooks.d/90-luci-app-adguardhome"
 chmod 0755 "$root/lib/apk/commit_hooks.d/90-luci-app-adguardhome"
 
 for enabled in 0 1; do
 	revision=$((enabled + 2))
 	printf '%s\n' "$enabled" >"$root/fixture-enabled"
-	chroot "$root" /etc/init.d/adguardhome enable
+	chroot "$root" /usr/share/luci-app-adguardhome/aghmanager enable
 	: >"$root/events"
-	apk_transaction add "adguardhome-hook-test=$revision.0-r0"
-	expected=$(printf 'hook:pre-commit:enabled=%s\ncore:post-upgrade\ncore:start:v%s\nhook:post-commit:enabled=%s\ndecision:apk_reconcile_locked:changed=1\ncore:disable:v%s\n' \
+	apk_transaction add "luci-app-adguardhome-manager=$revision.0-r0"
+	expected=$(printf 'hook:pre-commit:enabled=%s\ncore:post-upgrade\ncore:start:v%s\nhook:post-commit:enabled=%s\ndecision:apk_reconcile_locked:changed=0\ncore:disable:v%s\n' \
 		"$enabled" "$revision" "$enabled" "$revision"
 		if [[ $enabled == 0 ]]; then printf 'core:stop:v%s\nmonitor:sync' "$revision"
-		else printf 'orchestrate\ncore:start:v%s' "$revision"; fi)
+		fi)
 	[[ $(<"$root/events") == "$expected" ]] || {
 		cat "$root/events" >&2; cat "$temporary/apk.log" >&2;
 		die "unexpected native commit-hook ordering for enabled=$enabled";
@@ -164,30 +166,31 @@ for enabled in 0 1; do
 	else
 		[[ -f $root/core-running ]] || die 'enabled core did not remain running'
 	fi
-	[[ ! -e $root/etc/rc.d/S99adguardhome && ! -L $root/etc/rc.d/S99adguardhome ]] || die 'core upgrade left official autostart enabled'
+	[[ ! -e $root/etc/rc.d/S99aghmanager && ! -L $root/etc/rc.d/S99aghmanager ]] || die 'core upgrade left worker autostart enabled'
 	printf 'ok - native APK pre-commit -> core post-upgrade/start -> post-commit (enabled=%s)\n' "$enabled"
 done
 
 # Same-version reinstall preserves contents/mtime/size; inode replacement must
-# still trigger the production fingerprint and reconcile the running core.
-before_metadata=$(LC_ALL=C ls -ln "$root/usr/bin/AdGuardHome" "$root/etc/init.d/adguardhome")
-before_inode=$(ls -i "$root/usr/bin/AdGuardHome" "$root/etc/init.d/adguardhome")
-chroot "$root" /etc/init.d/adguardhome enable
+# leave the independent managed binary and resumed service undisturbed.
+before_metadata=$(LC_ALL=C ls -ln "$root/usr/libexec/agh-manager/AdGuardHome" "$root/usr/share/luci-app-adguardhome/aghmanager")
+before_inode=$(ls -i "$root/usr/libexec/agh-manager/AdGuardHome" "$root/usr/share/luci-app-adguardhome/aghmanager")
+chroot "$root" /usr/share/luci-app-adguardhome/aghmanager enable
 : >"$root/events"
-apk_transaction fix --reinstall adguardhome-hook-test
+apk_transaction fix --reinstall luci-app-adguardhome-manager
 [[ $(<"$root/events") == "$expected" ]] || {
 	cat "$root/events" >&2; cat "$temporary/apk.log" >&2;
-	die 'same-version reinstall did not detect and reconcile core replacement';
+	die 'same-version reinstall disturbed the upgraded worker';
 }
-[[ $(LC_ALL=C ls -ln "$root/usr/bin/AdGuardHome" "$root/etc/init.d/adguardhome") == "$before_metadata" ]] ||
+[[ $(LC_ALL=C ls -ln "$root/usr/libexec/agh-manager/AdGuardHome" "$root/usr/share/luci-app-adguardhome/aghmanager") == "$before_metadata" ]] ||
 	die 'same-version reinstall unexpectedly changed non-inode metadata'
-[[ $(ls -i "$root/usr/bin/AdGuardHome" "$root/etc/init.d/adguardhome") != "$before_inode" ]] ||
-	die 'same-version reinstall did not replace a core inode'
+[[ $(ls -i "$root/usr/libexec/agh-manager/AdGuardHome" "$root/usr/share/luci-app-adguardhome/aghmanager") != "$before_inode" ]] ||
+	die 'same-version reinstall did not replace a worker inode'
 [[ -f $root/core-running ]] || die 'same-version reinstall left enabled core stopped'
-[[ ! -e $root/etc/rc.d/S99adguardhome && ! -L $root/etc/rc.d/S99adguardhome ]] || die 'same-version reinstall left official autostart enabled'
-printf 'ok - native same-version reinstall detected by inode and reconciled\n'
+[[ ! -e $root/etc/rc.d/S99aghmanager && ! -L $root/etc/rc.d/S99aghmanager ]] || die 'same-version reinstall left worker autostart enabled'
+sha256sum -c "$temporary/managed.sha256" >/dev/null || die 'reinstall modified the managed core'
+printf 'ok - native same-version reinstall replaced worker exactly once and preserved managed core\n'
 
-# An unrelated package transaction must repair accidental official autostart
+# An unrelated package transaction must repair accidental worker autostart
 # without disturbing an already-correct enabled/stopped runtime state.
 for enabled in 0 1; do
 	payload=$temporary/unrelated-$enabled
@@ -200,8 +203,8 @@ for enabled in 0 1; do
 	}
 	printf '%s\n' "$enabled" >"$root/fixture-enabled"
 	if [[ $enabled == 0 ]]; then rm -f "$root/core-running"; else : >"$root/core-running"; fi
-	chroot "$root" /etc/init.d/adguardhome enable
-	[[ -L $root/etc/rc.d/S99adguardhome ]] || die 'fixture did not enable official autostart'
+	chroot "$root" /usr/share/luci-app-adguardhome/aghmanager enable
+	[[ -L $root/etc/rc.d/S99aghmanager ]] || die 'fixture did not enable worker autostart'
 	: >"$root/events"
 	apk_transaction add "$temporary/unrelated-$enabled.apk"
 	expected=$(printf 'hook:pre-commit:enabled=%s\nhook:post-commit:enabled=%s\ndecision:apk_reconcile_locked:changed=0\ncore:disable:v3' "$enabled" "$enabled")
@@ -210,7 +213,7 @@ for enabled in 0 1; do
 		die "unrelated package disturbed the core for enabled=$enabled";
 	}
 	[[ $(<"$root/usr/share/apk-hook-unrelated-version") == "$enabled" ]] || die 'unrelated package was not committed'
-	[[ ! -e $root/etc/rc.d/S99adguardhome && ! -L $root/etc/rc.d/S99adguardhome ]] || die 'unrelated transaction left official autostart enabled'
+	[[ ! -e $root/etc/rc.d/S99aghmanager && ! -L $root/etc/rc.d/S99aghmanager ]] || die 'unrelated transaction left worker autostart enabled'
 	if [[ $enabled == 0 ]]; then
 		[[ ! -e $root/core-running ]] || die 'unrelated transaction started the disabled core'
 	else
@@ -221,7 +224,7 @@ done
 
 # The same unrelated transaction must honor an explicit stop but repair an
 # unexpected core exit while the coordinator still owns the enabled service.
-chroot "$root" /etc/init.d/adguardhome stop
+chroot "$root" /usr/share/luci-app-adguardhome/aghmanager stop
 expected=${expected%$'\ncore:disable:v3'}
 : >"$root/events"
 apk_transaction del unrelated-hook-test
@@ -316,7 +319,7 @@ for attempt in {1..100}; do [[ -s $temporary/cache-port ]] && break; sleep .02; 
 [[ -s $temporary/cache-port ]] || die 'cache test HTTP server did not start'
 printf '@fixture http://127.0.0.1:%s/packages.adb\n' "$(cat "$temporary/cache-port")" >"$cache_repositories"
 cached_apk update >"$temporary/cache-update.log" 2>&1
-chroot "$cache_root" /etc/init.d/adguardhome start
+chroot "$cache_root" /usr/share/luci-app-adguardhome/aghmanager start
 : >"$cache_root/events"
 cache_installed=$(cksum <"$cache_root/lib/apk/db/installed")
 mv "$cache_feed/cache-dependency-2-r0.apk" "$temporary/missing-dependency.apk"
@@ -346,10 +349,10 @@ cached_apk --network=no add --simulate --upgrade cache-main@fixture cache-locale
 [[ -f $cache_root/core-running && ! -s $cache_root/events ]] || die 'cache preparation or simulation touched the core'
 [[ $(cksum <"$cache_root/lib/apk/db/installed") == "$cache_installed" ]] || die 'cache preparation changed installed packages'
 pending=$(chroot "$cache_root" /sbin/uci -q changes)
-# Only the lowercase core stops during offline upgrade. The coordinator is
+# Only the internal worker stops during offline upgrade. The coordinator is
 # still active and must restore it when APK finishes.
 [[ -f $cache_root/coordinator-active ]] || die 'offline upgrade lost its coordinator'
-[[ -z $pending ]] && chroot "$cache_root" /etc/init.d/adguardhome stop && \
+[[ -z $pending ]] && chroot "$cache_root" /usr/share/luci-app-adguardhome/aghmanager stop && \
 	cached_apk --network=no add --upgrade cache-main@fixture cache-locale@fixture \
 	>"$temporary/cache-offline.log" 2>&1
 for name in cache-main cache-locale cache-dependency; do

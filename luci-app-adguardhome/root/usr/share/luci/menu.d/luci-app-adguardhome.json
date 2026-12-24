@@ -8,7 +8,7 @@
 		"depends": {
 			"acl": [ "luci-app-adguardhome" ],
 			"uci": {
-				"adguardhome": true
+				"aghmanager": true
 			}
 		}
 	},
@@ -34,6 +34,14 @@
 		"action": {
 			"type": "view",
 			"path": "adguardhome/yaml"
+		}
+	},
+	"admin/services/adguardhome/core": {
+		"title": "Core Management",
+		"order": 40,
+		"action": {
+			"type": "view",
+			"path": "adguardhome/core"
 		}
 	}
 }

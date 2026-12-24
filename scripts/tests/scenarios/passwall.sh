@@ -37,10 +37,10 @@ uci set 'dhcp.@dnsmasq[0].cachesize=0'
 uci set 'dhcp.@dnsmasq[0].rebind_protection=0'
 uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
 uci commit dhcp
-uci set adguardhome.config.enabled=1
-uci set adguardhome.luci.run_from_memory="$ram"
-uci set adguardhome.luci.redirect=dnsmasq-upstream
-uci commit adguardhome
+uci set aghmanager.config.enabled=1
+uci set aghmanager.luci.run_from_memory="$ram"
+uci set aghmanager.luci.redirect=dnsmasq-upstream
+uci commit aghmanager
 # Use the target's real /lib/config/uci.sh, twice in one shell. A deleted
 # enabled flag must not pass a subsequent runtime handoff check.
 (
@@ -49,10 +49,10 @@ uci commit adguardhome
 	. /etc/init.d/AdGuardHome
 	read_settings light && load_runtime_dns_port || exit 1
 	runtime_settings_match "$dns_port" "$redirect_mode" "$work_dir" || exit 1
-	uci delete adguardhome.config.enabled && uci commit adguardhome || exit 1
+	uci delete aghmanager.config.enabled && uci commit aghmanager || exit 1
 	if runtime_settings_match "$dns_port" "$redirect_mode" "$work_dir"; then exit 1; fi
 	read_settings light && [ "$service_enabled" = 0 ] || exit 1
-	uci set adguardhome.config.enabled=1 && uci commit adguardhome
+	uci set aghmanager.config.enabled=1 && uci commit aghmanager
 ) || fail 'Stale enabled flag after reloading committed UCI'
 "$coordinator" start || fail 'Initial AGH start'
 check_storage_mode "$ram" || fail "Unexpected storage mode for $app"
@@ -99,19 +99,19 @@ echo "ok - $app: scalar default recovered before splitter startup without restar
 
 if [ "$ram" = 0 ]; then
 	# Stop a local writer with the opposite mode, path and preference staged.
-	saved=$(sha256sum /etc/config/adguardhome)
-	uci set adguardhome.luci.run_from_memory=1
-	uci set adguardhome.luci.passwall_sync=0
-	uci set adguardhome.config.work_dir=/mnt/deferred
-	uci set adguardhome.config.enabled=0
-	staged=$(uci changes adguardhome)
+	saved=$(sha256sum /etc/config/aghmanager)
+	uci set aghmanager.luci.run_from_memory=1
+	uci set aghmanager.luci.passwall_sync=0
+	uci set aghmanager.config.work_dir=/mnt/deferred
+	uci set aghmanager.config.enabled=0
+	staged=$(uci changes aghmanager)
 	"$coordinator" stop || fail 'Pending edits blocked local stop'
 	[ -z "$(core_pid)" ] && [ -n "$staged" ] &&
-		[ "$(uci changes adguardhome)" = "$staged" ] &&
-		[ "$(sha256sum /etc/config/adguardhome)" = "$saved" ] &&
+		[ "$(uci changes aghmanager)" = "$staged" ] &&
+		[ "$(sha256sum /etc/config/aghmanager)" = "$saved" ] &&
 		[ ! -e /mnt/deferred ] && ! grep -Fqx "server=$direct" "$conf" ||
 		fail 'Local stop used a staged setting or retained the upstream'
-	uci revert adguardhome
+	uci revert aghmanager
 	"$coordinator" start && "$coordinator" install_check &&
 		check_answer restored.example.org 127.0.0.1 192.0.2.9 ||
 		fail 'No local DNS after staged edits were reverted'
@@ -221,7 +221,7 @@ dns_supervisor() {
 # Simulate a dead core after procd has exhausted its respawn attempts.
 check_core_loss() {
 	local prefix="${1:-}" listener="${2:-127.0.0.1}"
-	/etc/init.d/adguardhome stop
+	/usr/share/luci-app-adguardhome/aghmanager stop
 	check_route "${prefix}crashed" "$isp" "$listener"
 	"$coordinator" restart || fail 'Restore after lost core'
 	check_route "${prefix}recovered" "$direct" "$listener"
@@ -270,7 +270,7 @@ echo "ok - $app: paused dnsmasq invalidates the overview cache"
 (
 	pid=$(ubus -S call service list '{"name":"AdGuardHome"}' | jsonfilter -e '@.AdGuardHome.instances.monitor.pid')
 	core=$(core_pid)
-	[ -n "$pid" ] && [ -n "$core" ] && [ "/proc/$core/exe" -ef /usr/bin/AdGuardHome ] || fail 'Missing supervised processes'
+	[ -n "$pid" ] && [ -n "$core" ] && [ "/proc/$core/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] || fail 'Missing supervised processes'
 	exec 9>/var/lock/AdGuardHome-integration.lock
 	/usr/bin/flock -x 9
 	trap 'kill -CONT "$core" 2>/dev/null || :' EXIT
@@ -311,10 +311,10 @@ frontend=$(dns_supervisor)
 	[ "$(uci get 'dhcp.@dnsmasq[0].server')" = "$direct" ] || fail 'Missing saved upstream'
 	uci delete 'dhcp.@dnsmasq[0].server'
 	uci commit dhcp
-	state=$(sha256sum /etc/config/dhcp /etc/config/adguardhome)
-	core=$(ubus -S call service list '{"name":"adguardhome"}' | jsonfilter -e '@.adguardhome.instances.adguardhome.pid')
+	state=$(sha256sum /etc/config/dhcp /etc/config/aghmanager)
+	core=$(ubus -S call service list '{"name":"aghmanager"}' | jsonfilter -e '@.aghmanager.instances.adguardhome.pid')
 	if "$coordinator" reconcile 9>&-; then fail 'Reconciled during PassWall restart'; fi
-	[ "$state" = "$(sha256sum /etc/config/dhcp /etc/config/adguardhome)" ] &&
+	[ "$state" = "$(sha256sum /etc/config/dhcp /etc/config/aghmanager)" ] &&
 		[ -z "$(uci -q changes)" ] && [ "$frontend" = "$(dns_supervisor)" ] &&
 		[ -n "$core" ] && [ -d "/proc/$core" ] && [ "$(cat /tmp/pw.calls)" = start ] ||
 		fail 'Changed ownership, upstream or resolver during PassWall restart'
@@ -333,8 +333,8 @@ check_route restart "$direct"
 # A package pre-stop is temporary. Avoid restarting the proxy while APK
 # replaces a RAM writer. A short concurrent service lock must be tolerated.
 if [ "$ram" = 1 ]; then
-	for package in adguardhome luci-app-adguardhome; do
-		if [ "$package" = luci-app-adguardhome ]; then
+	for package in luci-app-adguardhome-manager; do
+		if [ "$package" = luci-app-adguardhome-manager ]; then
 			# A worker from before the switch existed cannot re-read it.
 			# Record any old dispatch before APK installs the fresh worker.
 			worker=/usr/share/luci-app-adguardhome/passwall.sh
@@ -356,7 +356,7 @@ if [ "$ram" = 1 ]; then
 		rm /tmp/pw.locked
 		if grep -Eq 'exited with error|^ERROR:' /tmp/combined.log; then fail "$package hook failed"; fi
 		"$coordinator" install_check || fail "Health check after $package replacement"
-		if [ "$package" = luci-app-adguardhome ]; then
+		if [ "$package" = luci-app-adguardhome-manager ]; then
 			cmp -s "$worker" /tmp/pw.installed || fail 'Worker was not replaced'
 			[ ! -e /tmp/pw.legacy ] || fail 'Old worker escaped pre-upgrade'
 			[ ! -e /var/run/luci-app-adguardhome-yaml/passwall-retired ] || fail 'Unclaimed DNS handoff'
@@ -381,8 +381,8 @@ check_route stopped "$isp"
 # is again published as the system upstream. Opting back in must refresh it
 # without replacing a healthy writer. With sync off even a withdrawn port
 # remains the user's responsibility. Verify passively until manual refresh.
-uci set adguardhome.luci.passwall_sync=0
-uci commit adguardhome
+uci set aghmanager.luci.passwall_sync=0
+uci commit aghmanager
 "$coordinator" start || fail 'AGH start'
 core=$(core_pid)
 [ -n "$core" ] && [ "$(uci get 'dhcp.@dnsmasq[0].server')" = "$direct" ] ||
@@ -394,7 +394,7 @@ for state in true false true; do
 		[ "$(jsonfilter -s "$settings_result" -e '@.restarted')" = false ] &&
 		[ "$core" = "$(core_pid)" ] || fail "Unnecessary restart changing sync to $state"
 	case "$state" in true) saved=1 ;; false) saved=0 ;; esac
-	[ "$(uci get adguardhome.luci.passwall_sync)" = "$saved" ] || fail 'Sync preference not saved'
+	[ "$(uci get aghmanager.luci.passwall_sync)" = "$saved" ] || fail 'Sync preference not saved'
 	if [ "$state" = false ]; then
 		check_route sync-retained "$direct"
 		# A single server may be saved as a scalar. On stop the second
@@ -405,7 +405,7 @@ for state in true false true; do
 		before=$(wc -l </tmp/pw.calls)
 		"$coordinator" stop || fail 'AGH stop with sync off'
 		[ -z "$(core_pid)" ] || fail 'AGH still running after scalar withdrawal'
-		if uci -q get adguardhome.luci.managed_dnsmasq_upstream >/dev/null; then
+		if uci -q get aghmanager.luci.managed_dnsmasq_upstream >/dev/null; then
 			fail 'Stale scalar recovery marker'
 		fi
 		sleep 3
@@ -507,7 +507,7 @@ check_core_loss separate- "$standalone"
 # A frozen core still owns its sockets. Stop only the real executable,
 # not its supervising jail, and require recovery without replacing the PID.
 frozen=$(core_pid)
-[ -n "$frozen" ] && [ "/proc/$frozen/exe" -ef /usr/bin/AdGuardHome ] || fail 'Expected one real core'
+[ -n "$frozen" ] && [ "/proc/$frozen/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] || fail 'Expected one real core'
 kill -STOP "$frozen"
 check_route frozen "$isp" "$standalone"
 kill -CONT "$frozen"
@@ -529,15 +529,15 @@ check_route blocked-restore "$direct" "$standalone"
 
 # A staged plugin edit must not strand the direct branch on a suspended
 # writer. The marker stays committed until the edit is resolved.
-uci set adguardhome.luci.memory_writeback_interval=137
-pending=$(uci changes adguardhome)
-revision=$(sha256sum /etc/config/adguardhome)
+uci set aghmanager.luci.memory_writeback_interval=137
+pending=$(uci changes aghmanager)
+revision=$(sha256sum /etc/config/aghmanager)
 kill -STOP "$frozen"
 check_route pending-pause "$isp" "$standalone"
-[ "$(uci changes adguardhome)" = "$pending" ] &&
-	[ "$(sha256sum /etc/config/adguardhome)" = "$revision" ] || fail 'Consumed a pending plugin edit'
+[ "$(uci changes aghmanager)" = "$pending" ] &&
+	[ "$(sha256sum /etc/config/aghmanager)" = "$revision" ] || fail 'Consumed a pending plugin edit'
 kill -CONT "$frozen"
-uci revert adguardhome
+uci revert aghmanager
 "$coordinator" reconcile || fail 'Reconciliation after discarding a staged edit'
 check_route pending-restored "$direct" "$standalone"
 [ "$(core_pid)" = "$frozen" ] || fail 'Replaced the writer after staged edit'
@@ -687,8 +687,8 @@ for i in 1 2 3 4 5; do
 	sleep 1
 done
 [ "$(cat "$lease")" = 53334 ] && kill -0 "$first" || fail 'No queued withdrawal'
-uci set adguardhome.luci.passwall_sync=0
-uci commit adguardhome
+uci set aghmanager.luci.passwall_sync=0
+uci commit aghmanager
 for i in 1 2 3 4 5 6 7 8; do
 	kill -0 "$first" 2>/dev/null || break
 	sleep 1
@@ -698,10 +698,10 @@ wait "$first" || fail 'Canceling the old handoff failed'
 [ "$(uci get "$app.@global[0].test_pending")" = 1 ] || fail 'Disabling sync consumed an edit'
 uci revert "$app.@global[0].test_pending"
 # A staged re-enable is not permission to refresh either.
-uci set adguardhome.luci.passwall_sync=1
+uci set aghmanager.luci.passwall_sync=1
 run_changed_default 53334 ''
 [ "$(wc -l </tmp/pw.calls)" = "$calls" ] || fail 'Restarted after sync was disabled'
-uci commit adguardhome
+uci commit aghmanager
 echo "ok - $app cancels pending withdrawals and ignores staged opt-in"
 run_changed_default
 grep -Fq '127.0.0.8#10553' "$pw/var" &&

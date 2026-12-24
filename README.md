@@ -4,7 +4,7 @@
 
 DNS、配置、日志，在路由器里一处管理。
 
-给官方 AdGuard Home 配上顺手的 LuCI 界面：切换 DNS 模式、编辑 YAML、查看运行日志，也能把 data 放进内存，减少持久存储写入。核心仍用官方包，插件通过 APK 软件源更新。
+4.0 从 AdGuard Home 官方发布获取核心。你可以在 LuCI 管理核心版本、切换 DNS 模式、编辑 YAML、查看日志，也可以让 data 在内存中运行，减少持久存储写入。
 
 [下载安装](#-安装) · [版本记录](https://github.com/terrytyc/luci-app-adguardhome/releases) · [反馈问题](https://github.com/terrytyc/luci-app-adguardhome/issues)
 
@@ -16,13 +16,15 @@ DNS、配置、日志，在路由器里一处管理。
 - **日志分开看**：核心日志和插件日志独立展示，最新记录在上，支持折叠和换行。插件只记录启停、配置应用、回写等关键事件。
 - **管理入口更省事**：按 YAML 生成 HTTP / HTTPS 管理地址，也能直接修改 AdGuard Home 登录账号或密码。
 
-纯 LuCI JavaScript + ucode RPC，无 Lua、无 CBI。不替换官方核心或服务文件，也不另做核心更新器。
+LuCI 使用 JavaScript 和 ucode RPC。运行和更新受管核心无需安装固件的 adguardhome 包。
 
 ## 🚀 安装
 
 适用于使用 **APK 的 OpenWrt / ImmortalWrt 25.12 及以上固件**，要求 LuCI ≥ 23.05、fw4。不提供 IPK。
 
-软件源只提供本插件和中文翻译，均为 `noarch`；核心及依赖仍从固件官方源安装。
+两个插件包均为 noarch，依赖从固件软件源安装。4.0 的官方核心下载和运行验收范围为 **x86_64**。
+
+**从 3.x 切换** 请先停服回写并备份工作目录，再卸载旧插件和中文包。新包使用独立的 UCI，不迁移旧开关。填写原工作目录即可继续使用已有 YAML 和 data。安装器会停止和禁用现有系统 adguardhome 服务，保留其 APK 和文件。若当前 DNS 依赖该服务，请提前准备备用解析。
 
 通过 SSH 执行以下命令安装，已安装时会更新插件及翻译：
 
@@ -34,20 +36,18 @@ feed='@terrytyc https://terrytyc.github.io/luci-app-adguardhome/packages/package
 grep -qxF "$feed" /etc/apk/repositories.d/customfeeds.list 2>/dev/null || \
   printf '%s\n' "$feed" >> /etc/apk/repositories.d/customfeeds.list
 apk update
-apk add --upgrade luci-app-adguardhome@terrytyc luci-i18n-adguardhome-zh-cn@terrytyc
+apk add --upgrade luci-app-adguardhome-manager@terrytyc luci-i18n-adguardhome-manager-zh-cn@terrytyc
 ```
-
+打开 LuCI → **服务 → AdGuard Home → 核心管理**。如果固件没有预置受管核心，先检查版本并安装。然后在设置页选择工作目录和 DNS 集成模式，确认管理密码后勾选启用并保存应用。全新安装默认关闭。
 打开 LuCI → **服务 → AdGuard Home**，勾选启用并保存应用。全新安装默认关闭，不会立即接管 DNS。
 默认管理账号为 `admin / admin`，管理端口为 HTTP `3000`，DNS 端口为 `53335`，HTTPS 默认关闭。可在设置页修改 AdGuard Home 登录账号或密码。
 `@terrytyc` 指定使用本项目软件源，避免同名包被其他源替换。软件源和 APK 均有签名；导入上述公钥后，也可上传 Release 中的 APK 安装，无需 `--allow-untrusted`。保留配置升级固件时，请将 `/etc/apk/keys/terrytyc-adguardhome.pem` 加入 `/etc/sysupgrade.conf`，一并保留公钥。
 
-### 升级插件和官方核心
+### 更新和回滚
 
-从 3.7.0 使用内存模式升级时，首次事务仍由旧版 APK 前置钩子处理。请先单独升级插件和翻译，运行 `/etc/init.d/AdGuardHome install_check` 并确认 `memory_status` 显示预期目录，再更新官方 `adguardhome`。升级前备份配置与数据，预留短暂的 DNS 维护时间。
+插件和中文包通过 APK 更新。核心管理页可检查最新稳定版、安装、升级及回滚。默认每天只检查版本，升级须逐次确认。下载包校验 SHA-256，解压后再验证官方二进制签名。切换运行中的核心会短暂停服。**手动回滚同时恢复相应版本的 YAML 和 data，之后的修改可能丢失。**
 
-3.8.0 起，识别到直接替换官方核心时，插件在 APK 提交前先协调停服和回写，提交后恢复原先的运行或手动停止状态。无包名的全量升级或修复也会保守地执行此流程，可能短暂影响 DNS。只更新翻译无需停服。只更新插件时，已停服写回的凭据只能使用一次，插件会重新核对目录和文件内容，无法确认一致时仍执行完整同步。
-
-APK 前置钩子看不到完整的依赖求解结果。隐式依赖、改名的本地 APK 或其他前端可能无法提前识别。此时若将替换核心，请先运行 `/etc/init.d/AdGuardHome stop`，确认成功并且 RAM 数据已写回后再操作。完成后请同时核实安装检查、实际运行目录和 DNS。即使 APK 返回成功，仍应检查钩子报错。
+详见[核心管理、数据边界及恢复步骤](docs/core-management-design.md)。
 
 ## 🧭 DNS 集成模式
 
@@ -81,7 +81,7 @@ AdGuard Home 选“作为 dnsmasq 上游”，PassWall 或 PassWall2 保持直�
 
 改为「重定向 53 端口」或「无」后，插件停止自动联动。若切换时仍勾选联动，撤销旧上游时可能刷新一次分流服务，让它重新选择直连 DNS。若在同一次应用里取消勾选并切换模式，连这一次刷新也会跳过。切回「作为 dnsmasq 上游」后，按保存的开关状态决定是否恢复联动。
 
-取消勾选并应用后，插件不再通知或重启 PassWall / PassWall2。启停、故障回退、恢复和更换端口都遵守这一设置。等待中的通知会复核已保存的开关，已发出的重启请求无法撤回。dnsmasq 自身的接入和恢复照常执行。分流服务自行启动时仍可能选用 AdGuard Home。如果之后分流服务缓存的端口失效，直连查询可能失败，请手动重启对应的分流服务。该开关对应 `adguardhome.luci.passwall_sync`，可设为 `1` 或 `0`。
+取消勾选并应用后，插件不再通知或重启 PassWall / PassWall2。启停、故障回退、恢复和更换端口都遵守这一设置。等待中的通知会复核已保存的开关，已发出的重启请求无法撤回。dnsmasq 自身的接入和恢复照常执行。分流服务自行启动时仍可能选用 AdGuard Home。如果之后分流服务缓存的端口失效，直连查询可能失败，请手动重启对应的分流服务。该开关对应 `aghmanager.luci.passwall_sync`，可设为 `1` 或 `0`。
 
 | PassWall 的 DNS 劫持 | 解析路径 |
 | --- | --- |
@@ -94,7 +94,7 @@ AdGuard Home 选“作为 dnsmasq 上游”，PassWall 或 PassWall2 保持直�
 
 仅处理已运行的默认分流实例。只开独立访问控制规则时不自动重启。手动指定的直连 DNS 保持原值。PassWall2 手选 TCP 时，如果节点域名仍引用旧的自动解析地址，插件会请求刷新该配置。若命令行暂存了分流插件或 DHCP 的 UCI 修改，刷新可能连带提交这些修改。插件会为每套受影响的分流服务保留一个等待进程，每 5 秒检查暂存文件。提交或撤销后会重新核对当前设置和缓存。若你已改用其他默认上游，插件会按分流服务实际选用的第一条非条件转发地址判断。只有缓存仍指向本次撤下的旧端口时才请求刷新。若转发地址前的空格导致分流服务读到空地址，插件会跳过本次重启并记录提示。请在 DHCP/DNS 的转发列表中去掉多余空格，逐行填写地址，保存后再应用。等待期间旧地址可能仍然生效，请及时处理暂存修改。正常运行时没有额外的等待进程。外部单独重启 dnsmasq 可能暂时恢复双上游，监控会在巡检时检查并尝试修复，正常巡检间隔为 30 秒。
 
-经过转发的查询在 AdGuard Home 中仍可能显示为 `127.0.0.1`。不要用全局 `add-subnet` 解决归属问题，它可能把内网地址传给其他上游。3.9.0 保留原有分流链路。早期研究的[客户端统计入口](docs/passwall-lan-3.9.md)和[仅直连查询透传](docs/passwall-client-ip-3.9.md)，均未进入安装包。
+经过转发的查询在 AdGuard Home 中仍可能显示为 `127.0.0.1`。不要用全局 `add-subnet` 解决归属问题，它可能把内网地址传给其他上游。4.0 保留原有分流链路。早期研究的[客户端统计入口](docs/passwall-lan-3.9.md)和[仅直连查询透传](docs/passwall-client-ip-3.9.md)，均未进入安装包。
 
 可以先启动分流服务，再启动 AdGuard Home。关闭 AdGuard Home 后，分流插件按自身规则选择上游。本插件不固定拨号 DNS 的地址、数量或顺序。
 
@@ -102,7 +102,7 @@ AdGuard Home 选“作为 dnsmasq 上游”，PassWall 或 PassWall2 保持直�
 
 ## 💾 本地和内存模式
 
-在 LuCI 概览选择存储模式并保存应用。两种模式共用同一份持久 YAML 和 UCI 配置。核心仍由官方软件包提供，APK 会自动安装 `rsync` 依赖。
+在设置页选择运行模式并保存应用。两种模式共用同一份持久 YAML 和插件设置。
 
 | 模式 | 核心使用的默认数据目录 | 持久化方式 |
 | --- | --- | --- |
@@ -158,7 +158,7 @@ AdGuard Home 选“作为 dnsmasq 上游”，PassWall 或 PassWall2 保持直�
 
 ## ⚙️ 配置与管理
 
-日常操作都在“设置、运行日志、YAML 配置”三个页签中，入口为 `/admin/services/adguardhome`。
+入口为「服务 → AdGuard Home」，包含设置、核心管理、运行日志和 YAML 配置。
 
 主监控和日志监控由 procd 分别管理。正常等待时，两者直接使用 Shell 计时，只有定时等待不可用时才启动 `sleep`。主监控在巡检和回写时加载管理逻辑，空闲时只保留调度所需的代码。
 
@@ -187,7 +187,7 @@ YAML 草稿只保留在当前页面。未保存时，重新载入、载入模板
 <details>
 <summary>手动配置</summary>
 
-活动配置统一使用 `/etc/config/adguardhome`：
+手动编辑 `/etc/config/aghmanager` 时可参考下面的配置。
 
 ```uci
 config adguardhome 'config'
@@ -197,18 +197,13 @@ config adguardhome 'config'
 	option verbose '0'
 
 config luci 'luci'
+	option passwall_sync '1'
 	option redirect 'dnsmasq-upstream'
 	option run_from_memory '0'
 	option memory_writeback_interval '60'
 ```
 
-`config` 管理官方核心，`luci` 只保存插件的 DNS、内存及回写选项。`enabled` 是唯一启用开关，`config_file` 由 `work_dir` 同步生成，其他官方选项会保留。
-
-核心由官方 `/etc/init.d/adguardhome` 管理，以官方 `adguardhome` 用户和组运行；通过插件协调启停时使用 `/etc/init.d/AdGuardHome`。两者不是同一个脚本，插件不会替换官方文件。
-
-开机、关机由插件统一协调，官方服务不再独立自启动。网络接口就绪后，插件会按需补启尚未运行的核心，不会因网络变化重启正常运行的核心。 手动停止后，接口变化和证书更新不会擅自重新启动核心。
-
-官方服务被重新勾选自启动后，插件会在下次启动、应用配置、接口就绪或 APK 事务结束时纠正，不额外重启正常运行的核心。
+`config` 管理工作目录和服务设置，`luci` 保存 DNS、内存及回写选项。`config_file` 由 `work_dir` 同步生成。使用 `/etc/init.d/AdGuardHome` 协调启停，核心以 adguardhome 用户和组在 procd 沙箱中运行。接口变化和证书更新不会擅自恢复手动停掉的核心。
 
 </details>
 
@@ -218,31 +213,22 @@ config luci 'luci'
 
 手改配置后请用 LuCI 的“保存并应用”或执行 `/etc/init.d/AdGuardHome restart`，注意大写。小写 `/etc/init.d/adguardhome` 会绕过插件的内存目录选择和权限准备。
 
-内存模式下，插件通过官方的 `jail_mount` 让核心只读访问持久目录下的 `data`，避免误用小写命令启动的核心写入磁盘副本。宿主机不挂载此目录，定时和手动回写不受影响。误用小写命令可能显示启动成功，随后核心因只读而退出。请保持设备通电，用上面的大写命令恢复。停用或切回本地模式时，插件只撤销自己添加的只读项。用户自行设置的同路径只读项会保留，切到本地模式前请先检查。
-
-目录所属组和读写权限决定能否访问文件。官方沙箱的挂载决定哪些路径对核心可见。3.7.0 保留官方沙箱，通过核心工作目录选择数据存储位置。
+内存模式通过沙箱中的只读挂载保护持久 data。宿主机不挂载此目录，正常回写不受影响。停用或切到本地模式时只撤销插件添加的只读项。用户自行设置的同路径只读项会保留，切到本地模式前请先检查。
 
 ### 📦 配置与数据保留
 
-- 安装或升级时识别并停用旧 AdGuard Home 服务，清理残留核心并覆盖插件程序，兼容 `luci-app-AdGuardHome` 包名。保留 YAML、data 和证书，不转换其他插件的配置格式。
-- 导入已有官方实例时保留启用状态，以 `none` 模式开始，不接管原 DNS 流程；易失目录中的 YAML 和 data 会导入 `/etc/AdGuardHome`，原目录保留。目标 data 非空时保留，不覆盖、不合并。
-- 固件升级保留清单随工作目录同步，包含当前 YAML 和插件 UCI 快照，**不包含整个 data**。
+- 4.0 使用独立配置，不自动导入旧版开关和运行状态。默认工作目录不变。自行指定过目录的用户请在启用前填入原路径。
+- 固件升级清单保留当前 YAML、插件 UCI 及其快照和关闭自动检查的偏好。请另行备份 data、证书和外部文件。刷机后由固件提供新的预置核心或通过管理器重新安装。
 
 ### 卸载前
 
 如果中文包等依赖让 APK 保留主包，插件会在同一事务的提交后钩子中恢复原先运行的服务。若其他软件包的钩子中止了整个事务，APK 可能不会调用提交后钩子。请确认主包仍在，检查服务状态，必要时执行 `/etc/init.d/AdGuardHome start`。撤销 DNS 接管时会保留手动停用的 dnsmasq 状态。需要重启 dnsmasq 时，插件会核实监听端口。
 
-建议先执行 `/etc/init.d/AdGuardHome stop` 并确认成功，再删除插件。识别到显式 `apk del luci-app-adguardhome` 时，插件会在提交前尝试停服，DNS 恢复或内存回写失败时阻止卸载。间接移除、其他包管理前端或无法识别命令参数时，APK 可能在卸载脚本报错后继续移除文件。
+建议先执行 `/etc/init.d/AdGuardHome stop` 并确认成功，再删除插件。识别到显式 `apk del luci-i18n-adguardhome-manager-zh-cn luci-app-adguardhome-manager` 时，插件会在提交前尝试停服，DNS 恢复或内存回写失败时阻止卸载。间接移除、其他包管理前端或无法识别命令参数时，APK 可能在卸载脚本报错后继续移除文件。
 
-### 内存模式升级中断时
+### 安装或核心切换中断时
 
-3.7.0 新建的内存运行目录不需要卸载。SSH 仅停留在持久 data 目录不会阻止切换或停服。升级前请备份配置与数据，并暂停外部写入。
-
-从旧版挂载模式升级时，插件先停核心并回写。对于通过校验的兼容升级，如果旧挂载被占用，插件会将旧引用暂存在临时目录。首次完整停服或切换到本地前，请在**每个旧终端**执行 `cd /` 并关闭占用文件。新开 SSH 窗口不会改变旧窗口的工作目录。旧版机制见 [3.6.3 升级审计](docs/upgrade-audit.md)。
-
-如果 APK 报告清理未完成，请保持路由器通电，用 `logread | grep 'AdGuardHome:'` 和 `/etc/init.d/AdGuardHome memory_status` 检查原因。不要删除内存目录或安装标记，也不要强制卸载。若新版已安装但旧版挂载仍在，普通状态检查可能拒绝旧记录。修复安装时只有核心已停止、两个旧挂载完整且目录身份符合原记录，插件才会重新迁移。目录被替换或挂载不完整时请分别保留两份数据，人工核对。
-
-确认数据已备份、占用或存储问题已解除，且软件源仍提供已安装版本后，可在根目录执行 `apk fix --reinstall luci-app-adguardhome` 恢复安装，再执行 `/etc/init.d/AdGuardHome install_check` 核对服务状态。`AdGuardHome.yaml.apk-new` 是软件包提供的候选文件，请保留自己的生效配置。
+保持设备通电，先检查 `/etc/init.d/AdGuardHome memory_status` 和系统日志。保留 RAM 数据和事务标记，排除空间、文件占用或挂载异常后再处理。插件安装未完成时，核对软件源版本并执行 `apk fix --reinstall luci-app-adguardhome-manager`，随后执行 `/etc/init.d/AdGuardHome install_check`。核心切换失败见[恢复步骤](docs/core-management-design.md#切换与恢复)。
 
 ## 性能与回归测试
 

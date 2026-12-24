@@ -59,15 +59,16 @@ const digest = value => crypto.createHash('sha256').update(value).digest('hex');
 const template = 'users:\n  - name: admin\n    password: template-hash\ndns:\n  port: 53335\n';
 
 const sandbox = {
-	running_log_batch: null, CORE_BINARY: '/usr/bin/AdGuardHome', version_cache: null,
+	running_log_batch: null, CORE_BINARY: '/usr/libexec/agh-manager/AdGuardHome', version_cache: null,
+	MANAGER_DIR: '/etc/luci-app-adguardhome-core',
 	MAX_VERSION_LENGTH: 256, VERSION_CACHE_DIR: '/var/run/luci-app-adguardhome-version',
 	VERSION_CACHE_FILE: '/var/run/luci-app-adguardhome-version/core',
 	MEMORY_WORK_DIRECTORY: '/tmp/luci-app-adguardhome-memory/work',
 	active_reads: {}, MAX_READ_WAITERS: 16, overview_cache: null,
 	index: (value, text) => value.indexOf(text), rindex: (value, text) => value.lastIndexOf(text),
 	read_logs: () => {}, slice: (list, ...args) => list.slice(...args), join: (separator, arr) => arr.join(separator),
-	CONFIG_NAME: 'adguardhome', CONFIG_SECTION: 'config', LUCI_SECTION: 'luci',
-	CONFIG_FILENAME: 'AdGuardHome.yaml', SERVICE_NAME: 'adguardhome',
+	CONFIG_NAME: 'aghmanager', CONFIG_SECTION: 'config', LUCI_SECTION: 'luci',
+	CONFIG_FILENAME: 'AdGuardHome.yaml', SERVICE_NAME: 'aghmanager',
 	INSTANCE_NAME: 'adguardhome', YAML_UPDATE_COMMAND: '/etc/init.d/AdGuardHome',
 	MAX_CONFIG_LENGTH: 512 * 1024, MAX_LOG_LENGTH: 512 * 1024,
 	YAML_JOB_DIRECTORY: '/var/run/luci-app-adguardhome-yaml',
@@ -97,7 +98,7 @@ const sandbox = {
 	cursor() {
 		fixture.cursors++;
 		return {
-			load: name => name === '/etc/config/adguardhome',
+			load: name => name === '/etc/config/aghmanager',
 			get(_config, section, option) {
 				return {
 					'config.work_dir': fixture.workDir, 'config.config_file': fixture.configFile,
@@ -116,13 +117,13 @@ const sandbox = {
 				assert.equal(object, 'service');
 				assert.equal(method, 'list');
 				if (args.name === 'AdGuardHome') return monitors();
-				assert.equal(args.name, 'adguardhome');
+				assert.equal(args.name, 'aghmanager');
 				fixture.serviceCalls++;
 				if (fixture.serviceFailure)
 					throw new Error('service lookup failed');
 				if (fixture.emptyService)
 					return {};
-				return { adguardhome: { instances: { adguardhome: {
+				return { aghmanager: { instances: { adguardhome: {
 					running: fixture.running, command: [ sandbox.CORE_BINARY, '--config', fixture.configFile, '--work-dir',
 						fixture.active ? sandbox.MEMORY_WORK_DIRECTORY : fixture.workDir ],
 				} } } };
@@ -479,7 +480,7 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 			return { status: { persistent_work_dir: path, active_work_dir: directory } };
 		};
 		assert.equal(overview(37, false), 'pending');
-		lookups.shift()(0, { adguardhome: { instances: { adguardhome: { running: true,
+		lookups.shift()(0, { aghmanager: { instances: { adguardhome: { running: true,
 			command: [ sandbox.CORE_BINARY, '--work-dir', directory, '--config', path + '/AdGuardHome.yaml' ] } } } });
 		const worker = work.at(-1);
 		const frame = worker.fn({ send(part) {
@@ -619,20 +620,28 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 // Exercise cold rpcd reads separately from in-process reuse. A record
 // belongs to one stable binary and must be private, bounded and intact.
 {
-	const binary = { ...metadata(), uid: 0, mode: 0o755, ctime: 100, mtime: 99 };
+	const binary = { ...metadata(), uid: 0, gid: 0, mode: 0o755, nlink: 1, ctime: 100, mtime: 99 };
 	const directory = { type: 'directory', uid: 0, gid: 0, mode: 0o700 };
 	const file = { ...metadata(), uid: 0, gid: 0, mode: 0o600, nlink: 1 };
+	const manager = { ...directory }, receipt = { ...file };
 	let record, onRead;
+	let registration = 'a'.repeat(64) + ' 1.2.3\n';
 	const api = {
 		...sandbox, version_cache: null, time: () => 101, sha256: digest,
 		sprintf: (_fmt, value) => JSON.stringify(value),
 		lstat(path) {
 			if (path === api.CORE_BINARY) return { ...binary };
+			if (path === api.MANAGER_DIR) return { ...manager };
+			if (path === api.MANAGER_DIR + '/active') return { ...receipt };
 			if (path === api.VERSION_CACHE_DIR) return { ...directory };
 			assert.equal(path, api.VERSION_CACHE_FILE);
 			return { ...file };
 		},
 		readfile(path, limit) {
+			if (path === api.MANAGER_DIR + '/active') {
+				assert.equal(limit, 128);
+				return registration;
+			}
 			assert.equal(path, api.VERSION_CACHE_FILE);
 			assert.equal(limit, record.length + 1);
 			if (onRead) onRead();
@@ -647,12 +656,14 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	for (const [ object, overrides ] of [
 		[ directory, { uid: 1, mode: 0o755, type: 'link' } ],
 		[ file, { type: 'link', uid: 1, gid: 1, mode: 0o644, nlink: 2, size: 1024 } ],
-		[ binary, { type: 'link', uid: 1, mode: 0o777, ctime: 101 } ],
+		[ manager, { uid: 1, mode: 0o755, type: 'link' } ],
+		[ receipt, { type: 'link', uid: 1, gid: 1, mode: 0o644, nlink: 2 } ],
+		[ binary, { type: 'link', uid: 1, gid: 1, mode: 0o777, nlink: 2, ctime: 101 } ],
 	]) {
 		for (const [ field, value ] of Object.entries(overrides)) {
 			const old = object[field];
 			object[field] = value;
-			if (object === binary) assert.equal(api.version_key(), null);
+			if ([ binary, manager, receipt ].includes(object)) assert.equal(api.version_key(), null);
 			else assert.equal(api.load_version_record(key), null);
 			object[field] = old;
 		}
@@ -664,6 +675,12 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	}
 	onRead = null;
 	assert.equal(api.load_version_record(key), 'core');
+	const original = registration;
+	for (registration of [ null, 'b'.repeat(64) + ' 1.2.3\n' ]) {
+		assert.notEqual(api.version_key(), key, 'registration is part of the version identity');
+		assert.equal(api.load_version_record(api.version_key()), null, 'a registration change must invalidate cached trust');
+	}
+	registration = original;
 	binary.inode++;
 	assert.equal(api.load_version_record(api.version_key()), null, 'same size and mtime, new inode');
 }
@@ -751,10 +768,10 @@ for (const missing of [ [], [ 2 ], [ 0, 2 ], [ 0, 1, 2 ] ]) {
 	}
 	// A completed settings write already has a new generation. Don't
 	// make an immediate identical poll parse the entire service again.
-	markers['/etc/config/adguardhome'] = { ...metadata(), ctime: stamp };
+	markers['/etc/config/aghmanager'] = { ...metadata(), ctime: stamp };
 	overview(1);
 	overview(0);
-	delete markers['/etc/config/adguardhome'];
+	delete markers['/etc/config/aghmanager'];
 	const previousRead = sandbox.readfile;
 	for (const path of [ '/var/etc/dnsmasq.conf.instance', '/tmp/dnsmasq.instance.d/dnsmasq-passwall2.conf' ]) {
 		let text = 'server=127.0.0.1#53335';

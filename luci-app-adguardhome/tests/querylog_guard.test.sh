@@ -287,8 +287,8 @@ exec 187>&-
 	jsonfilter() {
 		[ "$2" = instances ] || return 1
 		case "$4" in
-			'@.adguardhome.instances') echo instance ;;
-			'@.adguardhome.instances[*].running')
+			'@.aghmanager.instances') echo instance ;;
+			'@.aghmanager.instances[*].running')
 				if [ "$scenario" = stopped ]; then echo false; else echo true; fi ;;
 			*) return 1 ;;
 		esac
@@ -354,8 +354,8 @@ exec 187>&-
 	ubus() {
 		case "$scenario" in
 			absent) echo '{}' ;;
-			empty) echo '{"adguardhome":{"instances":{}}}' ;;
-			stopped) echo '{"adguardhome":{"instances":{"core":{"running":false}}}}' ;;
+			empty) echo '{"aghmanager":{"instances":{}}}' ;;
+			stopped) echo '{"aghmanager":{"instances":{"core":{"running":false}}}}' ;;
 			malformed) echo invalid ;;
 			down) echo '{}'; return 1 ;;
 			rebound) printf '100:1|new\n' >"$writer_file"; return 1 ;;
@@ -367,7 +367,7 @@ exec 187>&-
 			"$uci_root/lib/ld-musl-x86_64.so.1" --library-path "$uci_root/lib:$uci_root/usr/lib" \
 				"$uci_root/usr/bin/jsonfilter" "$@"
 		else
-			[ "$scenario" = stopped ] && [ "$2" = '@.adguardhome.instances[*].running' ] || return 1
+			[ "$scenario" = stopped ] && [ "$2" = '@.aghmanager.instances[*].running' ] || return 1
 			echo false
 		fi
 	}
@@ -390,7 +390,7 @@ exec 187>&-
 	# A rebind between supervisor lookup and the live record read must
 	# not attribute the old supervisor's mismatch to the new writer.
 	(
-		CORE_BINARY=/usr/bin/AdGuardHome
+		CORE_BINARY=/usr/libexec/agh-manager/AdGuardHome
 		ubus() { echo snapshot; }
 		jsonfilter() { printf '101\n%s\n--config\n%s/AdGuardHome.yaml\n--work-dir\n%s\n' "$CORE_BINARY" "$fixture/work" "$MEMORY_WORK_DIR"; }
 		validate_managed_work_dir_namespace() { :; }

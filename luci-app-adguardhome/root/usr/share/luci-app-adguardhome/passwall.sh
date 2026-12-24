@@ -43,7 +43,7 @@ stale_direct() {
 # 5 = PassWall would select an empty automatic resolver.
 # Never start a disabled, stopped, ACL-only or manually pinned service.
 needs_refresh() {
-	local mode transaction result=0 config=/etc/config/adguardhome
+	local mode transaction result=0 config=/etc/config/aghmanager
 	target="$new"
 	[ -x "$service" ] || return 1
 	# PassWall removes its cache while restarting. Probe its lock without
@@ -106,9 +106,9 @@ config_allows_refresh() {
 		let u = cursor(), app = ARGV[0], section = "@global[0]";
 		// Recheck the saved switch even on stop, when DHCP has no owner.
 		// Only a valid legacy section with an absent option defaults to on.
-		if (!u.load("/etc/config/adguardhome")) exit(2);
-		if (u.get("adguardhome", "luci") != "luci") exit(0);
-		let sync = u.get("adguardhome", "luci", "passwall_sync") ?? "1";
+		if (!u.load("/etc/config/aghmanager")) exit(2);
+		if (u.get("aghmanager", "luci") != "luci") exit(0);
+		let sync = u.get("aghmanager", "luci", "passwall_sync") ?? "1";
 		if (index(["1", "on", "true", "yes", "enabled"], sync) < 0) exit(0);
 		if (!u.load(app) || !u.load("dhcp")) exit(2);
 		let mode = u.get(app, section, ARGV[1]);
@@ -175,9 +175,9 @@ config_allows_refresh() {
 	owner="${allowed#*:}"
 	if [ -n "$owner" ]; then
 		# Absolute tuples see committed state even if LuCI is editing AGH.
-		committed="$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_owner)" || return 2
+		committed="$(uci -q get /etc/config/aghmanager.luci.managed_dnsmasq_owner)" || return 2
 		[ "$owner" = "$committed" ] || return 1
-		port="$(uci -q get /etc/config/adguardhome.luci.managed_dnsmasq_upstream)" || return 2
+		port="$(uci -q get /etc/config/aghmanager.luci.managed_dnsmasq_upstream)" || return 2
 		case "$port" in ''|*[!0-9]*) return 2 ;; esac
 		# Several changes may have joined a wait. Use the current port
 		# only after verifying that the committed owner is still ours.
@@ -211,7 +211,7 @@ wait_uci_delta() {
 	[ "$status" = 0 ] || return 1
 	# Check once per committed config, not every five seconds. An editor
 	# may keep an unrelated pending change open after sync is disabled.
-	case "$(uci -q get /etc/config/adguardhome.luci.passwall_sync)" in
+	case "$(uci -q get /etc/config/aghmanager.luci.passwall_sync)" in
 		0|off|false|no|disabled) return 1 ;;
 	esac
 	mkfifo -m 600 "$timer" || return 2
@@ -221,7 +221,7 @@ wait_uci_delta() {
 		exec 7>&-
 		while edits_pending; do
 			[ -x "$service" ] && [ -f "$0" ] || return 1
-			[ -s "$cache" ] && [ /etc/config/adguardhome -ef /proc/self/fd/9 ] || break
+			[ -s "$cache" ] && [ /etc/config/aghmanager -ef /proc/self/fd/9 ] || break
 			read -r before rest </proc/uptime || return 2
 			IFS= read -r -t 5 rest <&3 || :
 			read -r after rest </proc/uptime || return 2
@@ -274,7 +274,7 @@ sync_direct() {
 			[ "$rc" = 4 ] || break
 			rc=0
 			[ ! -L "$lease" ] || { rc=2; break; }
-			{ wait_uci_delta || rc=$?; } 4<>"$lease" 9</etc/config/adguardhome || rc=2
+			{ wait_uci_delta || rc=$?; } 4<>"$lease" 9</etc/config/aghmanager || rc=2
 			[ "$rc" = 0 ] || break
 		done
 		case "$rc" in

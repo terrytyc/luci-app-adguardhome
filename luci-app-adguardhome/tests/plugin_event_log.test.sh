@@ -109,7 +109,7 @@ settings_persistent_matches() {
 	[ "$*" = '1 /etc/AdGuardHome 1 dnsmasq-upstream 1 120 1' ] && [ "$COMMIT_CALLS" = 1 ]
 }
 settings_current_revision() { printf '%s\n' "$revision"; }
-OFFICIAL_CONFIG=adguardhome
+OFFICIAL_CONFIG=aghmanager
 uci_config_revision() { echo fixture; }
 uci_revision_matches() { [ "$2" = fixture ]; }
 settings_commit_persistent() {
@@ -158,7 +158,7 @@ printf '%s\n' "$monitor_body" | grep -Fq \
 printf '%s\n' "$monitor_interval_body" | grep -Fq \
 	'ADGUARDHOME_LOG_SILENT=1 reconcile_core_locked >/dev/null || true'
 printf '%s\n' "$orchestrate_body" | grep -Fq \
-	'Official AdGuard Home service start command failed'
+	'Managed AdGuard Home service start command failed'
 [ "$(printf '%s\n' "$yaml_update_body" | grep -Fc \
 	'log_error "Applied AdGuard Home YAML configuration"')" = 1 ]
 if grep -Fq 'Removed the AdGuard Home memory workdir after a successful direct write-back' "$init_file"; then
@@ -194,7 +194,7 @@ ACTION=issued CERT_FULLCHAIN_PATH=/etc/acme/example/fullchain.cer \
 [ "$(wc -l <"$hotplug_log")" = 2 ]
 [ "$(grep -cx tls_refresh "$hotplug_log")" = 2 ]
 
-PLUGIN_CONFIG=adguardhome
+PLUGIN_CONFIG=aghmanager
 PLUGIN_SECTION=luci
 MANAGED_TLS_FINGERPRINT=managed_tls_fingerprint
 NORMALIZER_RUNTIME_DIR="$test_tmp"
@@ -262,7 +262,7 @@ done
 	done
 	registry=active
 	tls_refresh_locked
-	[ "$UCI_FINGERPRINT" = new ] && [ "$(cat "$official_log")" = start ]
+	[ "$UCI_FINGERPRINT" = new ] && [ "$(cat "$official_log")" = start_disk ]
 	: >"$official_log"
 	registry=stopped SYNC_FINGERPRINT=another
 	tls_refresh_locked
@@ -301,18 +301,18 @@ done
 	acme_test_service() {
 		printf '%s\n' "$1" >>"$official_log"
 		[ "$1" != "$TLS_FAILURE" ] || return 1
-		case "$1" in stop) CORE_RUNNING=0 ;; start) CORE_RUNNING=1 ;; esac
+		case "$1" in stop) CORE_RUNNING=0 ;; start_disk) CORE_RUNNING=1 ;; esac
 	}
-	for TLS_FAILURE in status cleanup stop start; do
+	for TLS_FAILURE in status cleanup stop start_disk; do
 		CORE_RUNNING=1 UCI_FINGERPRINT=old SYNC_FINGERPRINT=new
 		: >"$official_log"
 		rc=0
 		tls_refresh_locked || rc=$?
 		[ "$rc" = 1 ] && [ "$UCI_FINGERPRINT" = old ]
-		if [ "$TLS_FAILURE" = start ]; then
-			expected_retry=start
+		if [ "$TLS_FAILURE" = start_disk ]; then
+			expected_retry=start_disk
 		else
-			expected_retry="$(printf 'stop\nstart')"
+			expected_retry="$(printf 'stop\nstart_disk')"
 		fi
 		TLS_FAILURE=''
 		: >"$official_log"

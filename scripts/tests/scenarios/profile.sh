@@ -23,7 +23,7 @@ budget_end() {
 	[ "$delta" -ge 0 ] && [ "$delta" -le "$2" ] || fail "PID budget exceeded for $1"
 }
 
-uci set adguardhome.config.enabled=1
+uci set aghmanager.config.enabled=1
 if [ "${AGH_PROFILE_DNS:-0}" = 1 ]; then
 	# Synthetic 11 MiB tree with the same shape as the measured workload.
 	# Exercise resolver hand-off as well as verifying a changed file on disk.
@@ -37,20 +37,20 @@ if [ "${AGH_PROFILE_DNS:-0}" = 1 ]; then
 	uci set 'dhcp.@dnsmasq[0].port=5053'
 	uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
 	uci commit dhcp
-	uci set adguardhome.luci.redirect=dnsmasq-upstream
-	uci set adguardhome.luci.memory_writeback_interval=120
+	uci set aghmanager.luci.redirect=dnsmasq-upstream
+	uci set aghmanager.luci.memory_writeback_interval=120
 	set -- 1
 	start_limit=1150 restart_limit=1450 stop_limit=800
 else
-	uci set adguardhome.luci.redirect=none
-	uci set adguardhome.luci.memory_writeback_interval=0
+	uci set aghmanager.luci.redirect=none
+	uci set aghmanager.luci.memory_writeback_interval=0
 	set -- 0 1
 	start_limit=810 restart_limit=810 stop_limit=440
 fi
-uci commit adguardhome
+uci commit aghmanager
 for mode do
-	uci set adguardhome.luci.run_from_memory="$mode"
-	uci commit adguardhome
+	uci set aghmanager.luci.run_from_memory="$mode"
+	uci commit aghmanager
 	budget_start
 	"$service" start || fail 'Profile startup'
 	budget_end "start-$mode" "$start_limit"
@@ -64,6 +64,8 @@ for mode do
 	budget_end "poll-$mode" 40
 	# Test the very first Apply, before an explicit restart can hide a
 	# missing baseline after the core canonicalizes the packaged YAML.
+	[ -s /var/run/luci-app-adguardhome/applied-runtime ] ||
+		fail "No verified runtime baseline after first startup in storage mode $mode"
 	initial_core=$(core_pid)
 	budget_start
 	apply_luci_settings false

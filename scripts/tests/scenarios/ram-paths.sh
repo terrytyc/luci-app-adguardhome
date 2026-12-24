@@ -29,26 +29,26 @@ edit_statistics() {
 uci set 'dhcp.@dnsmasq[0].port=5053'
 uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
 uci commit dhcp
-uci set adguardhome.config.enabled=1
+uci set aghmanager.config.enabled=1
 # Preserve an unrelated, user-managed jail entry across RAM and local modes.
 echo user >/etc/agh-fixture
-uci add_list adguardhome.config.jail_mount=/etc/agh-fixture
-uci set adguardhome.luci.run_from_memory=1
-uci set adguardhome.luci.memory_writeback_interval=120
-uci set adguardhome.luci.redirect=dnsmasq-upstream
-uci commit adguardhome
+uci add_list aghmanager.config.jail_mount=/etc/agh-fixture
+uci set aghmanager.luci.run_from_memory=1
+uci set aghmanager.luci.memory_writeback_interval=120
+uci set aghmanager.luci.redirect=dnsmasq-upstream
+uci commit aghmanager
 "$coordinator" start || fail 'Initial RAM startup'
 "$coordinator" install_check || fail 'Initial RAM verification'
 original=$(writer)
 pid=${original%%:*}
-[ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] && [ -s "$ram/state" ] &&
+[ "/proc/$pid/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] && [ -s "$ram/state" ] &&
 	[ -s "$live/stats.db" ] && [ ! "$live" -ef "$disk" ] || fail 'Missing live RAM database'
 check_dns startup
 # Inspect the actual writer's namespace. No bind on the host can provide
 # this guarantee without also interfering with write-back.
 awk -v disk="$disk" '$5 == disk && $6 ~ /^ro(,|$)/ { found=1 } END { exit !found }' \
 	"/proc/$pid/mountinfo" && ! grep -Fq " $disk " /proc/self/mountinfo &&
-	[ "$(uci get adguardhome.luci.managed_jail_mount)" = "$disk" ] ||
+	[ "$(uci get aghmanager.luci.managed_jail_mount)" = "$disk" ] ||
 	fail 'Persistent data is not private and read-only inside the RAM jail'
 cp -p "$yaml" /test/known-good
 "$coordinator" memory_writeback || fail 'Initial RAM checkpoint'
@@ -68,7 +68,7 @@ for action in reload stop shutdown; do
 	fi
 	grep -Fq 'check RAM data ownership' /tmp/ram-paths.log ||
 		fail "Missing RAM preflight on $action"
-	[ "$(writer)" = "$original" ] && [ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] &&
+	[ "$(writer)" = "$original" ] && [ "/proc/$pid/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] &&
 		[ -O "$live/manual" ] && [ "$(cat "$live/manual")" = retained ] &&
 		[ ! -e "$disk/manual" ] && [ "$(sha256sum "$disk/stats.db")" = "$checkpoint" ] ||
 		fail "$action changed the writer, ownership or disk data"
@@ -94,7 +94,7 @@ for change in force local; do
 		[ "$(jsonfilter -s "$result" -e '@.ok')" = false ] &&
 		[ "$(ubus -S call luci.adguardhome get_settings)" = "$snapshot" ] &&
 		[ "$(ls -ln "$live/manual" | awk '{print $3 ":" $4}')" = 853:0 ] &&
-		[ "$(writer)" = "$original" ] && [ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] ||
+		[ "$(writer)" = "$original" ] && [ "/proc/$pid/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] ||
 		fail "$change did not preserve the original RAM configuration and writer"
 	check_dns "$change with wrong RAM group"
 done
@@ -113,7 +113,7 @@ for field in "dir_path: $disk" "<<: {dir_path: $disk}"; do
 			grep -Fq 'unverified RAM data paths' /tmp/ram-paths.log ||
 				fail "Unexpected verification failure for $field"
 		fi
-		[ "$(writer)" = "$original" ] && [ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] &&
+		[ "$(writer)" = "$original" ] && [ "/proc/$pid/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] &&
 			[ -s "$ram/state" ] &&
 			[ "$(sha256sum "$yaml")" = "$edited" ] &&
 			[ "$(sha256sum "$disk/stats.db")" = "$checkpoint" ] &&
@@ -127,25 +127,22 @@ cp -p /test/known-good "$yaml.candidate"
 mv "$yaml.candidate" "$yaml"
 "$coordinator" memory_writeback && [ "$(cat "$disk/ram-only")" = fresh ] ||
 	fail 'Restoring the YAML did not unlock RAM write-back'
-# The uncoordinated lowercase service uses the disk path. Its original
-# script can report success while the jailed writer fails to open the DB.
+# The internal service must not allow an uncoordinated default disk restart.
 checkpoint=$(sha256sum "$disk/stats.db" "$disk/sessions.db")
-/etc/init.d/adguardhome restart
-sleep 1
-/etc/init.d/adguardhome stop
-[ "$(sha256sum "$disk/stats.db" "$disk/sessions.db")" = "$checkpoint" ] ||
-	fail 'A lowercase restart changed the disk databases during RAM mode'
-"$coordinator" restart && "$coordinator" install_check || fail 'Recover after lowercase restart'
+if /usr/share/luci-app-adguardhome/aghmanager restart; then fail 'Internal restart bypassed coordinator'; fi
+[ "$(writer)" = "$original" ] && [ "$(sha256sum "$disk/stats.db" "$disk/sessions.db")" = "$checkpoint" ] ||
+	fail 'An internal restart changed the RAM writer or disk databases'
+"$coordinator" restart && "$coordinator" install_check || fail 'Coordinated restart'
 check_dns 'coordinated recovery'
 "$coordinator" stop && [ ! -e "$ram" ] || fail 'Stop after YAML recovery'
-[ "$(uci get adguardhome.config.jail_mount)" = /etc/agh-fixture ] &&
-	! uci -q get adguardhome.luci.managed_jail_mount ||
+[ "$(uci get aghmanager.config.jail_mount)" = /etc/agh-fixture ] &&
+	! uci -q get aghmanager.luci.managed_jail_mount ||
 	fail 'RAM guard survived retirement or removed a user mount'
 echo 'ok - conflicting hot edits preserved the RAM writer, DNS and both data trees'
 
 # An already present, user-owned read-only path is not ours to remove.
-uci add_list "adguardhome.config.jail_mount=$disk"
-uci commit adguardhome
+uci add_list "aghmanager.config.jail_mount=$disk"
+uci commit aghmanager
 "$coordinator" start && "$coordinator" install_check || fail 'Existing read-only jail entry'
 pid=$(core_pid)
 snapshot=$(ubus -S call luci.adguardhome get_settings)
@@ -156,10 +153,10 @@ printf '%s\n' "$reply" | grep -Fq 'read-only jail_mount' &&
 	fail 'Local mode with user read-only data should be refused without stopping RAM'
 check_dns 'local mode refusal'
 "$coordinator" stop &&
-	[ "$(uci get adguardhome.config.jail_mount)" = "/etc/agh-fixture $disk" ] ||
+	[ "$(uci get aghmanager.config.jail_mount)" = "/etc/agh-fixture $disk" ] ||
 	fail 'Removed a user-owned jail mount'
-uci del_list "adguardhome.config.jail_mount=$disk"
-uci commit adguardhome
+uci del_list "aghmanager.config.jail_mount=$disk"
+uci commit aghmanager
 
 # The handoff comparison must see bytes beyond NUL and the 64 KiB boundary.
 compare() { ucode /usr/share/luci-app-adguardhome/ram-runtime.uc same /tmp/check; }
@@ -181,7 +178,7 @@ rm -r "$ram" /tmp/check
 mv "$disk/stats.db" /test/previous-stats.db
 edit_statistics "<<: {dir_path: $disk}"
 "$coordinator" start && "$coordinator" install_check || fail 'Local fallback on cold start'
-[ ! -e "$ram" ] && [ "$(uci get adguardhome.luci.run_from_memory)" = 1 ] &&
+[ ! -e "$ram" ] && [ "$(uci get aghmanager.luci.run_from_memory)" = 1 ] &&
 	grep -Fqx "  dir_path: $disk" "$yaml" && [ -s "$disk/stats.db" ] ||
 	fail 'Expected normalized statistics path and a new local database'
 check_dns 'cold fallback'

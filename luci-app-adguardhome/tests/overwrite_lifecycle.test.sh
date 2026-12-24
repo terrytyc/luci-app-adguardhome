@@ -29,176 +29,33 @@ for body in "$preinst" "$postinst" "$prerm" "$postrm"; do
 	}
 done
 
-overwrite_block="$(printf '%s\n' "$preinst" |
-	sed -n '/^coordinator_budget() {/,/^program_files=/{ /^program_files=/!p; }
-	        /^coordinator_retry=0$/,/^fi$/p' | sed 's/\$\$/$/g')"
-for required in \
-	'[ -f /etc/init.d/AdGuardHome ]' \
-	'[ ! -L /etc/init.d/AdGuardHome ]' \
-	'[ -x /etc/init.d/AdGuardHome ]' \
-	'run_bounded "$coordinator_left" 5 /bin/sh -c' \
-	'AGHStop /etc/init.d/AdGuardHome'; do
-	printf '%s\n' "$overwrite_block" | grep -Fq "$required" || {
-		printf 'overwrite preflight missing: %s\n' "$required" >&2
-		exit 1
-	}
-done
-if printf '%s\n' "$overwrite_block" |
-	grep -Eq 'source_version|upgrade[_-]state|was_running|original_snapshot'; then
-	printf 'overwrite preflight still carries versioned upgrade state\n' >&2
-	exit 1
-fi
-
 test_tmp="$(mktemp -d /tmp/luci-agh-overwrite.XXXXXX)"
 trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 coordinator="$test_tmp/AdGuardHome"
+worker="$test_tmp/aghmanager"
 stop_marker="$test_tmp/stopped"
 export stop_marker
-printf '#!/bin/sh\nprintf "%%s\\n" "$1" >"$stop_marker"\n' >"$coordinator"
-chmod 0700 "$coordinator"
-runtime_overwrite="$(printf '%s\n' "$overwrite_block" |
-	sed 's|/etc/init.d/AdGuardHome|"$coordinator"|g; s|5 /bin/sh -c|5 busybox ash -c|g')"
-(
-	run_bounded() {
-		[ "$1:$2" = 180:5 ] || exit 1
-		shift 2
-		"$@"
-	}
-	eval "$runtime_overwrite"
-	exit 0
-) || {
-	printf 'overwrite preflight did not stop and exit cleanly\n' >&2
-	exit 1
+printf '#!/bin/sh\nprintf "%%s:%%s\\n" "$AGH_PLUGIN_UPGRADE" "$1" >"$stop_marker"\nexit "$stop_status"\n' >"$coordinator"
+touch "$worker"
+chmod 0700 "$coordinator" "$worker"
+runtime_overwrite="$(printf '%s\n' "$preinst" |
+	sed -n '/^if \[ -e \/etc\/init.d\/AdGuardHome \]/,/^fi$/p' |
+	sed 's|/etc/init.d/AdGuardHome|"$coordinator"|g;s|/usr/share/luci-app-adguardhome/aghmanager|"$worker"|g')"
+run_bounded() {
+	[ "$1:$2" = 180:5 ] || return 1
+	shift 2
+	"$@"
 }
-[ "$(cat "$stop_marker")" = stop ]
-
-# Inherited stderr must not keep the diagnostic reader outside the budget.
-(
-	eval "$(function_body "$init_file" run_bounded)"
-	eval "$(printf '%s\n' "$runtime_overwrite" | sed -n '/^coordinator_budget() {/,/^stop_coordinator() {/p' | sed '$d')"
-	eval "$(printf '%s\n' "$runtime_overwrite" | sed -n '/^stop_coordinator() {/,/^cleanup_incomplete() {/p' | sed '$d')"
-	printf '#!/bin/sh\nsleep 12 &\nexit 0\n' >"$coordinator"
-	read -r begin ignore </proc/uptime
-	coordinator_start=$((${begin%%.*} - 179))
-	if stop_coordinator; then exit 1; fi
-	read -r end ignore </proc/uptime
-	[ "$stop_reason" = timeout ] && [ $((${end%%.*} - ${begin%%.*})) -lt 10 ]
-)
-
-# A coordinator refusing to retire a live DNS route must abort preinst before
-# the service sweep. Successful stops never run a second DNS cleanup.
-cat >"$coordinator" <<'SH'
-#!/bin/sh
-stop_wrapper_locked() { return 1; }
-clear_recorded_integration_locked() { return 1; }
-printf '%s\n' "$*" >>"$stop_marker"
-exit 1
-SH
-: >"$stop_marker"
-if (
-	run_bounded() { shift 2; "$@"; }
-	eval "$runtime_overwrite"
-) 2>"$test_tmp/stop-error"; then
-	printf 'preinst continued after the coordinator refused DNS withdrawal\n' >&2
-	exit 1
-fi
-grep -q 'Unable to withdraw DNS takeover' "$test_tmp/stop-error"
-[ "$(cat "$stop_marker")" = "$(printf 'stop\ndo_redirect 0')" ]
-
-# Replay old coordinators with a fake monotonic clock. Stderr can contain
-# secrets or no useful diagnostics at all. Both paths must have one bounded
-# retry, consuming the original deadline and retaining RAM on failure.
-retry_block="$(printf '%s\n' "$preinst" |
-	sed -n '/^if \[ "\$\$coordinator_retry" = 1 \]; then$/,/^fi$/p' |
-	sed 's/\$\$/$/g; s|/tmp/luci-app-adguardhome-memory/state|$test_tmp/state|g')"
-runtime_overwrite="$(printf '%s\n' "$runtime_overwrite" |
-	sed 's|/proc/uptime|$test_tmp/clock|g')"
-printf 'unsaved\n' >"$test_tmp/state"
-for failure in busy silent timeout; do
-	printf '100.0 200.0\n' >"$test_tmp/clock"
-	: >"$stop_marker"
-	if (
-		run_bounded() {
-			if [ "$4" = do_redirect ]; then
-				printf '%s do_redirect\n' "$1" >>"$stop_marker"
-			else
-				printf '%s stop\n' "$1" >>"$stop_marker"
-			fi
-			if [ "$4" = do_redirect ]; then return 0; fi
-			case "$failure" in
-				busy) printf 'umount: SECRET: Resource busy\n' ;;
-				timeout) return 124 ;;
-			esac
-			# The initial stop consumed 60 seconds.
-			printf '160.0 200.0\n' >"$test_tmp/clock"
-			return 1
-		}
-		sleep() {
-			printf 'sleep %s\n' "$1" >>"$stop_marker"
-			printf '163.0 200.0\n' >"$test_tmp/clock"
-		}
-		eval "$runtime_overwrite"
-		eval "$retry_block"
-	) 2>"$test_tmp/stop-error"; then
-		printf 'failed stop was accepted: %s\n' "$failure" >&2
-		exit 1
-	fi
-	grep -q 'apk fix luci-app-adguardhome' "$test_tmp/stop-error"
-	if grep -q SECRET "$test_tmp/stop-error"; then exit 1; fi
-	[ "$(cat "$test_tmp/state")" = unsaved ]
-	if [ "$failure" = timeout ]; then
-		[ "$(cat "$stop_marker")" = '180 stop' ]
-	else
-		[ "$(cat "$stop_marker")" = "$(printf '180 stop\n120 do_redirect\nsleep 3\n117 stop')" ]
-	fi
-	if [ "$failure" = busy ]; then grep -q 'RAM mount busy' "$test_tmp/stop-error"; fi
-done
-
-managed_block="$(sed -n \
-	'/^if \[ "$(uci -q get "$UCI_CONFIG.$LUCI_SECTION")" = luci \]; then$/,/^fi$/p' \
-	"$defaults")"
-for required in managed_config_is_valid keep_active_config \
-	refresh_managed_config_snapshot 'exit 0'; do
-	printf '%s\n' "$managed_block" | grep -Fq "$required" || {
-		printf 'managed overwrite selection missing: %s\n' "$required" >&2
-		exit 1
-	}
-done
-if printf '%s\n' "$managed_block" |
-	grep -Eq 'uci[[:space:]]+-q[[:space:]]+(set|delete|commit)|select_clean_install_source|initialize_clean_options|normalize_config'; then
-	printf 'managed overwrite mutates or migrates the installed configuration\n' >&2
-	exit 1
-fi
-
-managed_log="$test_tmp/managed"
-export managed_log
-(
-	UCI_CONFIG=adguardhome
-	LUCI_SECTION=luci
-	OFFICIAL_SECTION=config
-	SNAPSHOT_DIR=/root/.luci-app-adguardhome
-	INSTALL_COMMITTED=0
-	uci() {
-		[ "$1:$2" = -q:get ] || return 1
-		case "$3" in
-			adguardhome.luci) printf 'luci\n' ;;
-			adguardhome.config.work_dir) printf '/etc/AdGuardHome\n' ;;
-			*) return 1 ;;
-		esac
-	}
-	managed_config_is_valid() { printf 'validated\n' >>"$managed_log"; }
-	keep_active_config() {
-		[ "$1:$2" = "/etc/AdGuardHome/AdGuardHome.yaml:$SNAPSHOT_DIR" ] || return 1
-		printf 'kept\n' >>"$managed_log"
-	}
-	refresh_managed_config_snapshot() { printf 'refreshed\n' >>"$managed_log"; }
-	eval "$managed_block"
-	exit 97
-) || {
-	printf 'managed overwrite branch did not preserve and exit cleanly\n' >&2
-	exit 1
-}
-[ "$(cat "$managed_log")" = "$(printf 'validated\nkept\nrefreshed')" ]
+export stop_status=0
+(eval "$runtime_overwrite")
+[ "$(cat "$stop_marker")" = 1:stop ]
+stop_status=1
+if (eval "$runtime_overwrite") 2>"$test_tmp/error"; then exit 1; fi
+grep -q 'DNS and RAM recovery' "$test_tmp/error"
+rm "$worker" "$stop_marker"
+if (eval "$runtime_overwrite") 2>"$test_tmp/error"; then exit 1; fi
+[ ! -e "$stop_marker" ]
+grep -q 'Remove earlier' "$test_tmp/error"
 
 eval "$(function_body "$init_file" install_check)"
 eval "$(function_body "$init_file" apk_preserve_manual_stop)"
@@ -318,21 +175,6 @@ rpcd_reload='[ -x /etc/init.d/rpcd ] && /etc/init.d/rpcd reload >/dev/null 2>&1 
 printf '%s\n' "$prerm" | grep -Fq '1:*|*:upgrade) exit 0'
 printf '%s\n' "$postrm" | grep -Fq '1:*|*:upgrade) exit 0'
 printf '%s\n' "$postrm" | grep -Fq 'rmdir "$$snapshot_dir" 2>/dev/null || true'
-
-cleanup_body="$(function_body "$defaults" cleanup_install)"
-for required in \
-	'INSTALL_BACKUP' \
-	'[ "$INSTALL_STARTED" = 1 ]' \
-	'[ "$INSTALL_COMMITTED" != 1 ]' \
-	'restore_install_config'; do
-	printf '%s\n' "$cleanup_body" | grep -Fq "$required" || {
-		printf 'first-install rollback contract missing: %s\n' "$required" >&2
-		exit 1
-	}
-done
-[ "$(grep -Fc 'INSTALL_STARTED=1' "$defaults")" = 1 ]
-[ "$(grep -n '^INSTALL_STARTED=1' "$defaults" | cut -d: -f1)" -lt \
-	"$(grep -n '^run_bounded 20 2 /etc/init.d/adguardhome stop' "$defaults" | cut -d: -f1)" ]
 
 rm -rf "$test_tmp"
 trap - EXIT HUP INT TERM

@@ -78,7 +78,7 @@ require_text() {
 
 # Literal shell variables are the source contract under inspection.
 # shellcheck disable=SC2016
-require_text "$defaults_file" 'set_luci_option memory_writeback_interval 60'
+require_text "$package_dir/root/etc/config/aghmanager" "option memory_writeback_interval '60'"
 require_text "$init_file" 'memory_writeback_locked_command() {'
 require_text "$init_file" 'memory_copy_live_data_locked() ('
 require_text "$init_file" 'sync_yaml_workdir_pattern() {'

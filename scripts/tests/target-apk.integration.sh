@@ -10,8 +10,8 @@ set -Eeuo pipefail
 runtime=$1
 apk=$runtime/apk/sbin/apk.static
 shopt -s nullglob
-main=("$2"/luci-app-adguardhome-*.apk)
-locale=("$2"/luci-i18n-adguardhome-zh-cn-*.apk)
+main=("$2"/luci-app-adguardhome-manager-*.apk)
+locale=("$2"/luci-i18n-adguardhome-manager-zh-cn-*.apk)
 [[ -x $apk && ${#main[@]} == 1 && ${#locale[@]} == 1 ]] || {
 	echo 'Expected the pinned runtime and a single release APK pair' >&2
 	exit 1
@@ -25,7 +25,7 @@ case "${AGH_SCENARIO:-}" in
 	passwall|passwall2)
 		cp "$(dirname -- "$0")/scenarios/passwall.sh" "$root/test/scenario"
 		;;
-	core-package|ram-paths|profile)
+	core-package|ram-paths|profile|coexist)
 		cp "$(dirname -- "$0")/scenarios/$AGH_SCENARIO.sh" "$root/test/scenario"
 		if [[ $AGH_SCENARIO == profile && ${AGH_PROFILE_PEAKS:-0} == 1 ]]; then
 			cc -O2 -static -Wall -Wextra -Werror -o "$root/test/peak" \
@@ -36,7 +36,20 @@ case "${AGH_SCENARIO:-}" in
 esac
 # Give each pinned dependency its repository filename. Only the release
 # packages are requested below, so the solver must select the dependencies.
-for source in "$runtime"/{adguardhome,digest,flock,rsync,libacl,libattr,libpopt0}.apk; do
+mkdir -p "$root/usr/libexec/agh-manager" "$root/etc/luci-app-adguardhome-core"
+chmod 0700 "$root/etc/luci-app-adguardhome-core"
+install -m 0755 "$runtime/root/usr/bin/AdGuardHome" "$root/usr/libexec/agh-manager/AdGuardHome"
+sha256sum "$runtime/root/usr/bin/AdGuardHome" | awk '{print $1,"1.0.3"}' > "$root/etc/luci-app-adguardhome-core/active"
+chmod 0600 "$root/etc/luci-app-adguardhome-core/active"
+cp "$runtime/extra/"*.apk "$root/test/"
+dependencies=("$runtime"/{digest,flock,rsync,libacl,libattr,libpopt0}.apk)
+if [[ ${AGH_SCENARIO:-} == coexist ]]; then
+	dependencies+=("$runtime/adguardhome.apk")
+elif [[ ${AGH_SCENARIO:-} == core-package ]]; then
+	# Exercise both upstream executables with the same packaging and version format.
+	tar -xOzf "$runtime/oldcore.tar.gz" ./AdGuardHome/AdGuardHome >"$root/test/oldcore"
+fi
+for source in "${dependencies[@]}"; do
 	name=$("$apk" adbdump --format yaml "$source" | awk '
 		/^  name: / { name=$2 }
 		/^  version: / { version=$2 }
@@ -78,7 +91,7 @@ rpcd_pid() {
 core_pid() {
 	local pid selected=''
 	for pid in $(pidof AdGuardHome || :); do
-		[ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] || continue
+		[ "/proc/$pid/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] || continue
 		tr '\0' '\n' <"/proc/$pid/cmdline" | grep -qx -- '--work-dir' || continue
 		[ -z "$selected" ] || return 1
 		selected="$pid"
@@ -151,11 +164,34 @@ config login
 EOF
 /etc/init.d/rpcd start
 wait_for session
+if [ "${AGH_SCENARIO:-}" = coexist ]; then
+	apk --allow-untrusted --network=no --repositories-file /dev/null \
+		--repository /test/packages.adb --sync=no add adguardhome >/tmp/official.log 2>&1 ||
+		fail 'Could not install the official package'
+	if grep -Eq 'exited with error|^ERROR:' /tmp/official.log; then fail 'Official APK hook failed'; fi
+	uci set adguardhome.config.enabled=1
+	uci set adguardhome.config.verbose=1
+	uci commit adguardhome
+	/etc/init.d/adguardhome enable && /etc/init.d/adguardhome enabled ||
+		fail 'Could not enable the official service'
+	sha256sum /usr/bin/AdGuardHome /etc/init.d/adguardhome \
+		/etc/capabilities/adguardhome.json /etc/sysctl.d/50-adguardhome.conf >/test/official.sha256
+fi
 apk --allow-untrusted --network=no --repositories-file /dev/null \
 	--repository /test/packages.adb --sync=no add \
-	luci-app-adguardhome luci-i18n-adguardhome-zh-cn >/tmp/apk.log 2>&1 ||
+	luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn >/tmp/apk.log 2>&1 ||
 	fail 'Target APK dependency resolution or install failed'
 if grep -Eq 'exited with error|^ERROR:' /tmp/apk.log; then fail 'APK hook failed'; fi
+if [ -f /test/official.sha256 ]; then
+	sha256sum -c /test/official.sha256 || fail 'Manager replaced official package files'
+	[ "$(uci -q get adguardhome.config.enabled)" = 0 ] &&
+		[ "$(uci -q get adguardhome.config.verbose)" = 1 ] ||
+		fail 'Manager did not preserve the official configuration while disabling it'
+	if /etc/init.d/adguardhome enabled || /etc/init.d/adguardhome running; then
+		fail 'Official service remains active'
+	fi
+	sha256sum /etc/config/adguardhome >>/test/official.sha256
+fi
 /etc/init.d/AdGuardHome install_check || fail 'Post-install check failed'
 wait_for luci.adguardhome
 rpc_pid=$(rpcd_pid)
@@ -173,6 +209,10 @@ view=$(jsonfilter -i /usr/share/luci/menu.d/luci-app-adguardhome.json \
 	-e '@["admin/services/adguardhome/yaml"].action.path')
 [ "$view" = "adguardhome/yaml_${version//./_}" ] &&
 	[ -s "/www/luci-static/resources/view/$view.js" ] || fail 'Missing versioned YAML view'
+view=$(jsonfilter -i /usr/share/luci/menu.d/luci-app-adguardhome.json \
+	-e '@["admin/services/adguardhome/core"].action.path')
+[ "$view" = "adguardhome/core_${version//./_}" ] &&
+	[ -s "/www/luci-static/resources/view/$view.js" ] || fail 'Missing versioned core view'
 # Check the compiled language package with the same loader used on the
 # device, including the strings in cached pre-upgrade settings views.
 ucode -e '
@@ -184,6 +224,7 @@ ucode -e '
 	    l.translate("Settings were not applied. Free persistent storage space or inodes for RAM write-back, then retry.") !=
 	        "设置未应用。持久盘可用空间或文件节点不足，无法完成内存数据回写。请释放空间或清理多余文件后重试。" ||
 	    l.translate("Persistent directory") != "持久目录" ||
+	    l.translate("Core Management") != "核心管理" ||
 	    l.translate("Storage mode") != "运行模式")
 		exit(1);
 ' || fail 'Missing Chinese translations in the installed LuCI catalog'
@@ -195,7 +236,7 @@ helper="bcrypt_${version//./_}"
 [ -s "$resource/adguardhome/$helper.js" ] && [ ! -e "$resource/adguardhome/bcrypt.js" ] &&
 	grep -Fq "adguardhome.$helper" "$resource/view/adguardhome/overview_${version//./_}.js" ||
 	fail 'Missing or stale on-demand account settings module'
-for page in overview log yaml; do
+for page in overview log yaml core; do
 	grep -Fq "require adguardhome.$module as operation" "$resource/view/adguardhome/${page}_${version//./_}.js" ||
 		fail "Wrong status module for $page"
 done
@@ -229,13 +270,35 @@ denied() {
 		fail "Expected access denied for $2"
 }
 denied "$guest" get_overview
-for method in get_yaml get_credentials set_settings get_settings_update memory_writeback; do
+denied "$guest" get_core_state
+for method in get_yaml get_credentials set_settings get_settings_update memory_writeback core_action; do
 	denied "$reader" "$method"
 done
 [ "$(call "$reader" luci.adguardhome get_overview '{}' | jsonfilter -e '@.result[1].config.dns_port')" = 53335 ] ||
 	fail 'Read-only overview failed'
+core_state=$(call "$reader" luci.adguardhome get_core_state '{}')
+[ "$(jsonfilter -s "$core_state" -e '@.result[1].installed')" = 1.0.3 ] &&
+	[ "$(jsonfilter -s "$core_state" -e '@.result[1].auto_check')" = true ] &&
+	[ "$(jsonfilter -s "$core_state" -e '@.result[1].running')" = false ] ||
+	fail "Read-only manager state failed: $core_state"
 [ "$(call "$writer" luci.adguardhome get_yaml '{}' | jsonfilter -e '@.result[1].path')" = /etc/AdGuardHome/AdGuardHome.yaml ] ||
 	fail 'Write-authorized YAML read failed'
+for action in auto_off auto_on; do
+	enabled=false
+	[ "$action" != auto_on ] || enabled=true
+	reply=$(call "$writer" luci.adguardhome core_action "{\"action\":\"$action\",\"version\":\"\"}")
+	[ "$(jsonfilter -s "$reply" -e '@.result[1].accepted')" = true ] ||
+		fail "Writer could not submit $action"
+	for attempt in 1 2 3 4 5; do
+		reply=$(call "$reader" luci.adguardhome get_core_state '{}')
+		[ "$(jsonfilter -s "$reply" -e '@.result[1].busy')" != false ] || break
+		sleep 1
+	done
+	[ "$(jsonfilter -s "$reply" -e '@.result[1].auto_check')" = "$enabled" ] &&
+		[ "$(jsonfilter -s "$reply" -e '@.result[1].action')" = "$action" ] &&
+		[ "$(jsonfilter -s "$reply" -e '@.result[1].result')" = ok ] ||
+		fail "Daily check setting failed: $reply"
+done
 echo 'ok - uhttpd enforces guest, read-only and writer session ACLs'
 logger -t AdGuardHome plugin-pair
 logger -t 'AdGuardHome[17]' core-pair
@@ -290,21 +353,6 @@ after=$(fd_count)
 [ "$after" -le "$before" ] || fail "rpcd descriptors grew from $before to $after"
 echo "ok - deferred overview timeout, concurrent reads and recovery, rpcd descriptors $before -> $after"
 
-# Change only the CLI in this private root. Hits must avoid another core
-# launch, while replacements and failures must never reuse the old answer.
-mv /usr/bin/AdGuardHome /usr/bin/AdGuardHome.saved
-cat >/usr/bin/AdGuardHome <<'VERSION_CLI'
-#!/bin/sh
-echo $$ >>/tmp/version-pids
-echo test-core-version
-VERSION_CLI
-chmod 0755 /usr/bin/AdGuardHome
-sleep 1
-for round in 1 2 3; do
-	[ "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.version')" = test-core-version ] ||
-		fail 'Version cache did not invalidate after replacing the binary'
-done
-[ "$(wc -l </tmp/version-pids)" -eq 1 ] || fail 'Repeated version reads launched the core'
 restart_rpcd() {
 	local previous="$rpc_pid" attempts=10
 	/etc/init.d/rpcd stop
@@ -319,43 +367,33 @@ restart_rpcd() {
 	rpc_pid=$(rpcd_pid)
 	[ "$rpc_pid" != "$previous" ] && [ -d "/proc/$rpc_pid/fd" ] || fail 'rpcd did not restart'
 }
+# A replaced binary has no valid receipt. Status must never execute it.
+core=/usr/libexec/agh-manager/AdGuardHome
+mv "$core" "$core.saved"
+printf '#!/bin/sh\ntouch /tmp/unknown-executed\n' > "$core"
+chmod 0755 "$core"
+for round in 1 2 3; do
+	[ -z "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.version')" ] || fail 'Untrusted core version'
+	[ "$(ubus -t 4 call luci.adguardhome get_core_state | jsonfilter -e '@.installed')" = unknown ] || fail 'Unknown binary not detected'
+done
+[ ! -e /tmp/unknown-executed ] || fail 'Untrusted program was executed'
+mv "$core.saved" "$core"
+sleep 1
+check_reads
 restart_rpcd
-[ "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.version')" = test-core-version ] &&
-	[ "$(wc -l </tmp/version-pids)" -eq 1 ] || fail 'rpcd restart launched a second core version probe'
-version_file=/usr/share/luci-app-adguardhome/version
-echo test-plugin-version >"$version_file"
-[ "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.plugin_version')" = test-plugin-version ] ||
-	fail 'Version cache did not invalidate on plugin change'
-[ "$(wc -l </tmp/version-pids)" -eq 1 ] || fail 'A plugin-only change launched the core'
-echo "$version" >"$version_file"
-cache=/var/run/luci-app-adguardhome-version/core
-[ -f "$cache" ] && [ ! -L "$cache" ] || fail 'Missing private CLI version cache'
-printf '%064d\nwrong-version' 0 >"$cache"
-restart_rpcd
-[ "$(ubus -t 4 call luci.adguardhome get_version | jsonfilter -e '@.version')" = test-core-version ] &&
-	[ "$(wc -l </tmp/version-pids)" -eq 2 ] || fail 'rpcd trusted corrupt cached output'
+check_reads
 reader=$(login agh-read)
 writer=$(login agh-write)
-[ "${#reader}" = 32 ] && [ "${#writer}" = 32 ] || fail 'Session renewal after rpcd restart failed'
-cat >/usr/bin/AdGuardHome <<'SLOW_CLI'
-#!/bin/sh
-echo $$ >>/tmp/stalled-pids
-exec sleep 45
-SLOW_CLI
-before=$(fd_count)
-for round in 1 2; do
-	reply=$(ubus -t 4 call luci.adguardhome get_version)
-	[ -z "$(jsonfilter -s "$reply" -e '@.version')" ] || fail 'Stale version after CLI timeout'
-done
-sleep 1
-[ "$(wc -l </tmp/stalled-pids)" -eq 2 ] && [ "$(fd_count)" -le "$before" ] ||
-	fail 'Failed version probe was cached or leaked descriptors'
-for worker in $(cat /tmp/stalled-pids); do
-	[ ! -d "/proc/$worker" ] || fail 'Version timeout left a child behind'
-done
-mv /usr/bin/AdGuardHome.saved /usr/bin/AdGuardHome
+[ "${#reader}" = 32 ] && [ "${#writer}" = 32 ] || fail 'Session renewal failed'
+cache=/var/run/luci-app-adguardhome-version/core
+[ -f "$cache" ] && [ ! -L "$cache" ] || fail 'No private version record'
+printf '%064d\nwrong-version' 0 >"$cache"
+restart_rpcd
 check_reads
-echo 'ok - version cache across rpcd restarts, corruption, replacement, process-group timeout and recovery'
+reader=$(login agh-read)
+writer=$(login agh-write)
+[ "$(ubus call luci.adguardhome get_core_state | jsonfilter -e '@.installed')" = 1.0.3 ] || fail 'Incorrect preseed receipt'
+echo 'ok - no execution of foreign binaries, cache corruption and rpcd restart'
 
 # Stress the actual task pipe with both streams near the ubus limit.
 # A large single result can otherwise disappear between nonblocking reads.
@@ -448,8 +486,8 @@ while [ "$i" -lt 15 ]; do
 	sleep 1
 done
 [ "$(jsonfilter -s "$result" -e '@.result[1].ok')" = true ] &&
-	[ "$(uci get adguardhome.config.verbose)" = 1 ] &&
-	[ "$(uci get adguardhome.luci.redirect)" = none ] || fail 'Settings did not commit'
+	[ "$(uci get aghmanager.config.verbose)" = 1 ] &&
+	[ "$(uci get aghmanager.luci.redirect)" = none ] || fail 'Settings did not commit'
 echo 'ok - writer session submitted and polled an actual settings update'
 wrong_method() {
 	local reply
@@ -478,17 +516,17 @@ check_mounts() {
 }
 check_ram() {
 	check_mounts
-	[ "$(uci get adguardhome.config.work_dir)" = /etc/AdGuardHome ] &&
-		[ "$(uci get adguardhome.config.config_file)" = "$config" ] &&
-		[ "$(uci get adguardhome.luci.run_from_memory)" = 1 ] ||
+	[ "$(uci get aghmanager.config.work_dir)" = /etc/AdGuardHome ] &&
+		[ "$(uci get aghmanager.config.config_file)" = "$config" ] &&
+		[ "$(uci get aghmanager.luci.run_from_memory)" = 1 ] ||
 		fail 'RAM mode changed persistent UCI paths'
 	grep -qx 'version=5' "$memory/state" && [ -d "$ram" ] && [ -d "$backing" ] &&
 		[ ! "$ram" -ef "$backing" ] && [ ! -e "$memory/backing-data" ] &&
 		[ ! -e "$work/AdGuardHome.yaml" ] || fail 'Missing independent v5 data directories'
-	ubus -S call service list '{"name":"adguardhome"}' |
-		jsonfilter -e '@.adguardhome.instances.adguardhome.command[*]' |
+	ubus -S call service list '{"name":"aghmanager"}' |
+		jsonfilter -e '@.aghmanager.instances.adguardhome.command[*]' |
 		awk -v config="$config" -v work="$work" '
-			NR == 1 && $0 != "/usr/bin/AdGuardHome" { exit 1 }
+			NR == 1 && $0 != "/usr/libexec/agh-manager/AdGuardHome" { exit 1 }
 			$0 == "--config" { configs++; if (getline != 1 || $0 != config) exit 1 }
 			$0 == "--work-dir" { dirs++; if (getline != 1 || $0 != work) exit 1 }
 			END { if (configs != 1 || dirs != 1) exit 1 }
@@ -498,10 +536,10 @@ mkdir -p "$backing/filters"
 echo stale >"$backing/filters/.1234.txt5678"
 echo keep >"$backing/filters/.1234.txt5678-alt"
 chown -R 853:853 "$backing"
-uci set adguardhome.config.enabled=1
-uci set adguardhome.luci.run_from_memory=1
-uci set adguardhome.luci.memory_writeback_interval=0
-uci commit adguardhome
+uci set aghmanager.config.enabled=1
+uci set aghmanager.luci.run_from_memory=1
+uci set aghmanager.luci.memory_writeback_interval=0
+uci commit aghmanager
 /etc/init.d/AdGuardHome start || fail 'RAM startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'RAM service verification failed'
 check_ram
@@ -566,10 +604,10 @@ umount "$coordinator"
 [ "$(ubus -t 1 call luci.adguardhome get_settings_update "{\"token\":\"$token\"}" |
 	jsonfilter -e '@.state')" = done ] || fail 'Overview regressed a completed job'
 revision=$(ubus -t 1 call luci.adguardhome get_settings | jsonfilter -e '@.revision')
-uci set adguardhome.luci.memory_writeback_interval=17
-uci set adguardhome.config.work_dir=/etc/staged-agh
-uci set adguardhome.config.config_file=/etc/staged-agh/AdGuardHome.yaml
-staged=$(uci changes adguardhome)
+uci set aghmanager.luci.memory_writeback_interval=17
+uci set aghmanager.config.work_dir=/etc/staged-agh
+uci set aghmanager.config.config_file=/etc/staged-agh/AdGuardHome.yaml
+staged=$(uci changes aghmanager)
 snapshot=$(ubus -t 1 call luci.adguardhome get_settings)
 [ "$(jsonfilter -s "$snapshot" -e '@.revision')" = "$revision" ] &&
 	[ "$(ubus -t 1 call luci.adguardhome get_yaml | jsonfilter -e '@.path')" = "$config" ] &&
@@ -627,14 +665,14 @@ while [ "$i" -lt 15 ]; do
 done
 [ "$(jsonfilter -s "$reply" -e '@.ok')" = true ] || fail "Write-back did not recover: $reply"
 [ "$(cat "$backing/ui-writeback")" = staged-test ] &&
-	[ "$(uci changes adguardhome)" = "$staged" ] ||
+	[ "$(uci changes aghmanager)" = "$staged" ] ||
 	fail 'LuCI pending settings redirected write-back or changed during the copy'
 status=$(ubus -t 5 call luci.adguardhome get_overview)
 [ "$(jsonfilter -s "$status" -e '@.status.pending_uci')" = true ] &&
 	[ "$(jsonfilter -s "$status" -e '@.status.memory_active')" = true ] &&
 	[ "$(jsonfilter -s "$status" -e '@.config.dns_port')" = 53335 ] ||
 	fail 'Overview did not distinguish the committed runtime from pending settings'
-uci revert adguardhome
+uci revert aghmanager
 echo 'ok - runtime and LuCI write-back use committed settings, preserving pending UCI'
 wrong_method get_settings_update "$wb"
 wrong_method get_yaml_update "$token"
@@ -652,7 +690,7 @@ printf 'MemTotal: 131072 kB\nMemAvailable: 512 kB\n' >/tmp/low-memory
 log=$ram/querylog.json
 echo probe >"$log.1"
 chown 853:853 "$log.1"
-uci set adguardhome.config.work_dir=/tmp/uncommitted
+uci set aghmanager.config.work_dir=/tmp/uncommitted
 mount -o bind /tmp/low-memory /proc/meminfo
 attempt=0
 while [ -e "$log.1" ] && [ "$attempt" -lt 42 ]; do
@@ -660,7 +698,7 @@ while [ -e "$log.1" ] && [ "$attempt" -lt 42 ]; do
 	sleep 1
 done
 umount /proc/meminfo
-uci revert adguardhome.config.work_dir
+uci revert aghmanager.config.work_dir
 [ ! -e "$log.1" ] || fail 'Live query log guard stalled behind the integration lock or pending UCI'
 exec 9>&-
 # The unlink may complete just before the monitor emits its syslog record.
@@ -690,8 +728,8 @@ check_mounts
 
 # A direct call does not exercise ash's saved descriptors at the timer
 # boundary. Use the installed procd command and two real one-minute rounds.
-uci set adguardhome.luci.memory_writeback_interval=1
-uci commit adguardhome
+uci set aghmanager.luci.memory_writeback_interval=1
+uci commit aghmanager
 /etc/init.d/AdGuardHome start || fail 'Scheduled RAM startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'Scheduled service was not ready'
 check_ram
@@ -710,12 +748,12 @@ for marker in first second; do
 		# Change both the requested location and the interval in the CLI
 		# overlay. Manual and scheduled copies must still reach the active
 		# generation, without committing or reverting those changes.
-		uci set adguardhome.luci.memory_writeback_interval=17
-		uci set adguardhome.config.work_dir=/mnt/uncommitted
-		uci set adguardhome.luci.run_from_memory=0
-		uci set adguardhome.config.enabled=0
-		staged=$(uci changes adguardhome)
-		saved=$(sha256sum /etc/config/adguardhome)
+		uci set aghmanager.luci.memory_writeback_interval=17
+		uci set aghmanager.config.work_dir=/mnt/uncommitted
+		uci set aghmanager.luci.run_from_memory=0
+		uci set aghmanager.config.enabled=0
+		staged=$(uci changes aghmanager)
+		saved=$(sha256sum /etc/config/aghmanager)
 		echo manual >"$file"
 		/etc/init.d/AdGuardHome memory_writeback || fail 'Manual copy after timer failed'
 		[ "$(cat "$disk")" = manual ] || fail 'Manual copy after timer lost data'
@@ -724,15 +762,15 @@ done
 /etc/init.d/AdGuardHome stop || fail 'Stop after scheduled write-back failed'
 [ "$(cat "$disk")" = second ] || fail 'Last timer result was not durable'
 [ ! -e /mnt/uncommitted ] && [ ! -e "$memory" ] &&
-	[ "$(sha256sum /etc/config/adguardhome)" = "$saved" ] &&
-	[ "$(uci changes adguardhome)" = "$staged" ] || fail 'Staged workdir or timer edit was applied or lost'
-uci revert adguardhome
+	[ "$(sha256sum /etc/config/aghmanager)" = "$saved" ] &&
+	[ "$(uci changes aghmanager)" = "$staged" ] || fail 'Staged workdir or timer edit was applied or lost'
+uci revert aghmanager
 echo 'ok - two real timer deadlines, manual copy, lock release and stop with staged options'
 
 # Simulate the writer exiting just before a guard tick on an exhausted
 # private /tmp. No watchdog marker can be created until the log is removed.
-uci set adguardhome.luci.memory_writeback_interval=0
-uci commit adguardhome
+uci set aghmanager.luci.memory_writeback_interval=0
+uci commit aghmanager
 /etc/init.d/AdGuardHome start || fail 'Recovery fixture startup failed'
 /etc/init.d/AdGuardHome install_check || fail 'Recovery fixture was not ready'
 # A replacement of the jailed process must invalidate the old binding.
@@ -740,7 +778,7 @@ uci commit adguardhome
 binding=/var/run/luci-app-adguardhome/querylog-runtime
 IFS='|' read -r original rest <"$binding"
 writer="${original%%:*}"
-[ -n "$writer" ] && [ "/proc/$writer/exe" -ef /usr/bin/AdGuardHome ] ||
+[ -n "$writer" ] && [ "/proc/$writer/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] ||
 	fail 'Missing initial log writer'
 # The core's own switch rewrites YAML atomically. No other fingerprint
 # change can take this recovery path. An explicit pause defeats a warm poll.
@@ -776,19 +814,19 @@ wget -q -O- --header='Authorization: Basic YWRtaW46YWRtaW4=' --header='Content-T
 grep -qx '  protection_enabled: false' "$config" || fail 'The core did not persist the toggle'
 kill -KILL "$writer"
 sleep 8
-/etc/init.d/adguardhome running || fail 'procd failed to recover the test writer'
+"$coordinator" isrunning || fail 'procd failed to recover the test writer'
 /etc/init.d/AdGuardHome reconcile || fail 'Writer reconciliation failed'
 IFS='|' read -r replacement rest <"$binding"
 [ "$replacement" != "$original" ] &&
-	[ "/proc/${replacement%%:*}/exe" -ef /usr/bin/AdGuardHome ] ||
+	[ "/proc/${replacement%%:*}/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] ||
 	fail 'Replaced core retained an obsolete log binding'
 /etc/init.d/AdGuardHome install_check || fail 'Recovered writer was not ready'
 check_ram
 grep -qx '  protection_enabled: false' "$config" || fail 'Lost core protection setting during recovery'
 echo 'ok - restored a verified query log binding after procd respawn'
-/etc/init.d/adguardhome stop || fail 'Unable to stop isolated writer'
+/usr/share/luci-app-adguardhome/aghmanager stop || fail 'Unable to stop isolated writer'
 sleep 1
-if /etc/init.d/adguardhome running; then fail 'Writer was still running'; fi
+[ "$("$coordinator" isrunning)" = 'not run' ] || fail 'Writer was still running'
 echo recover >"$file"
 mount -t tmpfs -o remount,size=32m tmpfs /tmp || fail 'Could not limit private tmpfs'
 : >"$log"
@@ -812,8 +850,8 @@ dd if=/dev/zero of="$log.1" bs=4096 count=8200 2>/dev/null || :
 	fail 'Immediate write-back did not free rotation and save ordinary data'
 echo 'ok - immediate live write-back after full tmpfs without waiting for the guard'
 echo shutdown >"$file"
-uci set adguardhome.luci.memory_writeback_interval=17
-staged=$(uci changes adguardhome)
+uci set aghmanager.luci.memory_writeback_interval=17
+staged=$(uci changes aghmanager)
 : >"$log.1"
 chown 853:853 "$log.1"
 dd if=/dev/zero of="$log.1" bs=4096 count=8200 2>/dev/null || :
@@ -821,8 +859,8 @@ dd if=/dev/zero of="$log.1" bs=4096 count=8200 2>/dev/null || :
 /etc/init.d/AdGuardHome shutdown || fail 'Shutdown failed after live tmpfs burst'
 [ ! -e "$memory" ] && [ "$(cat "$disk")" = shutdown ] ||
 	fail 'Live full tmpfs shutdown did not persist ordinary data and retire the runtime'
-[ "$(uci changes adguardhome)" = "$staged" ] || fail 'Full tmpfs shutdown changed pending UCI'
-uci revert adguardhome
+[ "$(uci changes aghmanager)" = "$staged" ] || fail 'Full tmpfs shutdown changed pending UCI'
+uci revert aghmanager
 echo 'ok - active shutdown after full tmpfs, ordinary files committed'
 
 # Test the installed OpenWrt procd/ujail resolver and the target APK's own
@@ -831,8 +869,8 @@ mount -t tmpfs -o remount,size=128m tmpfs /tmp
 uci set 'dhcp.@dnsmasq[0].port=5053'
 uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
 uci commit dhcp
-uci set adguardhome.luci.redirect=dnsmasq-upstream
-uci commit adguardhome
+uci set aghmanager.luci.redirect=dnsmasq-upstream
+uci commit aghmanager
 # A successful procd request does not guarantee that the newly launched
 # frontend can actually claim the configured port.
 /usr/sbin/dnsmasq -k -u root -g root -C /dev/null -R -p 5053 >/tmp/holder.log 2>&1 &
@@ -850,10 +888,10 @@ check_ram
 nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'No live frontend before uninstall'
 remove_plugin() {
 	apk --allow-untrusted --network=no --repositories-file /dev/null \
-		--repository /test/packages.adb --sync=no del luci-app-adguardhome luci-i18n-adguardhome-zh-cn
+		--repository /test/packages.adb --sync=no del luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn
 }
 dns_service_pids() {
-	ubus -S call service list '{"name":"adguardhome"}' | jsonfilter -e '@.adguardhome.instances.adguardhome.pid'
+	ubus -S call service list '{"name":"aghmanager"}' | jsonfilter -e '@.aghmanager.instances.adguardhome.pid'
 	ubus -S call service list '{"name":"AdGuardHome"}' | jsonfilter \
 		-e '@.AdGuardHome.instances.monitor.pid' -e '@.AdGuardHome.instances.querylog_monitor.pid'
 }
@@ -862,10 +900,10 @@ dns_supervisor() {
 	ubus -S call service list '{"name":"dnsmasq"}' | jsonfilter -e '@.dnsmasq.instances[*].pid'
 }
 original_frontend=$(dns_supervisor)
-original_owner=$(uci -q get adguardhome.luci.managed_dnsmasq_owner)
+original_owner=$(uci -q get aghmanager.luci.managed_dnsmasq_owner)
 "$coordinator" do_redirect 1 || fail 'Repeated takeover failed'
 [ "$(dns_supervisor)" = "$original_frontend" ] &&
-	[ "$(uci -q get adguardhome.luci.managed_dnsmasq_owner)" = "$original_owner" ] ||
+	[ "$(uci -q get aghmanager.luci.managed_dnsmasq_owner)" = "$original_owner" ] ||
 	fail 'Repeated healthy takeover restarted dnsmasq or rewrote ownership'
 mv /etc/init.d/dnsmasq /test/dnsmasq-real
 if remove_plugin >/tmp/missing-script.log 2>&1; then fail 'Uninstall ignored a missing dnsmasq service script'; fi
@@ -911,10 +949,10 @@ sleep 1
 # APK can leave the main package installed as a language dependency.
 main_only() {
 	apk --allow-untrusted --network=no --repositories-file /dev/null \
-		--repository /test/packages.adb --sync=no "$@" luci-app-adguardhome
+		--repository /test/packages.adb --sync=no "$@" luci-app-adguardhome-manager
 }
 main_only del >/tmp/retained.log 2>&1 || fail 'Retained dependency transaction failed'
-apk info -e luci-app-adguardhome >/dev/null && "$coordinator" install_check ||
+apk info -e luci-app-adguardhome-manager >/dev/null && "$coordinator" install_check ||
 	fail 'APK kept the main package but left the running service stopped'
 main_only add >/tmp/explicit.log 2>&1 || fail 'Could not restore explicit APK dependency'
 IFS='|' read -r previous rest <"$binding"
@@ -930,7 +968,7 @@ if pidof dnsmasq >/dev/null; then fail 'Explicitly stopped resolver remained ali
 sleep 1
 if pidof dnsmasq >/dev/null; then fail 'Withdrawal restarted a manually stopped resolver'; fi
 main_only del >/tmp/kept-stopped.log 2>&1 || fail 'Stopped dependency transaction failed'
-if /etc/init.d/adguardhome running; then fail 'APK started a manually stopped service'; fi
+[ "$("$coordinator" isrunning)" = 'not run' ] || fail 'APK started a manually stopped service'
 main_only add >/tmp/explicit.log 2>&1 || fail 'Could not restore explicit APK dependency'
 "$coordinator" start && "$coordinator" install_check || fail 'Recovery after retained transaction failed'
 echo 'ok - retained dependency restores only a pre-stopped service and respects manual DNS stop'
@@ -955,12 +993,12 @@ echo 'ok - retained dependency restores only a pre-stopped service and respects 
 echo 'ok - DNS takeover survived a YAML larger than free tmpfs'
 
 # The pending setting must survive withdrawal of the committed upstream.
-uci set adguardhome.luci.memory_writeback_interval=17
-pending=$(uci changes adguardhome)
+uci set aghmanager.luci.memory_writeback_interval=17
+pending=$(uci changes aghmanager)
 mv /etc/init.d/dnsmasq /test/dnsmasq-real
 printf '#!/bin/sh\nexit 1\n' >/etc/init.d/dnsmasq
 chmod 755 /etc/init.d/dnsmasq
-/etc/init.d/adguardhome stop
+/usr/share/luci-app-adguardhome/aghmanager stop
 sleep 1
 if "$coordinator" reconcile; then fail 'Failed DNS restoration passed during a staged edit'; fi
 if uci -q get dhcp.renamed.luci_adguardhome_owner; then fail 'Staged fixture missed committed withdrawal'; fi
@@ -969,25 +1007,25 @@ mv /test/dnsmasq-real /etc/init.d/dnsmasq
 restored_frontend=$(dns_supervisor)
 "$coordinator" reconcile && [ "$restored_frontend" = "$(dns_supervisor)" ] ||
 	fail 'Retried an already verified withdrawal'
-[ "$(uci changes adguardhome)" = "$pending" ] || fail 'Lost staged plugin edit'
+[ "$(uci changes aghmanager)" = "$pending" ] || fail 'Lost staged plugin edit'
 if uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner' ||
 	uci -q get 'dhcp.@dnsmasq[0].server'; then fail 'Dead upstream remained in DHCP'; fi
 # OpenWrt can leave the previous name's unused file after a UCI rename.
 [ -n "$(pidof dnsmasq)" ] && [ -s /var/etc/dnsmasq.conf.renamed ] || fail 'Restored resolver did not start'
 if grep -qF 'server=127.0.0.1#53335' /var/etc/dnsmasq.conf.renamed; then fail 'Stale runtime DNS upstream'; fi
-uci revert adguardhome
+uci revert aghmanager
 "$coordinator" stop || fail 'Deferred DNS marker cleanup failed'
 "$coordinator" start || fail 'Could not reactivate after staged edit'
 "$coordinator" install_check || fail 'Resolver did not recover after staged edit'
 uci delete 'dhcp.@dnsmasq[0]'
 uci commit dhcp
 if "$coordinator" stop; then fail 'Forgot the deleted instance while its daemon was serving'; fi
-/etc/init.d/adguardhome running || fail 'Lost the core before its old frontend exited'
+"$coordinator" isrunning || fail 'Lost the core before its old frontend exited'
 /etc/init.d/dnsmasq restart
 "$coordinator" stop || fail 'Could not retire a verified empty resolver configuration'
-if uci -q get adguardhome.luci.managed_dnsmasq_upstream; then fail 'Stale recovery marker'; fi
+if uci -q get aghmanager.luci.managed_dnsmasq_upstream; then fail 'Stale recovery marker'; fi
 remove_plugin >/tmp/removed.log 2>&1 || fail 'Clean APK removal retry failed'
-if apk info -e luci-app-adguardhome >/dev/null 2>&1 || grep -q 'exited with error' /tmp/removed.log; then
+if apk info -e luci-app-adguardhome-manager >/dev/null 2>&1 || grep -q 'exited with error' /tmp/removed.log; then
 	fail 'Removal retry left the plugin installed or reported a script failure'
 fi
 check_mounts

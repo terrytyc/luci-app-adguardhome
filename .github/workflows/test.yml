@@ -79,7 +79,7 @@ jobs:
 
       - name: Check core replacement, RAM ownership, process budgets and PassWall DNS
         run: |
-          for scenario in core-package ram-paths profile passwall passwall2; do
+          for scenario in core-package coexist ram-paths profile passwall passwall2; do
             sudo env "AGH_SCENARIO=$scenario" bash scripts/tests/target-apk.integration.sh \
               "$RUNNER_TEMP/luci-full-runtime" "$RUNNER_TEMP/real-apks"
           done

@@ -100,11 +100,11 @@ reconcile_core_locked
 (
 	eval "$(function_body "$init_file" is_valid_port)"
 	eval "$(function_body "$init_file" recorded_dns_listener)"
-	PLUGIN_CONFIG=adguardhome PLUGIN_SECTION=luci MANAGED_DNSMASQ_UPSTREAM=managed_dnsmasq_upstream
+	PLUGIN_CONFIG=aghmanager PLUGIN_SECTION=luci MANAGED_DNSMASQ_UPSTREAM=managed_dnsmasq_upstream
 	FIREWALL_SECTION=AdGuardHome
 	uci() {
 		case "$TEST_MODE:$*" in
-			'dnsmasq-upstream:-q get adguardhome.luci.managed_dnsmasq_upstream'|\
+			'dnsmasq-upstream:-q get aghmanager.luci.managed_dnsmasq_upstream'|\
 			'redirect:-q get firewall.AdGuardHome.dest_port') printf '%s\n' "$RECORDED_PORT" ;;
 			*) return 1 ;;
 		esac
@@ -494,6 +494,45 @@ wait_for_core_ready 53335 none /etc/AdGuardHome
 
 # Drive real monitor control flow with deterministic clock/interval fixtures.
 # These test rounds never enter production code as a loop counter or scheduler.
+fixture_monitor() {
+	function_body "$init_file" monitor |
+		sed -e 's/while :; do/while monitor_next_round; do/' \
+			-e "s|/proc/uptime|$test_tmp/uptime|g" \
+			-e "s|/etc/luci-app-adguardhome-core/no-auto|$test_tmp/no-auto|g" \
+			-e "s|/usr/share/luci-app-adguardhome/core-manager.sh|$test_tmp/core-manager.sh|g"
+}
+(
+	eval "$(fixture_monitor)"
+	printf 'echo "$1" >>"%s/checks"\n' "$test_tmp" >"$test_tmp/core-manager.sh"
+	ROUND=0
+	monitor_next_round() {
+		ROUND=$((ROUND + 1))
+		case "$ROUND" in
+			1) now=179 ;;
+			2) now=180 ;;
+			3) now=86579 ;;
+			4) now=86580; touch "$test_tmp/no-auto" ;;
+			5) now=86581; rm "$test_tmp/no-auto" ;;
+			6) now=172980 ;;
+			*) return 1 ;;
+		esac
+		printf '%s.20 99.50\n' "$now" >"$test_tmp/uptime"
+	}
+	monitor_timer_open() { :; }
+	monitor_terminate() { exit 0; }
+	run_locked() { echo 0; }
+	monitor_dns_wait() {
+		wait
+		case "$ROUND" in
+			1) [ ! -e "$test_tmp/checks" ] ;;
+			2|3|4|5) [ "$(cat "$test_tmp/checks")" = scheduled ] ;;
+			6) [ "$(cat "$test_tmp/checks")" = "$(printf 'scheduled\nscheduled')" ] ;;
+		esac
+	}
+	monitor
+)
+rm "$test_tmp/core-manager.sh"
+echo 'ok - scheduled core checks use the existing monitor, boot delay and saved opt-out'
 events="${test_tmp}/monitor"
 (
 	MONITOR_INTERVAL=30 MONITOR_TIMER_READY=1 NORMALIZER_RUNTIME_DIR=$test_tmp
@@ -527,7 +566,7 @@ events="${test_tmp}/monitor"
 	MONITOR_INTERVAL=30
 	# Only bound the otherwise-infinite loop; all production scheduling branches
 	# and the real lock-result wrapper are executed unchanged.
-	eval "$(function_body "$init_file" monitor | sed 's/while :; do/while monitor_next_round; do/')"
+	eval "$(fixture_monitor)"
 	eval "$(function_body "$init_file" monitor_dns_wait | sed "s|/var/lock/passwall|$test_tmp/passwall|g")"
 	: >"$test_tmp/passwall.lock"
 	: >"$test_tmp/passwall2.lock"
@@ -627,7 +666,7 @@ grep -qx settings-failed "$events"
 # A due write and the subsequent poll both meet a lock holder. Neither
 # attempt started. Retry after unlock without shifting the deadline.
 (
-	eval "$(function_body "$init_file" monitor | sed 's/while :; do/while monitor_next_round; do/')"
+	eval "$(fixture_monitor)"
 	ROUND=0
 	monitor_next_round() { ROUND=$((ROUND + 1)); [ "$ROUND" -le 4 ]; }
 	monitor_timer_open() { :; }

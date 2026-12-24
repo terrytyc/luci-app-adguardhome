@@ -8,12 +8,12 @@ apk=${1:?APK tool required}
 packages=${2:?Built APK directory required}
 temporary=$(mktemp -d /tmp/adguardhome-signing.XXXXXX)
 trap 'rm -rf -- "$temporary"' EXIT
-main=("$packages"/luci-app-adguardhome-*.apk)
+main=("$packages"/luci-app-adguardhome-manager-*.apk)
 [[ ${#main[@]} == 1 && -f ${main[0]} ]]
-version=${main[0]##*/luci-app-adguardhome-}
+version=${main[0]##*/luci-app-adguardhome-manager-}
 version=${version%.apk}
-# Check the upgrade boundary and numeric sorting with the real APK tool.
-for pair in '3.5.0-r1 3.5.1' '3.5.9 3.5.10' '3.5.10 3.6.0' '3.6.0 3.6.1' '3.6.1 3.6.2' '3.6.2 3.6.3' '3.6.3 3.7.0' '3.7.0 3.8.0' '3.8.0 3.8.1' '3.8.1 4.0.0'; do
+# Check numeric sorting within the manager package with the real APK tool.
+for pair in '4.0.0 4.0.1' '4.0.9 4.0.10' '4.0.10 4.1.0'; do
 	read -r old new <<<"$pair"
 	[[ $("$apk" version -t "$old" "$new") == '<' ]]
 done
@@ -30,7 +30,7 @@ sh "$repo/scripts/publish-feed.sh" "$apk" "$temporary/keys/public-key.pem" \
 unset APK_SIGNING_KEY_B64
 sha256sum --check "$temporary/input.sha256"
 
-for name in luci-app-adguardhome luci-i18n-adguardhome-zh-cn; do
+for name in luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn; do
 	package=$name-$version.apk
 	"$apk" --keys-dir "$temporary/keys" verify "$temporary/feed/$package"
 	if "$apk" --keys-dir "$temporary/empty-keys" verify "$temporary/feed/$package" \
@@ -50,7 +50,7 @@ done
 
 "$apk" --keys-dir "$temporary/keys" --repositories-file /dev/null \
 	--repository "$temporary/feed/packages.adb" --arch x86_64 \
-	fetch --output "$temporary/download" luci-app-adguardhome luci-i18n-adguardhome-zh-cn
+	fetch --output "$temporary/download" luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn
 for package in "$temporary/download/"*.apk; do
 	cmp "$package" "$temporary/feed/${package##*/}"
 done

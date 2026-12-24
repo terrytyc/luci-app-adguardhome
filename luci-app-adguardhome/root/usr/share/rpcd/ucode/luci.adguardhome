@@ -8,9 +8,9 @@ import { connect } from 'ubus';
 import { cursor } from 'uci';
 import * as uloop from 'uloop';
 
-const SERVICE_NAME = 'adguardhome';
+const SERVICE_NAME = 'aghmanager';
 const INSTANCE_NAME = 'adguardhome';
-const CORE_BINARY = '/usr/bin/AdGuardHome';
+const CORE_BINARY = '/usr/libexec/agh-manager/AdGuardHome';
 const MAX_VERSION_LENGTH = 256;
 const VERSION_CACHE_DIR = '/var/run/luci-app-adguardhome-version';
 const VERSION_CACHE_FILE = `${VERSION_CACHE_DIR}/core`;
@@ -30,7 +30,7 @@ const YAML_JOB_STATE_LIMIT = 256;
 // rpcd holds one writer lock until the child-exit callback.
 // A forked read worker must close its copy before starting any subprocess.
 let active_write_job = null;
-const CONFIG_NAME = 'adguardhome';
+const CONFIG_NAME = 'aghmanager';
 const CONFIG_SECTION = 'config';
 const LUCI_SECTION = 'luci';
 const CONFIG_FILENAME = 'AdGuardHome.yaml';
@@ -48,6 +48,7 @@ const MAX_WORK_DIR_COMPONENT_LENGTH = 255;
 
 function valid_work_dir(value, require_mount) {
 	if (type(value) != 'string' ||
+	    match(value, /^\/(etc|tmp\/run|var\/run)\/luci-app-adguardhome-core(\/|$)/) ||
 	    length(value) > MAX_WORK_DIR_LENGTH ||
 	    !match(value, /^\/[A-Za-z0-9_./+@%:,=-]+$/) ||
 	    match(value, /\/\//) ||
@@ -1324,7 +1325,7 @@ function update_settings(enabled, work_dir, verbose, redirect,
 	if (!candidate)
 		return { error: 'Invalid settings' };
 	if (current.readonly_data)
-		return { error: 'Local mode requires writable data. Check the read-only jail_mount entry in adguardhome.config.' };
+		return { error: 'Local mode requires writable data. Check the read-only jail_mount entry in aghmanager.config.' };
 	let token = random_token();
 	if (!token)
 		return { error: 'Unable to allocate a settings update token' };
@@ -2216,8 +2217,8 @@ function overview_key(snapshot, generation, config, status, content) {
 		return null;
 	let inputs = [ snapshot.pid, generation, config.path, config.redirect,
 		status.memory_requested, status.memory_active, !!status.active_work_dir, hash ];
-	let paths = [ '/etc/config/adguardhome', '/etc/config/firewall', '/etc/config/dhcp',
-		'/tmp/.uci/adguardhome', '/tmp/.uci/firewall', '/tmp/.uci/dhcp',
+	let paths = [ '/etc/config/aghmanager', '/etc/config/firewall', '/etc/config/dhcp',
+		'/tmp/.uci/aghmanager', '/tmp/.uci/firewall', '/tmp/.uci/dhcp',
 		'/var/run/luci-app-adguardhome/querylog-runtime', config.path, config.work_dir + '/data' ];
 	if (config.redirect == 'dnsmasq-upstream') {
 		// A frontend can stop or be replaced independently of the core.
@@ -2369,26 +2370,29 @@ function overview_info(snapshot) {
 	return result;
 }
 
+function private_version_file(st) {
+	return st?.type == 'file' && st.uid == 0 && st.gid == 0 && st.mode == 0o600 &&
+		st.nlink == 1;
+}
+
+const MANAGER_DIR = '/etc/luci-app-adguardhome-core';
 function version_key() {
 	let binary = lstat(CORE_BINARY);
+	let receipt = MANAGER_DIR + '/active';
 	// ucode exposes timestamps in seconds. Wait for that second to pass
 	// before trusting the key, even for an in-place same-size rewrite.
-	if (binary?.type != 'file' || binary.uid != 0 || (binary.mode & 0o022) ||
-	    !binary.size || binary.ctime >= time())
+	if (binary?.type != 'file' || binary.uid != 0 || binary.gid != 0 ||
+	    binary.mode != 0o755 || binary.nlink != 1 || !binary.size || binary.ctime >= time() ||
+	    !root_private_directory(lstat(MANAGER_DIR)) || !private_version_file(lstat(receipt)))
 		return null;
 	return sprintf('%J', [ binary.dev.major, binary.dev.minor, binary.inode,
-		binary.size, binary.mtime, binary.ctime ]);
+		binary.size, binary.mtime, binary.ctime, readfile(receipt, 128) ]);
 }
 
 function version_reply(version) {
 	// Updating the plugin alone must not start another Go process.
 	let plugin = readfile(`${TEMPLATE_DIRECTORY}/version`, MAX_VERSION_LENGTH + 1);
 	return { version, plugin_version: trim(plugin || '') || null };
-}
-
-function private_version_file(st) {
-	return st?.type == 'file' && st.uid == 0 && st.gid == 0 && st.mode == 0o600 &&
-		st.nlink == 1;
 }
 
 // Keep a single bounded record on tmpfs across rpcd restarts. Bind its
@@ -2439,13 +2443,18 @@ function store_version_record(stamp, version) {
 		unlink(stage);
 }
 
+function managed_version(text) {
+	let parts = type(text) == 'string' && match(text, /^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$/);
+	return parts ? text : '';
+}
+
 function core_version() {
 	let pipe = null;
 	let output = null;
 	let status = -1;
 
 	try {
-		pipe = bounded_reader(`GOMAXPROCS=1 ${CORE_BINARY} --version 2>/dev/null`);
+		pipe = bounded_reader(`/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh version 2>/dev/null`);
 		if (!pipe)
 			return null;
 
@@ -2470,6 +2479,7 @@ function core_version() {
 		return null;
 
 	let version = trim(split(output, '\n')[0] || '');
+	if (managed_version(version)) return 'AdGuard Home, version v' + version;
 	if (!length(version))
 		return null;
 
@@ -2814,7 +2824,99 @@ function deferred_read(request, read, key, project, limits) {
 	return pending;
 }
 
+const MANAGER_RUN = '/var/run/luci-app-adguardhome-core';
+const MANAGER_COMMAND = '/usr/share/luci-app-adguardhome/core-manager.sh';
+let core_task = null;
+function release_newer(a, b) {
+	if (!a) return false;
+	if (!b || b == 'unknown') return true;
+	let av = split(a, '.'), bv = split(b, '.');
+	for (let i = 0; i < 3; i++)
+		if (+av[i] != +bv[i]) return +av[i] > +bv[i];
+	return false;
+}
+function manager_record(path) {
+	if (!private_version_file(lstat(path))) return [];
+	return split(trim(readfile(path, 160) || ''), ' ');
+}
+function core_state() {
+	let safe = root_private_directory(lstat(MANAGER_RUN));
+	let state = safe ? manager_record(MANAGER_RUN + '/state') : [];
+	let check = safe ? manager_record(MANAGER_RUN + '/check') : [];
+	let stamp = version_key(), installed = '', previous = '';
+	let phase = state[2] || 'idle', action = state[1] || '', result = state[3] || '';
+	let busy = phase != 'idle' && !!match(state[0] || '', /^[1-9][0-9]*$/) &&
+		!!lstat('/proc/' + state[0]);
+	if (!busy && phase != 'idle') {
+		phase = 'idle';
+		result = 'interrupted';
+	}
+	if (core_task) {
+		busy = true;
+		action = core_task.action;
+		if (phase == 'idle') phase = 'preparing';
+	}
+	let pending = !!lstat(MANAGER_DIR + '/transaction');
+	if (pending && !busy) result = 'recovery_required';
+	if (lstat(CORE_BINARY)) {
+		let raw = stamp ? load_version_record(stamp) : null;
+		if (!raw && !pending) {
+			raw = core_version();
+			if (stamp && raw && stamp == version_key())
+				store_version_record(stamp, raw);
+		}
+		installed = managed_version(replace(raw || '', /^AdGuard Home, version v/, '')) || 'unknown';
+	}
+	let backup = MANAGER_DIR + '/previous';
+	if (root_private_directory(lstat(MANAGER_DIR)) &&
+	    root_private_directory(lstat(backup)) && lstat(backup + '/core')?.type == 'file')
+		previous = managed_version(manager_record(backup + '/version')[0]);
+	let latest = check[1] == 'ok' ? managed_version(check[2]) : '';
+	let arch = stat('/lib/ld-musl-x86_64.so.1') ? 'amd64' : '';
+	return {
+		installed, previous: pending ? '' : previous, latest, arch,
+		checked: +check[0] || 0, check_result: check[1] || '',
+		available: !pending && !!arch && release_newer(latest, installed),
+		auto_check: !lstat(MANAGER_DIR + '/no-auto'),
+		busy, phase, result: busy ? '' : result, action, running: service_lookup().running,
+	};
+}
+function core_action(action, version) {
+	if (type(action) != 'string' || type(version) != 'string' ||
+	    index(['auto_on', 'auto_off', 'check', 'install', 'rollback'], action) < 0 ||
+	    ((action == 'install' || action == 'rollback') ? !managed_version(version) : version !== ''))
+		return { error: 'Invalid core operation' };
+	if (core_task || active_write_job || lstat(YAML_MAINTENANCE_MARKER))
+		return { error: 'Another operation is in progress' };
+	try {
+		let child = uloop.process('/bin/sh', [ MANAGER_COMMAND, action, version ],
+			{ PATH: '/usr/sbin:/usr/bin:/sbin:/bin' }, function() {
+				core_task = null;
+				version_cache = null;
+				overview_cache = null;
+			});
+		if (child) {
+			core_task = { child, action };
+			return { accepted: true };
+		}
+	}
+	catch (error) { }
+	return { error: 'Unable to start the requested operation' };
+}
+
+
 const methods = {
+	get_core_state: {
+		call: function(request) {
+			return deferred_read(request, () => core_state(), 'core_state');
+		},
+	},
+	core_action: {
+		args: { action: '', version: '' },
+		call: function(request) {
+			return core_action(request.args.action, request.args.version);
+		},
+	},
 	get_overview: {
 		args: { poll: false },
 		call: function(request) {

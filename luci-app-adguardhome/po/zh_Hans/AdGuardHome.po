@@ -1,7 +1,7 @@
 msgid ""
 msgstr ""
-"Project-Id-Version: luci-app-adguardhome 3.0.0-r6\n"
-"PO-Revision-Date: 2026-09-09 00:00+0800\n"
+"Project-Id-Version: luci-app-adguardhome-manager 4.0.0\n"
+"PO-Revision-Date: 2026-12-24 12:00+0800\n"
 "Last-Translator: terrytyc\n"
 "Language-Team: Chinese (Simplified)\n"
 "MIME-Version: 1.0\n"
@@ -105,8 +105,188 @@ msgstr "自动换行"
 msgid "Grant permissions for the AdGuard Home LuCI app"
 msgstr "授予 AdGuard Home LuCI 应用权限"
 
-msgid "The core is provided and updated by the official adguardhome package. Default web login: admin / admin."
-msgstr "核心由官方 adguardhome 软件包提供和更新。默认网页登录用户名和密码为 admin / admin。"
+msgid "Use Core Management to install or update AdGuard Home. The default web username and password are both admin."
+msgstr "请在「核心管理」中安装或更新 AdGuard Home。Web 管理界面的默认用户名和密码均为 admin。"
+
+msgid "Core Management"
+msgstr "核心管理"
+
+msgid "Invalid core operation"
+msgstr "无效的核心操作。"
+
+msgid "Another operation is in progress"
+msgstr "其他操作正在进行中。"
+
+msgid "The plugin manages /usr/libexec/agh-manager/AdGuardHome using official stable releases from GitHub. Installation and updates require confirmation. Keep any separately packaged AdGuard Home service disabled."
+msgstr "插件从 GitHub 获取官方稳定版，管理 /usr/libexec/agh-manager/AdGuardHome。安装和更新核心均需手动确认。如已安装系统软件源中的 AdGuard Home，请保持其服务停用。"
+
+msgid "Installed version"
+msgstr "已安装版本"
+
+msgid "Architecture"
+msgstr "处理器架构"
+
+msgid "Latest stable version"
+msgstr "最新稳定版"
+
+msgid "Rollback version"
+msgstr "可回滚版本"
+
+msgid "Last check (local time)"
+msgstr "上次检查时间（本地时间）"
+
+msgid "Check result"
+msgstr "检查结果"
+
+msgid "Last operation"
+msgstr "最近操作"
+
+msgid "Automatic checks"
+msgstr "自动检查"
+
+msgid "Check once a day"
+msgstr "每天检查一次"
+
+msgid "Check now"
+msgstr "立即检查"
+
+msgid "Install"
+msgstr "安装"
+
+msgid "Update"
+msgstr "更新"
+
+msgid "Roll back"
+msgstr "回滚"
+
+msgid "Refresh status"
+msgstr "刷新状态"
+
+msgid "Not installed"
+msgstr "未安装"
+
+msgid "Not checked yet"
+msgstr "尚未检查"
+
+msgid "Update available"
+msgstr "有可用更新"
+
+msgid "Ready to install"
+msgstr "可安装"
+
+msgid "Up to date"
+msgstr "已是最新稳定版"
+
+msgid "Check for updates"
+msgstr "检查更新"
+
+msgid "Core verification or installation"
+msgstr "校验或安装核心"
+
+msgid "Recovery"
+msgstr "恢复"
+
+msgid "Ready to verify"
+msgstr "可进行校验"
+
+msgid "Unrecognized core"
+msgstr "未识别的核心"
+
+msgid "Verify and adopt"
+msgstr "校验并接管"
+
+msgid "The plugin will neither run nor overwrite the unrecognized file at /usr/libexec/agh-manager/AdGuardHome. Check for updates to verify it against the official stable release."
+msgstr "插件不会运行或覆盖未识别的 /usr/libexec/agh-manager/AdGuardHome。检查更新后，可与官方稳定版比对。"
+
+msgid "Compare /usr/libexec/agh-manager/AdGuardHome with the verified official release %s from GitHub? The plugin will register the existing file only if it matches byte for byte."
+msgstr "确认将 /usr/libexec/agh-manager/AdGuardHome 与 GitHub 上通过校验的官方稳定版 %s 进行比对吗？仅当文件逐字节一致时，插件才会接管现有核心。"
+
+msgid "Verification will not change or start the existing core. If it differs, it will remain unmanaged."
+msgstr "校验不会修改或启动现有核心。文件不一致时，插件不会接管。"
+
+msgid "The plugin could not adopt the existing core. The file was left unchanged. If it differs from the official release, back up and remove it before installing."
+msgstr "插件无法接管现有核心，原文件已保留。如文件与官方稳定版不一致，请先备份并手动移除原文件，再安装官方核心。"
+
+msgid "Enable daily checks"
+msgstr "开启每日检查"
+
+msgid "Disable daily checks"
+msgstr "关闭每日检查"
+
+msgid "In progress"
+msgstr "正在处理…"
+
+msgid "Checking for updates…"
+msgstr "正在检查更新…"
+
+msgid "Downloading the core…"
+msgstr "正在下载核心…"
+
+msgid "Verifying the download…"
+msgstr "正在校验下载文件…"
+
+msgid "Preparing the core…"
+msgstr "正在准备核心…"
+
+msgid "Switching core versions…"
+msgstr "正在切换核心版本…"
+
+msgid "Starting AdGuard Home…"
+msgstr "正在启动 AdGuard Home…"
+
+msgid "Restoring the previous state…"
+msgstr "正在恢复原有状态…"
+
+msgid "Succeeded"
+msgstr "成功"
+
+msgid "Could not fetch the release. Check network access to GitHub."
+msgstr "无法获取发布版本。请检查能否访问 GitHub。"
+
+msgid "No supported build for this architecture."
+msgstr "没有适用于此架构的核心。"
+
+msgid "Release verification failed."
+msgstr "发布文件校验失败。"
+
+msgid "Insufficient free space."
+msgstr "可用空间不足。"
+
+msgid "The selected version has changed. Check for updates again."
+msgstr "所选版本已变更。请重新检查更新。"
+
+msgid "Configuration validation failed. Check the plugin log."
+msgstr "配置校验失败。请查看插件日志。"
+
+msgid "Operation failed. Check the plugin log."
+msgstr "操作失败。请查看插件日志。"
+
+msgid "Operation failed. The previous state was restored."
+msgstr "操作失败，已恢复原有状态。"
+
+msgid "Recovery is incomplete. Check the plugin log before making changes."
+msgstr "恢复未完成。请先查看插件日志，再进行更改。"
+
+msgid "Operation interrupted. Check the plugin log."
+msgstr "操作已中断。请查看插件日志。"
+
+msgid "Apply or revert pending UCI changes first."
+msgstr "请先应用或撤销暂存的 UCI 更改。"
+
+msgid "The operation may still be running. Refresh the status before trying again."
+msgstr "操作可能仍在进行中。请先刷新状态，再决定是否重试。"
+
+msgid "Core status is unavailable. Refresh the status to try again."
+msgstr "无法获取核心状态。请点击「刷新状态」重试。"
+
+msgid "Roll back to %s and restore its saved AdGuardHome.yaml and data directory? All configuration changes and data added since that backup will be lost."
+msgstr "确认回滚到 %s 并恢复该版本备份的 AdGuardHome.yaml 和 data 目录吗？备份后的所有配置更改和新增数据都将丢失。"
+
+msgid "Download and install AdGuard Home %s from GitHub?"
+msgstr "确认从 GitHub 下载并安装 AdGuard Home %s 吗？"
+
+msgid "DNS service may be interrupted briefly. Back up your configuration and data first."
+msgstr "DNS 服务可能短暂中断。请先备份配置和数据。"
 
 msgid "Overview"
 msgstr "概览"
@@ -554,8 +734,8 @@ msgstr "本地模式（下次启动使用内存模式）"
 msgid "Settings changed since the page was loaded"
 msgstr "页面打开后，设置已被修改。请先记下要保留的改动，再点“重置”读取最新设置。"
 
-msgid "Local mode requires writable data. Check the read-only jail_mount entry in adguardhome.config."
-msgstr "本地模式需要写入数据目录，请检查 adguardhome.config 中将该目录设为只读的 jail_mount 项。"
+msgid "Local mode requires writable data. Check the read-only jail_mount entry in aghmanager.config."
+msgstr "本地模式需要写入数据目录，请检查 aghmanager.config 中将该目录设为只读的 jail_mount 项。"
 
 msgid "Settings were rejected or changed concurrently"
 msgstr "设置未通过校验，或已被其他操作修改。"

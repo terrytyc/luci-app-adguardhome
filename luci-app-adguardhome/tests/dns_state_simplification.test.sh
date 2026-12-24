@@ -57,7 +57,7 @@ trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 uci_log="${test_tmp}/uci.log"
 : >"$uci_log"
 
-config_context=adguardhome
+config_context=aghmanager
 config_load() {
 	config_context="$1"
 	printf 'load:%s\n' "$1" >>"$uci_log"
@@ -138,11 +138,11 @@ uci() {
 	command="${1:-}"
 	shift || true
 	case "$command:$*" in
-		get:adguardhome.luci.managed_dnsmasq_owner)
+		get:aghmanager.luci.managed_dnsmasq_owner)
 			[ -n "${TEST_MANAGED_OWNER:-}" ] || return 1
 			printf '%s\n' "$TEST_MANAGED_OWNER"; return 0 ;;
-		set:adguardhome.luci.managed_dnsmasq_owner=*) TEST_MANAGED_OWNER="${1#*=}" ;;
-		delete:adguardhome.luci.managed_dnsmasq_owner) unset TEST_MANAGED_OWNER ;;
+		set:aghmanager.luci.managed_dnsmasq_owner=*) TEST_MANAGED_OWNER="${1#*=}" ;;
+		delete:aghmanager.luci.managed_dnsmasq_owner) unset TEST_MANAGED_OWNER ;;
 		get:dhcp.cfg01411c.luci_adguardhome_owner)
 			[ -n "${TEST_OWNER:-}" ] || return 1
 			printf '%s\n' "$TEST_OWNER"; return 0 ;;
@@ -394,11 +394,11 @@ set_dnsmasq_upstream
 for expected in \
 	'add_list:dhcp.cfg01411c.server=127.0.0.1#53335' \
 		'set:dhcp.cfg01411c.noresolv=1' \
-		'set:adguardhome.luci.managed_dnsmasq_upstream=53335' \
-		'set:adguardhome.luci.managed_dnsmasq_noresolv_present=1' \
-		'set:adguardhome.luci.managed_dnsmasq_noresolv_value=1' \
+		'set:aghmanager.luci.managed_dnsmasq_upstream=53335' \
+		'set:aghmanager.luci.managed_dnsmasq_noresolv_present=1' \
+		'set:aghmanager.luci.managed_dnsmasq_noresolv_value=1' \
 		'commit:dhcp' \
-	'commit:adguardhome' \
+	'commit:aghmanager' \
 	'reload:/etc/init.d/dnsmasq:restart'; do
 	grep -Fqx -- "$expected" "$uci_log" || {
 		printf 'DNS takeover omitted operation: %s\n' "$expected" >&2
@@ -416,9 +416,9 @@ clear_managed_dnsmasq_upstream
 for expected in \
 	'del_list:dhcp.cfg01411c.server=127.0.0.1#53335' \
 	'set:dhcp.cfg01411c.noresolv=1' \
-	'delete:adguardhome.luci.managed_dnsmasq_noresolv_present' \
-	'delete:adguardhome.luci.managed_dnsmasq_noresolv_value' \
-	'delete:adguardhome.luci.managed_dnsmasq_upstream'; do
+	'delete:aghmanager.luci.managed_dnsmasq_noresolv_present' \
+	'delete:aghmanager.luci.managed_dnsmasq_noresolv_value' \
+	'delete:aghmanager.luci.managed_dnsmasq_upstream'; do
 	grep -Fqx -- "$expected" "$uci_log" || {
 		printf 'DNS cleanup omitted operation: %s\n' "$expected" >&2
 		exit 1
@@ -438,9 +438,9 @@ for previous_noresolv in absent 0; do
 		TEST_NORESOLV="$previous_noresolv"
 	fi
 	set_dnsmasq_upstream
-	grep -Fqx -- "set:adguardhome.luci.managed_dnsmasq_noresolv_present=$([ "$previous_noresolv" = absent ] && printf 0 || printf 1)" "$uci_log"
+	grep -Fqx -- "set:aghmanager.luci.managed_dnsmasq_noresolv_present=$([ "$previous_noresolv" = absent ] && printf 0 || printf 1)" "$uci_log"
 	if [ "$previous_noresolv" != absent ]; then
-		grep -Fqx -- "set:adguardhome.luci.managed_dnsmasq_noresolv_value=${previous_noresolv}" "$uci_log"
+		grep -Fqx -- "set:aghmanager.luci.managed_dnsmasq_noresolv_value=${previous_noresolv}" "$uci_log"
 	fi
 	: >"$uci_log"
 	TEST_MANAGED_PORT=53335
@@ -522,10 +522,10 @@ dns_port=53335
 )
 TEST_SERVERS="/example.test/192.0.2.53
 127.0.0.1#53335"
-config_context=adguardhome
+config_context=aghmanager
 : >"$uci_log"
 dnsmasq_integration_matches
-[ "$config_context" = adguardhome ]
+[ "$config_context" = aghmanager ]
 [ "$(grep -c '^load:dhcp$' "$uci_log")" = 1 ]
 TEST_SERVERS="${TEST_SERVERS}
 9.9.9.9"
@@ -535,12 +535,12 @@ if dnsmasq_integration_matches; then
 fi
 
 # Nine fields come from one firewall config snapshot.  Its temporary config
-# context must not replace the caller's already-loaded adguardhome context.
+# context must not replace the caller's already-loaded aghmanager context.
 dns_ipv6_listening() { [ "${TEST_IPV6:-0}" = 1 ]; }
-config_context=adguardhome
+config_context=aghmanager
 : >"$uci_log"
 firewall_integration_matches
-[ "$config_context" = adguardhome ]
+[ "$config_context" = aghmanager ]
 [ "$(grep -c '^load:firewall$' "$uci_log")" = 1 ]
 if grep -q '^get:firewall[.]' "$uci_log"; then
 	printf 'firewall matching still forks individual UCI readers\n' >&2
@@ -567,13 +567,18 @@ firewall_integration_matches
 # Status uses the same matching rules without reconciling or waiting.  Even
 # none mode verifies that no plugin-owned takeover remains, without DNS probes.
 (
+	init_source "$init_file" | sed \
+		-e "s|/var/run/luci-app-adguardhome-core|$test_tmp/core-run|g" \
+		-e "s|/etc/luci-app-adguardhome-core|$test_tmp/core-data|g" \
+		-e "s|/usr/share/luci-app-adguardhome/core-manager.sh|$test_tmp/core-manager.sh|g" >"$test_tmp/coordinator"
 	for action in integration_status web_listening overview_status; do
-		. "$init_file"
+		. "$test_tmp/coordinator"
 		[ -z "$USE_PROCD" ]
 	done
+	[ ! -e "$test_tmp/core-run" ]
 	action=restart
-	. "$init_file"
-	[ "$USE_PROCD" = 1 ]
+	. "$test_tmp/coordinator"
+	[ "$USE_PROCD" = 1 ] && [ /proc/self/fd/180 -ef "$test_tmp/core-run/switch.lock" ]
 )
 INTEGRATION_LOCK="${test_tmp}/integration.lock"
 : >"$INTEGRATION_LOCK"
@@ -657,7 +662,7 @@ TEST_MODE=redirect TEST_MANAGED_PORT=''
 expect_status 0 53335 redirect
 TEST_FW_DEST_PORT=55353 expect_status 1 53335 redirect
 TEST_UNREADABLE_PACKAGE=firewall expect_status 2 53335 redirect
-TEST_PENDING_PACKAGE=adguardhome expect_status 2 53335 redirect
+TEST_PENDING_PACKAGE=aghmanager expect_status 2 53335 redirect
 expect_status 2 53335 none
 for port in 0 65536 053335 -1 invalid ''; do expect_status 2 "$port" redirect; done
 expect_status 2 53335 invalid

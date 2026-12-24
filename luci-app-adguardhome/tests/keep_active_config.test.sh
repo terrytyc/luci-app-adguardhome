@@ -16,19 +16,22 @@ for relative in root/etc/init.d/AdGuardHome root/etc/uci-defaults/40_luci-AdGuar
 	eval "$helper"
 done
 
-KEEP_FILE="$test_tmp/keep.d/luci-app-adguardhome"
+KEEP_FILE="$test_tmp/keep.d/luci-app-adguardhome-manager"
 snapshot=/root/.luci-app-adguardhome
 first=/etc/AdGuardHome/AdGuardHome.yaml
 second=/mnt/disk/AdGuardHome/AdGuardHome.yaml
+expected_keep() {
+	printf '%s\n%s/\n/etc/config/aghmanager\n/etc/luci-app-adguardhome-core/no-auto\n' "$1" "$snapshot"
+}
 keep_active_config "$first" "$snapshot"
-[ "$(cat "$KEEP_FILE")" = "$(printf '%s\n%s/\n' "$first" "$snapshot")" ]
+[ "$(cat "$KEEP_FILE")" = "$(expected_keep "$first")" ]
 # Matching content must not create a temporary file or rewrite flash.
 (
 	mktemp() { return 1; }
 	keep_active_config "$first" "$snapshot"
 )
 keep_active_config "$second" "$snapshot"
-[ "$(cat "$KEEP_FILE")" = "$(printf '%s\n%s/\n' "$second" "$snapshot")" ]
+[ "$(cat "$KEEP_FILE")" = "$(expected_keep "$second")" ]
 if grep -Fqx "$first" "$KEEP_FILE"; then exit 1; fi
 # Restoring settings restores its keep entry; a failed replace preserves it.
 keep_active_config "$first" "$snapshot"
@@ -36,7 +39,7 @@ keep_active_config "$first" "$snapshot"
 	mv() { return 1; }
 	if keep_active_config "$second" "$snapshot"; then exit 1; fi
 )
-[ "$(cat "$KEEP_FILE")" = "$(printf '%s\n%s/\n' "$first" "$snapshot")" ]
+[ "$(cat "$KEEP_FILE")" = "$(expected_keep "$first")" ]
 [ "$(find "$test_tmp/keep.d" -type f | wc -l)" = 1 ]
 
 printf 'foreign\n' >"$test_tmp/foreign"

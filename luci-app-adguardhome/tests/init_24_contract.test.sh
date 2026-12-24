@@ -22,8 +22,8 @@ reject() {
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
 
-require "$init_file" 'PLUGIN_CONFIG="adguardhome"'
-require "$init_file" 'OFFICIAL_CONFIG="adguardhome"'
+require "$init_file" 'PLUGIN_CONFIG="aghmanager"'
+require "$init_file" 'OFFICIAL_CONFIG="aghmanager"'
 require "$init_file" 'PLUGIN_SECTION="luci"'
 require "$init_file" 'OFFICIAL_SECTION="config"'
 require "$init_file" 'version=5\npersistent_work_dir=%s\nbacking_device=%s\nbacking_inode=%s\npersistent_data_device=%s\npersistent_data_inode=%s\nmemory_data_device=%s\nmemory_data_inode=%s\n'
@@ -266,7 +266,8 @@ if grep -Fq 'mount -o bind' "$init_file"; then
 	printf 'v5 must not mount data over the persistent tree\n' >&2
 	exit 1
 fi
-require "$init_file" 'ram-service.sh'
+require "$init_file" '"$OFFICIAL_SERVICE" start_ram "$config_file"'
+require "$init_file" '"$OFFICIAL_SERVICE" start_disk "$config_file"'
 require "$init_file" 'tree_is_mount_free "$MEMORY_RUNTIME_DIR"'
 copy_body="$(function_body "$init_file" memory_copy_live_data_locked)"
 require_text='target="${MEMORY_BACKING_WORK_DIR}/data"'

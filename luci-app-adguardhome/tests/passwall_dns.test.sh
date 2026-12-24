@@ -16,7 +16,7 @@ flock() {
 	if [ "$1" = -x ]; then echo waiting >>"$box/contenders"; fi
 	# Commit the off switch and clear the pending edit at lease handoff.
 	if [ "$scenario:$1:$2" = deferred_off:-x:-n ]; then
-		printf '0\n' >"$box/etc/config/adguardhome"
+		printf '0\n' >"$box/etc/config/aghmanager"
 		rm "$box/tmp/.uci/$app"
 	fi
 	/usr/bin/flock "$@"
@@ -28,7 +28,7 @@ sleep() {
 		late_cache:5) cp "$box/fresh" "$box/tmp/etc/$app/var" ;;
 		stale_cache:5) cp "$box/stale" "$box/tmp/etc/$app/var" ;;
 		stopped:5) rm -f "$box/tmp/etc/$app/var" ;;
-		upgrade_off:5|retry_off:5) printf '0\n' >"$box/etc/config/adguardhome" ;;
+		upgrade_off:5|retry_off:5) printf '0\n' >"$box/etc/config/aghmanager" ;;
 	esac
 	if [ -f "$box/busy" ] && [ "$1" -gt 0 ]; then mv "$box/busy" "$box/retried"; fi
 	if [ "$1" = 5 ]; then rm -f "$box/removing"; fi
@@ -39,7 +39,7 @@ late_edit() {
 	case "$scenario" in
 		late_disable|late_manual|late_commit) package="$app" ;;
 		late_dhcp) package=dhcp ;;
-		late_off) package=adguardhome ;;
+		late_off) package=aghmanager ;;
 		late_pending) echo staged >"$box/tmp/.uci/$app"; return 0 ;;
 		late_dhcp_pending) echo staged >"$box/tmp/.uci/dhcp"; return 0 ;;
 		*) return 0 ;;
@@ -51,7 +51,7 @@ late_edit() {
 # The installed-package scenario exercises the real ucode decision.
 ucode() {
 	local sync=1
-	IFS= read -r sync <"$box/etc/config/adguardhome" || return 2
+	IFS= read -r sync <"$box/etc/config/aghmanager" || return 2
 	[ "$sync" = 1 ] || return 0
 	case "$3:$4" in
 		passwall:direct_dns_mode|passwall2:direct_dns_protocol) ;;
@@ -99,9 +99,9 @@ uci() {
 			case "$scenario:$2" in
 				pending:dhcp|pending_pw:passwall|pending_pw:passwall2) echo "$2.pending=1" ;;
 			esac ;;
-		get:"$box"/etc/config/adguardhome.luci.passwall_sync) cat "$box/etc/config/adguardhome" ;;
-		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_owner) echo token ;;
-		get:"$box"/etc/config/adguardhome.luci.managed_dnsmasq_upstream) [ -n "$target_port" ] && echo "$target_port" ;;
+		get:"$box"/etc/config/aghmanager.luci.passwall_sync) cat "$box/etc/config/aghmanager" ;;
+		get:"$box"/etc/config/aghmanager.luci.managed_dnsmasq_owner) echo token ;;
+		get:"$box"/etc/config/aghmanager.luci.managed_dnsmasq_upstream) [ -n "$target_port" ] && echo "$target_port" ;;
 		*) return 1 ;;
 	esac
 }
@@ -132,7 +132,7 @@ if [ /proc/self/fd/5 -ef "$box/etc/config/${0##*/}" ] ||
    [ /proc/self/fd/6 -ef "$box/etc/config/dhcp" ] ||
    [ /proc/self/fd/7 -ef "$box/var/lock/AdGuardHome-passwall.lock" ] ||
    [ /proc/self/fd/8 -ef "$box/var/lock/AdGuardHome-integration.lock" ] ||
-   [ /proc/self/fd/9 -ef "$box/etc/config/adguardhome" ]; then
+   [ /proc/self/fd/9 -ef "$box/etc/config/aghmanager" ]; then
 	echo inherited >>"$box/events"
 fi
 echo "${0##*/} $1" >>"$box/events"
@@ -166,11 +166,11 @@ check() {
 	rm -f "$box/edited" "$box/final_read" "$box/tmp/.uci/$app" "$box/tmp/.uci/dhcp"
 	printf '1\n' >"$box/etc/config/$app"
 	printf '1\n' >"$box/etc/config/dhcp"
-	printf '1\n' >"$box/etc/config/adguardhome"
+	printf '1\n' >"$box/etc/config/aghmanager"
 	case "$scenario" in
-		off|off_new_owner) printf '0\n' >"$box/etc/config/adguardhome" ;;
+		off|off_new_owner) printf '0\n' >"$box/etc/config/aghmanager" ;;
 		deferred_off) echo staged >"$box/tmp/.uci/$app" ;;
-		uninstalled) rm "$box/etc/config/adguardhome" ;;
+		uninstalled) rm "$box/etc/config/aghmanager" ;;
 	esac
 	case "$scenario" in off_new_owner|new_owner) target_port=53336 ;; esac
 	: >"$box/delays"

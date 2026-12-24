@@ -147,7 +147,7 @@ async function testYamlViewPermissionGuard() {
 }
 
 assert.match(overview, /^const CORE_SECTION_NAME = 'config';$/m,
-	'the local settings model must keep official options in config');
+	'the local settings model must keep managed options in config');
 assert.match(overview, /^const LUCI_SECTION_NAME = 'luci';$/m,
 	'the local settings model must keep plugin options in luci');
 assert.doesNotMatch(overview, /require uci|uci\.load\(|new form\.Map\(/,
@@ -179,7 +179,7 @@ assert.doesNotMatch(overview, /const luciSection = map\.section\(/,
 const coreBlock = overview.slice(coreStart, sectionEnd);
 for (const option of [ 'enabled', 'work_dir', 'verbose' ])
 	assert.ok(coreBlock.includes(`'${option}'`),
-		`official option ${option} must be rendered from config`);
+		`managed option ${option} must be rendered from config`);
 assert.ok(!coreBlock.includes("'config_file'"),
 	'config_file must stay derived from work_dir instead of becoming a separate form field');
 for (const option of [ 'redirect', 'run_from_memory', 'memory_writeback_interval' ])
@@ -244,10 +244,14 @@ assert.equal(switchAndDisable.passwallSync, false, 'disabling sync before switch
 assert.equal(hiddenIntervalCandidate.memoryWritebackInterval, 60,
 	'a RAM-off save must retain the loaded write-back interval');
 
-assert.match(rpc, /^const CONFIG_NAME = 'adguardhome';$/m,
-	'the RPC backend must read the single lowercase UCI package');
+assert.match(rpc, /^const CONFIG_NAME = 'aghmanager';$/m,
+	'the RPC backend must read the manager UCI package');
+assert.match(rpc, /^const SERVICE_NAME = 'aghmanager';$/m,
+	'the manager must not query the official service for its running state');
+assert.match(rpc, /^const CORE_BINARY = '\/usr\/libexec\/agh-manager\/AdGuardHome';$/m,
+	'the manager must use its own core path');
 assert.match(rpc, /^const CONFIG_SECTION = 'config';$/m,
-	'the RPC backend must read official options from config');
+	'the RPC backend must read managed options from config');
 assert.match(rpc, /^const LUCI_SECTION = 'luci';$/m,
 	'the RPC backend must read plugin options from luci');
 assert.doesNotMatch(rpc, /uci\.get\([^\n]*['"]workdir['"]/,
@@ -262,6 +266,9 @@ assert.equal(permission.write.uci, undefined,
 	'the browser must not receive direct UCI write access');
 assert.ok(permission.read.ubus['luci.adguardhome'].includes('get_settings'),
 	'the read ACL must expose the settings snapshot RPC');
+assert.ok(permission.read.ubus['luci.adguardhome'].includes('get_core_state'));
+assert.ok(!permission.read.ubus['luci.adguardhome'].includes('core_action'));
+assert.ok(permission.write.ubus['luci.adguardhome'].includes('core_action'));
 assert.ok(!permission.read.ubus['luci.adguardhome'].includes('get_yaml'),
 	'the read ACL must not expose YAML secrets to read-only sessions');
 assert.ok(permission.write.ubus['luci.adguardhome'].includes('get_yaml'),
@@ -276,8 +283,8 @@ for (const legacyMethod of [ 'get_password_info', 'set_password' ]) {
 }
 assert.deepEqual(
 	menu['admin/services/adguardhome'].depends.uci,
-	{ adguardhome: true },
-	'the menu must depend on the lowercase UCI package'
+	{ aghmanager: true },
+	'the menu must depend on the manager UCI package'
 );
 assert.equal(fs.existsSync(ucitrackPath), false,
 	'the app must not register a duplicate global UCI apply trigger');

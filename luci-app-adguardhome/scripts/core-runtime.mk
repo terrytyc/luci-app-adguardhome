@@ -13,7 +13,7 @@ core_runtime_fingerprint() (
 	yaml_hash="$$SNAPSHOT_CONFIG_HASH"
 	# Only the shipped template has a known first-start serialization.
 	# Match the full bytes after --check-config (0.107.76 / schema 34,
-	# 1.0.1 / migrated schema 35) to the corresponding core output. Never
+	# 1.0.1 and 1.0.3 / migrated schema 35) to the core output. Never
 	# trust arbitrary rewrites observed while waiting for a listener.
 	# The real-APK profile checks the first Apply before any restart.
 	if [ "$${1:-}" = startup ]; then
@@ -21,7 +21,12 @@ core_runtime_fingerprint() (
 			b4444ea895489e86928ea696aa415a7679ad9ecf74cd01067749ad1a93e00425)
 				yaml_hash=9e51f070074841c67e4a3274b556dbb6f201c30f7c997f19b61823b8501630cd ;;
 			8290c63d66de89b2524381cc31d4a35e000220e5d40b9e1366864d3070390c8f)
-				yaml_hash=a6389c97275aef65b684970bfd393063058e1e210044023ec91959ff55a4e470 ;;
+				# Both versions migrate the same template but serialize it
+				# differently. For unknown versions require unchanged bytes.
+				case "$$(/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh version)" in
+					1.0.1) yaml_hash=a6389c97275aef65b684970bfd393063058e1e210044023ec91959ff55a4e470 ;;
+					1.0.3) yaml_hash=796a5aca72ca3bfab34ad305aa918020bb550978bb290a2a41b12873ae25e8d0 ;;
+				esac ;;
 		esac
 	fi
 	if [ "$${1:-}" = previous-protection ]; then

@@ -212,57 +212,85 @@ if sync_memory_data_jail_access_persistent; then
 	exit 1
 fi
 
-# Exercise the installed wrapper with only the two platform imports replaced.
-# Like the official script, the service consumes validated variables locally.
+# Run the shared worker with isolated UCI/procd and private paths.
 fixture="$(mktemp -d)"
 trap 'rm -rf "$fixture"' EXIT
-wrapper="$script_dir/../root/usr/share/luci-app-adguardhome/ram-service.sh"
-sed 's@^initscript=/etc/init.d/adguardhome$@initscript="$fixture/official"@;
-	s@\. /lib/functions/procd.sh@. "$fixture/procd.sh"@' "$wrapper" >"$fixture/wrapper"
-cat >"$fixture/procd.sh" <<'EOF'
-uci_validate_section() {
-	[ "$fault" != invalid ] || return 1
-	user=adguardhome
-	group=adguardhome
-	work_dir=/mnt/storage/AdGuardHome
-	config_file="$work_dir/AdGuardHome.yaml"
-	case "$fault" in
-		user) user=root ;;
-		group) group=root ;;
-		config) config=legacy ;;
-		workdir) workdir=legacy ;;
-		directory) work_dir=/unexpected ;;
-		yaml) config_file=/unexpected/AdGuardHome.yaml ;;
-	esac
-	return 0
-}
-EOF
-cat >"$fixture/official" <<'EOF'
-start() {
-	local config="" workdir="" config_file="" work_dir="" user="" group=""
-	if [ "$fault" != skipped ]; then
-		uci_validate_section adguardhome adguardhome "$section" || return 1
-	fi
-	service_triggers || return 1
-	printf '%s\n' "$config_file" "$work_dir" "$user:$group"
-}
-EOF
+mkdir "$fixture/work" "$fixture/ram"
+echo 'fixture' >"$fixture/work/AdGuardHome.yaml"
+echo 'binary' >"$fixture/core"
+chmod 0755 "$fixture/core"
+wrapper="$script_dir/../root/usr/share/luci-app-adguardhome/core-service.sh"
+printf '%s\n' '[ "$1" = trusted ] && [ "$fault" != untrusted ]' >"$fixture/manager"
+: >"$fixture/switch.lock"
+sed -e "s|/usr/libexec/agh-manager/AdGuardHome|$fixture/core|g" \
+	-e "s|/tmp/luci-app-adguardhome-memory/work|$fixture/ram|g" \
+	-e "s|/usr/share/luci-app-adguardhome/core-manager.sh|$fixture/manager|g" \
+	-e "s|/var/run/luci-app-adguardhome-core/switch.lock|$fixture/switch.lock|g" \
+	-e "s|/etc/luci-app-adguardhome-core/transaction|$fixture/transaction|g" \
+	"$wrapper" >"$fixture/wrapper"
 run_wrapper() (
-	local fault="$1" action=start_ram section=config
-	[ "$fault" != section ] || section=unexpected
-	[ "$fault" != action ] || action=reload
-	# shellcheck disable=SC1091
+	local fault="$1" action="$2"
+	export fault
 	. "$fixture/wrapper"
-	start_ram /mnt/storage/AdGuardHome/AdGuardHome.yaml
+	start() { start_service; }
+	config_load() { [ "$1" = aghmanager ]; }
+	uci_validate_section() {
+		[ "$1:$2:$3" = aghmanager:adguardhome:config ] || return 1
+		user=adguardhome group=adguardhome enabled=1
+		work_dir="$fixture/work" config_file="$fixture/work/AdGuardHome.yaml"
+		gc=40 maxprocs=2 memlimit=33554432 verbose=1
+		case "$fault" in
+			invalid) return 1 ;;
+			disabled) enabled=0 ;;
+			user) user=root ;;
+			group) group=root ;;
+			directory) work_dir=/unexpected ;;
+			yaml) config_file=/unexpected/AdGuardHome.yaml ;;
+		esac
+	}
+	id() {
+		[ "$fault" != uid ] || { echo 0; return; }
+		case "$1" in -u|-g) echo 853 ;; -gn) echo adguardhome ;; esac
+	}
+	chown() { [ "$fault" != chown ] && [ "$1:$2" = -R:853:853 ]; }
+	config_list_foreach() { echo "list:$*"; }
+	procd_open_instance() { echo "instance:$*"; }
+	procd_set_param() { echo "option:$*"; }
+	procd_append_param() { echo "append:$*"; }
+	procd_add_jail() { echo "jail:$*"; }
+	procd_add_jail_mount() { echo "ro:$*"; }
+	procd_add_jail_mount_rw() { echo "rw:$*"; }
+	procd_close_instance() { echo done; }
+	"$action" "$fixture/work/AdGuardHome.yaml"
 )
-[ "$(run_wrapper normal)" = '/mnt/storage/AdGuardHome/AdGuardHome.yaml
-/tmp/luci-app-adguardhome-memory/work
-adguardhome:adguardhome' ]
-for fault in action section skipped invalid user group config workdir directory yaml; do
-	if run_wrapper "$fault"; then
-		printf 'RAM wrapper accepted invalid service input: %s\n' "$fault" >&2
-		exit 1
-	fi
+for action in start_disk start_ram; do
+	work="$fixture/work"
+	[ "$action" != start_ram ] || work="$fixture/ram"
+	run_wrapper normal "$action" >"$fixture/instance"
+	for line in 'instance:adguardhome' 'option:user adguardhome' 'option:group adguardhome' \
+		'option:no_new_privs 1' 'option:respawn' 'jail:aghmanager log procfs' \
+		'option:capabilities /etc/capabilities/aghmanager.json' \
+		'append:env GOGC=40' 'append:env GOMAXPROCS=2' 'append:env GOMEMLIMIT=33554432' \
+		"option:command $fixture/core --config $fixture/work/AdGuardHome.yaml --work-dir $work --logfile syslog --no-check-update" \
+		'append:command --verbose' "rw:$fixture/work" "rw:$work" 'ro:/etc/hosts /etc/ssl/certs' \
+		'list:config jail_mount procd_add_jail_mount' 'list:config jail_mount_rw procd_add_jail_mount_rw' done; do
+		grep -Fxq "$line" "$fixture/instance" || exit 1
+	done
+	for fault in untrusted invalid disabled user group directory yaml uid chown; do
+		if run_wrapper "$fault" "$action"; then exit 1; fi
+	done
+	: >"$fixture/transaction"
+	if run_wrapper normal "$action"; then exit 1; fi
+	rm "$fixture/transaction"
+	exec 7>>"$fixture/switch.lock"
+	flock -xn 7
+	if run_wrapper normal "$action" 7>&-; then exit 1; fi
+	exec 7>&-
+	ln "$fixture/core" "$fixture/other"
+	if run_wrapper normal "$action"; then exit 1; fi
+	rm "$fixture/other"
 done
-
-printf 'ok - v4 jail migration and isolated official RAM service validation\n'
+for action in start restart boot reload enable; do
+	if run_wrapper normal "$action"; then exit 1; fi
+done
+printf 'ok - shared managed service validates identity, limits, jail and both storage modes\n'

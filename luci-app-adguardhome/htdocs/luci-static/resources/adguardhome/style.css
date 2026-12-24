@@ -6,6 +6,7 @@
 	margin-inline: 0;
 }
 
+.adguardhome-view .adguardhome-core,
 .adguardhome-view #cbi-json {
 	container: agh-overview / inline-size;
 }
@@ -379,6 +380,12 @@
 	padding: .75rem 1rem;
 }
 
+.adguardhome-view .adguardhome-core .adguardhome-actions {
+	margin: 0;
+	padding: 0 var(--section-inset, 1rem) 1.25rem;
+}
+
+.adguardhome-view .adguardhome-core label,
 .adguardhome-view .adguardhome-log-toolbar label {
 	display: inline-flex;
 	align-items: center;
@@ -396,6 +403,7 @@
 	min-width: 6.5rem;
 }
 
+.adguardhome-view .adguardhome-core label > input[type="checkbox"],
 .adguardhome-view .adguardhome-log-toolbar label > input[type="checkbox"] {
 	position: static;
 	margin: 0;

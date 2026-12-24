@@ -34,7 +34,7 @@ for (const id of [
 	check(id);
 
 const source = file => read('htdocs/luci-static/resources/' + file + '.js');
-for (const file of [ 'adguardhome/bcrypt', 'adguardhome/operation', 'view/adguardhome/overview', 'view/adguardhome/log', 'view/adguardhome/yaml' ]) {
+for (const file of [ 'adguardhome/bcrypt', 'adguardhome/operation', 'view/adguardhome/overview', 'view/adguardhome/log', 'view/adguardhome/yaml', 'view/adguardhome/core' ]) {
 	for (const [, id] of source(file).matchAll(/\b_\('([^']+)'\)/g))
 		check(id);
 }

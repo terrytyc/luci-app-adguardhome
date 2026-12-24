@@ -8,7 +8,7 @@ temporary="$(mktemp -d /tmp/luci-agh-readonly.XXXXXX)"
 trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 UCI_CONFIG_DIRECTORY="$temporary"
 INTEGRATION_LOCK="$temporary/integration.lock"
-: >"$temporary/adguardhome"
+: >"$temporary/aghmanager"
 : >"$INTEGRATION_LOCK"
 events="$temporary/events"
 : >"$events"
@@ -29,7 +29,7 @@ uci_guard_no_delta() {
 }
 uci() { printf '%s\n' "$*" >>"$uci_calls"; return 1; }
 config_load() {
-	[ -f "$temporary/adguardhome" ] || return 1
+	[ -f "$temporary/aghmanager" ] || return 1
 	if [ "${omit:-0}" = 0 ]; then CONFIG_config_enabled=1; fi
 }
 validate_loaded_merged_sections() { return 0; }
@@ -52,7 +52,7 @@ memory_state_load() {
 log_error() { :; }
 restore_managed_config_snapshot() {
 	printf 'restore\n' >>"$events"
-	: >"$temporary/adguardhome"
+	: >"$temporary/aghmanager"
 }
 normalize_managed_config_file() { printf 'normalize\n' >>"$events"; }
 memory_discard_incomplete_runtime_locked() { printf 'cleanup\n' >>"$events"; }
@@ -180,9 +180,9 @@ TEST_STATE=2
 ! memory_status >"$temporary/status" || exit 1
 grep -qx 'active=invalid' "$temporary/status"
 TEST_STATE=1
-mv "$temporary/adguardhome" "$temporary/saved"
+mv "$temporary/aghmanager" "$temporary/saved"
 ! read_settings || exit 1
-mv "$temporary/saved" "$temporary/adguardhome"
+mv "$temporary/saved" "$temporary/aghmanager"
 [ ! -s "$events" ]
 
 # The shared lock is nonblocking and is not created by a query.
@@ -212,14 +212,14 @@ done
 # The missing-file recovery entry retains its own pending-edit guard. A busy
 # configuration must never be restored underneath that already-pending edit.
 TEST_STATE=1
-mv "$temporary/adguardhome" "$temporary/saved"
+mv "$temporary/aghmanager" "$temporary/saved"
 : >"$events"
 TEST_DELTA=1
 GUARD_CALLS=0
 rc=0
 load_settings light || rc=$?
 [ "$rc:$GUARD_CALLS" = 2:1 ]
-[ ! -e "$temporary/adguardhome" ] && [ ! -s "$events" ]
+[ ! -e "$temporary/aghmanager" ] && [ ! -s "$events" ]
 TEST_DELTA=0
 GUARD_CALLS=0
 load_settings light

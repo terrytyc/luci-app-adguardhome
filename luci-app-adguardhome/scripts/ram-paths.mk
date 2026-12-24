@@ -54,7 +54,6 @@ ram_paths_compatible() {
 	' "$$file"
 }
 
-# Shared with the APK adapter that sources the previous coordinator.
 # A registry failure cannot authorize a copy, rename or removal.
 official_stopped() {
 	official_running && return 1

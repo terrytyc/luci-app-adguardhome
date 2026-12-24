@@ -71,18 +71,14 @@ read_make_value() {
 	' "$staged_package/Makefile" || die "expected one explicit $1 assignment"
 }
 
-version=$(read_make_value PKG_VERSION)
+package_name=$(read_make_value PKG_NAME)
+package_version=$(read_make_value PKG_VERSION)
 release=$(read_make_value PKG_RELEASE)
-[[ $version =~ ^[1-9][0-9]*\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
-	die 'PKG_VERSION must be X.Y.Z'
-package_version=$version
-# Historical snapshots up to 3.5.0-r1 still need their original filenames.
-if [[ -n $release ]]; then
-	[[ $version-r$release =~ ^3\.([0-4]\.[0-9]+-r[1-9][0-9]*|5\.0-r1)$ ]] ||
-		die 'leave PKG_RELEASE empty and increment PKG_VERSION'
-	package_version=$version-r$release
-fi
-source_name=luci-app-adguardhome-$package_version.tar.gz
+[[ $package_name == luci-app-adguardhome-manager ]] || die 'unexpected manager package name'
+[[ $package_version =~ ^([4-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] ||
+	die 'manager PKG_VERSION must be X.Y.Z starting at 4.0.0'
+[[ -z $release ]] || die 'leave PKG_RELEASE empty and increment PKG_VERSION'
+source_name=$package_name-$package_version.tar.gz
 
 # A real directory inside the SDK gives both APKs a stable, SDK-relative
 # origin. A symlink to mktemp would embed that random path in the metadata.
@@ -96,8 +92,8 @@ make -C "$SDK" package/luci-app-adguardhome/clean "${make_args[@]}"
 make -C "$SDK" -j"$JOBS" package/luci-app-adguardhome/compile "${make_args[@]}"
 
 package_output=$SDK/bin/packages/x86_64/local
-main_name=luci-app-adguardhome-$package_version.apk
-i18n_name=luci-i18n-adguardhome-zh-cn-$package_version.apk
+main_name=$package_name-$package_version.apk
+i18n_name=luci-i18n-adguardhome-manager-zh-cn-$package_version.apk
 main_apk=$package_output/$main_name
 i18n_apk=$package_output/$i18n_name
 [[ -f $main_apk ]] || die "main APK was not built: $main_apk"

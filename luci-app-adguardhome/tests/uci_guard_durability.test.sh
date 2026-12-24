@@ -23,7 +23,7 @@ for name in uci_guard_configs_unchanged uci_guard_config_file_valid uci_guard_fi
 	eval "$(function_body "$init_file" "$name")"
 done
 
-OFFICIAL_CONFIG=adguardhome
+OFFICIAL_CONFIG=aghmanager
 UCI_CONFIG_DIRECTORY="${test_tmp}/config"
 mkdir "$UCI_CONFIG_DIRECTORY"
 config_target="${UCI_CONFIG_DIRECTORY}/${OFFICIAL_CONFIG}"

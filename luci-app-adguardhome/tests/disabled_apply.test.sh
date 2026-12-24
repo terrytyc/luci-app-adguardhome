@@ -12,11 +12,11 @@ events="$test_tmp/events"
 (
 	persistent_work_dir=/etc/AdGuardHome previous_work_dir=/etc/AdGuardHome
 	CONFIG_luci_managed_tls_fingerprint=old
-	config_load() { [ "$1" = adguardhome ]; }
+	config_load() { [ "$1" = aghmanager ]; }
 	config_list_foreach() { "$3" /tmp/fixture-mount; }
 	config_get() { TLS_FINGERPRINT="$CONFIG_luci_managed_tls_fingerprint"; }
 	uci() {
-		[ "$*" = '-q get adguardhome.luci.managed_tls_fingerprint' ] ||
+		[ "$*" = '-q get aghmanager.luci.managed_tls_fingerprint' ] ||
 			printf '%s\n' "$*" >>"$events"
 		return 1
 	}
@@ -53,16 +53,16 @@ uci_delete_if_present() { :; }
 uci() {
 	[ "$1:$2" = -q:get ] || return 1
 	case "$3" in
-		adguardhome.config) printf 'adguardhome\n' ;;
-		adguardhome.luci) printf 'luci\n' ;;
-		adguardhome.config.enabled) printf '%s\n' "$STORED_ENABLED" ;;
-		adguardhome.config.config_file) printf '%s\n' "$persistent_config_file" ;;
-		adguardhome.config.work_dir) printf '%s\n' "$persistent_work_dir" ;;
-		adguardhome.config.verbose) printf '0\n' ;;
-		adguardhome.luci.redirect) printf 'none\n' ;;
-		adguardhome.luci.run_from_memory) printf '%s\n' "$RAM_REQUESTED" ;;
-		adguardhome.luci.memory_writeback_interval) printf '60\n' ;;
-		adguardhome.config.config|adguardhome.config.workdir) ;;
+		aghmanager.config) printf 'adguardhome\n' ;;
+		aghmanager.luci) printf 'luci\n' ;;
+		aghmanager.config.enabled) printf '%s\n' "$STORED_ENABLED" ;;
+		aghmanager.config.config_file) printf '%s\n' "$persistent_config_file" ;;
+		aghmanager.config.work_dir) printf '%s\n' "$persistent_work_dir" ;;
+		aghmanager.config.verbose) printf '0\n' ;;
+		aghmanager.luci.redirect) printf 'none\n' ;;
+		aghmanager.luci.run_from_memory) printf '%s\n' "$RAM_REQUESTED" ;;
+		aghmanager.luci.memory_writeback_interval) printf '60\n' ;;
+		aghmanager.config.config|aghmanager.config.workdir) ;;
 		*) return 1 ;;
 	esac
 }

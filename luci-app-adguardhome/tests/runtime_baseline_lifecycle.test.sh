@@ -35,8 +35,8 @@ load_settings() {
 load_settings
 uci() {
 	case "$*" in
-		'-q show adguardhome.config') printf 'config adguardhome config; gc=100\n' ;;
-		"-q get $UCI_CONFIG_DIRECTORY/adguardhome.luci.managed_tls_fingerprint") printf '%s\n' "$TLS_STORED" ;;
+		'-q show aghmanager.config') printf 'config adguardhome config; gc=100\n' ;;
+		"-q get $UCI_CONFIG_DIRECTORY/aghmanager.luci.managed_tls_fingerprint") printf '%s\n' "$TLS_STORED" ;;
 		*) return 1 ;;
 	esac
 }

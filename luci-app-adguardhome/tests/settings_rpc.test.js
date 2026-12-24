@@ -59,22 +59,22 @@ const fixture = {
 
 function cursor() {
 	return {
-		load: name => [ '/etc/config/adguardhome', '/etc/config/fstab' ].includes(name),
+		load: name => [ '/etc/config/aghmanager', '/etc/config/fstab' ].includes(name),
 		foreach(config, section, callback) {
 			for (const entry of fixture.fstab ?? []) callback(entry);
 		},
 		get(config, section, option) {
 			return {
-				'adguardhome.config.enabled': fixture.enabled,
-				'adguardhome.config.config_file': fixture.configFile,
-				'adguardhome.config.work_dir': fixture.workDir,
-				'adguardhome.config.verbose': fixture.verbose,
-				'adguardhome.config.jail_mount': fixture.mountsRO,
-				'adguardhome.luci.managed_jail_mount': fixture.managedRO,
-				'adguardhome.luci.redirect': fixture.redirect,
-				'adguardhome.luci.run_from_memory': fixture.runFromMemory,
-				'adguardhome.luci.memory_writeback_interval': fixture.interval,
-				'adguardhome.luci.passwall_sync': fixture.passwallSync,
+				'aghmanager.config.enabled': fixture.enabled,
+				'aghmanager.config.config_file': fixture.configFile,
+				'aghmanager.config.work_dir': fixture.workDir,
+				'aghmanager.config.verbose': fixture.verbose,
+				'aghmanager.config.jail_mount': fixture.mountsRO,
+				'aghmanager.luci.managed_jail_mount': fixture.managedRO,
+				'aghmanager.luci.redirect': fixture.redirect,
+				'aghmanager.luci.run_from_memory': fixture.runFromMemory,
+				'aghmanager.luci.memory_writeback_interval': fixture.interval,
+				'aghmanager.luci.passwall_sync': fixture.passwallSync,
 			}[`${config}.${section}.${option}`];
 		},
 		unload() {},
@@ -166,7 +166,7 @@ delete fixture.mountsRO;
 delete fixture.managedRO;
 fixture.configFile = '/etc/AdGuardHome/other.yaml';
 assert.equal(sandbox.api.settings_snapshot(), null,
-	'a hand-edited official config_file inconsistent with work_dir must fail closed');
+	'a hand-edited config_file inconsistent with work_dir must fail closed');
 fixture.configFile = '/etc/AdGuardHome/AdGuardHome.yaml';
 
 const candidate = sandbox.api.settings_candidate(
@@ -211,6 +211,8 @@ for (const workDir of [ '/opt/dns-custom', '/srv/dns', '/dns', '/opt/ramdisk/dns
 		`${workDir}: persistent directories must not require a specific name or prefix`);
 }
 for (const workDir of [ '/', '/etc', '/opt/ram/dns', '/tmp/dns', '/srv/../dns',
+	'/etc/luci-app-adguardhome-core', '/etc/luci-app-adguardhome-core/previous',
+	'/tmp/run/luci-app-adguardhome-core/state', '/var/run/luci-app-adguardhome-core',
 	'/usr/share/dns', '/etc/init.d/new', '/etc/config', '/root/.luci-app-adguardhome/jobs' ]) {
 	assert.equal(sandbox.api.settings_candidate(true, workDir, false, 'none', false, 60, true), null,
 		`${workDir}: unsafe or memory-backed directories must be rejected`);
@@ -325,7 +327,7 @@ const token = '3'.repeat(32);
 let launchedArguments = null;
 let settingsSnapshots = 0;
 const launchSandbox = {
-	CONFIG_NAME: 'adguardhome',
+	CONFIG_NAME: 'aghmanager',
 	has_pending_edits: () => false,
 	type: sandbox.type,
 	match: sandbox.match,

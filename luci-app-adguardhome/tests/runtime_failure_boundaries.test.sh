@@ -28,13 +28,13 @@ trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 # OpenWrt's generated pre-deinstall calls default_prerm before the package
 # body.  Refuse that first stop before it can touch DNS state or the core when
 # any configuration the stop may mutate has an external pending delta.
-for pending_config in adguardhome dhcp firewall; do
+for pending_config in aghmanager dhcp firewall; do
 	(
 		eval "$stop_wrapper_body"
 		events="$test_tmp/pre-deinstall-$pending_config.events"
 		: >"$events"
 		APK_SCRIPT=pre-deinstall
-		PLUGIN_CONFIG=adguardhome
+		PLUGIN_CONFIG=aghmanager
 		OFFICIAL_SERVICE="$test_tmp/official-service"
 		uci_guard_no_delta() {
 			printf 'guard:%s\n' "$1" >>"$events"
@@ -65,7 +65,7 @@ done
 	: >"$events"
 	export TEST_EVENTS="$events"
 	APK_SCRIPT=pre-deinstall
-	PLUGIN_CONFIG=adguardhome
+	PLUGIN_CONFIG=aghmanager
 	OFFICIAL_SERVICE="$test_tmp/pre-deinstall-service"
 	printf '%s\n' '#!/bin/sh' 'printf "service:%s\n" "$1" >>"$TEST_EVENTS"' \
 		>"$OFFICIAL_SERVICE"
@@ -75,13 +75,13 @@ done
 	clear_recorded_integration_locked() { printf 'cleanup\n' >>"$events"; }
 	wait_for_core_stopped() { printf 'wait\n' >>"$events"; }
 	stop_wrapper_locked 0
-	[ "$(cat "$events")" = "$(printf 'guard:adguardhome\nguard:dhcp\nguard:firewall')" ] || {
+	[ "$(cat "$events")" = "$(printf 'guard:aghmanager\nguard:dhcp\nguard:firewall')" ] || {
 		printf 'default pre-deinstall stop crossed the preflight boundary\n' >&2
 		exit 1
 	}
 	: >"$events"
 	LUCI_ADGUARDHOME_PRERM_PHASE=bounded stop_wrapper_locked 0
-	[ "$(cat "$events")" = "$(printf 'guard:adguardhome\nguard:dhcp\nguard:firewall\nload\ncleanup\nservice:stop\nwait')" ] || {
+	[ "$(cat "$events")" = "$(printf 'guard:aghmanager\nguard:dhcp\nguard:firewall\nload\ncleanup\nservice:stop\nwait')" ] || {
 		printf 'bounded pre-deinstall phase did not perform the verified stop\n' >&2
 		exit 1
 	}
@@ -216,7 +216,7 @@ done
 	validate_dedicated_work_dir() { :; }
 	querylog_guard() { [ "$*" = 'inspect /persistent' ] && cat "$config_file"; }
 	querylog_bind_runtime() { step "bind:$QUERYLOG_START_PATH"; }
-	recovery_service() { [ "$1" = start ] && CORE_RUNNING=1; }
+	recovery_service() { [ "$1" = start_disk ] && CORE_RUNNING=1; }
 	CORE_RUNNING=0 MEMORY_ACTIVE=0 FAIL_STEP=''
 	QUERYLOG_START_PATH=/persistent/new-logs
 	printf '%s\n' "$QUERYLOG_START_PATH" >"$config_file"
@@ -239,7 +239,7 @@ done
 	events="$test_tmp/orchestrate-writeback.events"
 	export TEST_EVENTS="$events"
 	OFFICIAL_SERVICE="$test_tmp/orchestrate-service"
-	ln -s "$OFFICIAL_SERVICE" "$test_tmp/S99adguardhome"
+	ln -s "$OFFICIAL_SERVICE" "$test_tmp/S99aghmanager"
 	printf '%s\n' '#!/bin/sh' 'printf "service:%s\n" "$1" >>"$TEST_EVENTS"' \
 		>"$OFFICIAL_SERVICE"
 	chmod 0700 "$OFFICIAL_SERVICE"
@@ -265,13 +265,13 @@ done
 	jsonfilter() { cat; }
 	ubus() {
 		case "$*" in
-			*'service list {"name":"adguardhome"}') echo "$official" ;;
+			*'service list {"name":"aghmanager"}') echo "$official" ;;
 			*'service list'*) [ "$registered" = 0 ] || echo registered ;;
 			*'service delete'*) registered=0; printf 'delete\n' >>"$events" ;;
 			*) return 1 ;;
 		esac
 	}
-	for official in '{}' '{"adguardhome":{}}'; do
+	for official in '{}' '{"aghmanager":{}}'; do
 		registered=1
 		: >"$events"
 		if restart_wrapper_locked; then
@@ -348,7 +348,7 @@ dns_edit_config() {
 crash_rc=0
 (
 	eval "$dnsmasq_set_body"
-	PLUGIN_CONFIG=adguardhome
+	PLUGIN_CONFIG=aghmanager
 	PLUGIN_SECTION=luci
 	MANAGED_DNSMASQ_UPSTREAM=managed_dnsmasq_upstream
 	MANAGED_DNSMASQ_NORESOLV_PRESENT=managed_dnsmasq_noresolv_present
@@ -375,19 +375,19 @@ crash_rc=0
 				printf '0\n'
 				return 0
 				;;
-			set:adguardhome.luci.managed_dnsmasq_upstream=*)
+			set:aghmanager.luci.managed_dnsmasq_upstream=*)
 				printf '%s\n' "${1#*=}" >"$dns_root/pending/upstream"
 				;;
-			set:adguardhome.luci.managed_dnsmasq_owner=*)
+			set:aghmanager.luci.managed_dnsmasq_owner=*)
 				printf '%s\n' "${1#*=}" >"$dns_root/pending/owner"
 				;;
-			set:adguardhome.luci.managed_dnsmasq_noresolv_present=*)
+			set:aghmanager.luci.managed_dnsmasq_noresolv_present=*)
 				printf '%s\n' "${1#*=}" >"$dns_root/pending/noresolv-present"
 				;;
-			set:adguardhome.luci.managed_dnsmasq_noresolv_value=*)
+			set:aghmanager.luci.managed_dnsmasq_noresolv_value=*)
 				printf '%s\n' "${1#*=}" >"$dns_root/pending/noresolv-value"
 				;;
-			commit:adguardhome)
+			commit:aghmanager)
 				for marker in upstream owner noresolv-present noresolv-value; do
 					cp "$dns_root/pending/$marker" "$dns_root/committed/$marker"
 				done
@@ -424,7 +424,7 @@ for clear_case in success barrier-fail; do
 	(
 		eval "$dnsmasq_clear_body"
 		eval "$dnsmasq_marker_body"
-		PLUGIN_CONFIG=adguardhome
+		PLUGIN_CONFIG=aghmanager
 		PLUGIN_SECTION=luci
 		MANAGED_DNSMASQ_UPSTREAM=managed_dnsmasq_upstream
 		MANAGED_DNSMASQ_NORESOLV_PRESENT=managed_dnsmasq_noresolv_present
@@ -447,9 +447,9 @@ for clear_case in success barrier-fail; do
 			shift || true
 			printf '%s:%s\n' "$command" "$*" >>"$events"
 			case "$command:$*" in
-				get:adguardhome.luci.managed_dnsmasq_upstream) printf '53335\n' ;;
-				get:adguardhome.luci.managed_dnsmasq_noresolv_present) printf '1\n' ;;
-				get:adguardhome.luci.managed_dnsmasq_noresolv_value) printf '0\n' ;;
+				get:aghmanager.luci.managed_dnsmasq_upstream) printf '53335\n' ;;
+				get:aghmanager.luci.managed_dnsmasq_noresolv_present) printf '1\n' ;;
+				get:aghmanager.luci.managed_dnsmasq_noresolv_value) printf '0\n' ;;
 			esac
 		}
 		if [ "$clear_case" = success ]; then
@@ -460,7 +460,7 @@ for clear_case in success barrier-fail; do
 		fi
 	)
 	if [ "$clear_case" = barrier-fail ]; then
-		if grep -Eq '^delete:adguardhome[.]luci[.]managed_dnsmasq_|^commit:adguardhome$' "$events"; then
+		if grep -Eq '^delete:aghmanager[.]luci[.]managed_dnsmasq_|^commit:aghmanager$' "$events"; then
 			printf 'DNS cleanup deleted its marker after a failed durability barrier\n' >&2
 			exit 1
 		fi
@@ -469,7 +469,7 @@ for clear_case in success barrier-fail; do
 	commit_line="$(grep -n '^commit:dhcp$' "$events" | cut -d: -f1)"
 	barrier_line="$(grep -n '^barrier$' "$events" | cut -d: -f1)"
 	reload_line="$(grep -n '^reload$' "$events" | cut -d: -f1)"
-	delete_line="$(grep -n '^delete:adguardhome.luci.managed_dnsmasq_upstream$' "$events" | cut -d: -f1)"
+	delete_line="$(grep -n '^delete:aghmanager.luci.managed_dnsmasq_upstream$' "$events" | cut -d: -f1)"
 	if ! { [ "$commit_line" -lt "$barrier_line" ] &&
 	       [ "$barrier_line" -lt "$reload_line" ] &&
 	       [ "$reload_line" -lt "$delete_line" ]; }; then
@@ -489,7 +489,7 @@ for rollback_failure in commit restart; do
 		load_dnsmasq_section() { DNSMASQ_SECTION=cfg DNSMASQ_UCI=dhcp.cfg; }
 		uci_guard_no_delta() { :; }
 		eval "$dnsmasq_marker_body"
-		PLUGIN_CONFIG=adguardhome
+		PLUGIN_CONFIG=aghmanager
 		PLUGIN_SECTION=luci
 		MANAGED_DNSMASQ_UPSTREAM=managed_dnsmasq_upstream
 		MANAGED_DNSMASQ_NORESOLV_PRESENT=managed_dnsmasq_noresolv_present
@@ -510,9 +510,9 @@ for rollback_failure in commit restart; do
 			shift || true
 			printf '%s:%s\n' "$command" "$*" >>"$events"
 			case "$command:$*" in
-				get:adguardhome.luci.managed_dnsmasq_upstream) printf '53335\n' ;;
-				get:adguardhome.luci.managed_dnsmasq_noresolv_present) printf '1\n' ;;
-				get:adguardhome.luci.managed_dnsmasq_noresolv_value) printf '0\n' ;;
+				get:aghmanager.luci.managed_dnsmasq_upstream) printf '53335\n' ;;
+				get:aghmanager.luci.managed_dnsmasq_noresolv_present) printf '1\n' ;;
+				get:aghmanager.luci.managed_dnsmasq_noresolv_value) printf '0\n' ;;
 			esac
 			[ "$rollback_failure:$command:$*" != commit:commit:dhcp ]
 		}
@@ -522,7 +522,7 @@ for rollback_failure in commit restart; do
 			exit 1
 		fi
 	)
-	if grep -Eq '^delete:adguardhome[.]luci[.]managed_dnsmasq_|^commit:adguardhome$' "$events"; then
+	if grep -Eq '^delete:aghmanager[.]luci[.]managed_dnsmasq_|^commit:aghmanager$' "$events"; then
 		printf 'DNS rollback deleted its marker after %s failure\n' "$rollback_failure" >&2
 		exit 1
 	fi
@@ -547,7 +547,7 @@ for marker_failure in delete commit snapshot; do
 	: >"$events"
 	(
 		eval "$dnsmasq_marker_body"
-		PLUGIN_CONFIG=adguardhome
+		PLUGIN_CONFIG=aghmanager
 		PLUGIN_SECTION=luci
 		MANAGED_DNSMASQ_UPSTREAM=managed_dnsmasq_upstream
 		MANAGED_DNSMASQ_NORESOLV_PRESENT=managed_dnsmasq_noresolv_present
@@ -567,7 +567,7 @@ for marker_failure in delete commit snapshot; do
 				get) return 0 ;;
 				delete)
 					if [ "$marker_failure" = delete ] &&
-					   [ "$*" = adguardhome.luci.managed_dnsmasq_upstream ]; then
+					   [ "$*" = aghmanager.luci.managed_dnsmasq_upstream ]; then
 						return 1
 					fi
 					pending_deletes="${pending_deletes}${pending_deletes:+ }$*"
@@ -592,7 +592,7 @@ for marker_failure in delete commit snapshot; do
 			[ -z "$marker_state" ] || exit 1
 		else
 			[ "$marker_state" = complete ] || exit 1
-			grep -Fqx 'discard:adguardhome' "$events" || exit 1
+			grep -Fqx 'discard:aghmanager' "$events" || exit 1
 		fi
 	)
 done

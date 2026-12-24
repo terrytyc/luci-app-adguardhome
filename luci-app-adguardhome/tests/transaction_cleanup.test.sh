@@ -29,6 +29,7 @@ id() {
 	esac
 }
 log_error() { :; }
+managed_core_trusted() { :; }
 adguard_uid_process_exists() { [ "$failure" = busy ]; }
 prepare_tls_validation_files() { TLS_CERT_REAL=""; }
 check_core_config_file() { :; }

@@ -1,9 +1,18 @@
 #!/bin/sh /etc/rc.common
 # SPDX-License-Identifier: Apache-2.0
 
-# DNS-integration coordinator for the packaged lowercase service.  Plugin and
-# official settings share /etc/config/adguardhome but use separate named
-# sections, so the official init script remains the only process supervisor.
+# Single entry point for boot, DNS integration and the managed procd worker.
+# Recovery may need to stop/start this service itself. Run before rc.common
+# loads procd.sh and acquires its service lock.
+case "${action:-}" in
+	start|boot|restart|reload|trace)
+		if [ "${AGH_CORE_TRANSACTION:-0}" != 1 ] &&
+		   { [ -e /etc/luci-app-adguardhome-core/transaction ] ||
+		     [ -L /etc/luci-app-adguardhome-core/transaction ]; }; then
+			/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh recover || exit 1
+		fi
+		;;
+esac
 
 USE_PROCD=1
 # rc.common sources procd.sh (and takes its service lock) before dispatch.
@@ -18,14 +27,14 @@ case "${action:-}" in
 		[ "${0##*/}" != rc.common ] || return 0 ;;
 esac
 
-PLUGIN_CONFIG="adguardhome"
+PLUGIN_CONFIG="aghmanager"
 PLUGIN_SECTION="luci"
-OFFICIAL_CONFIG="adguardhome"
+OFFICIAL_CONFIG="aghmanager"
 OFFICIAL_SECTION="config"
-OFFICIAL_SERVICE="/etc/init.d/adguardhome"
+OFFICIAL_SERVICE="/usr/share/luci-app-adguardhome/aghmanager"
 DEFAULT_WORK_DIR="/etc/AdGuardHome"
 PACKAGED_CONFIG_TEMPLATE="/usr/share/luci-app-adguardhome/default.yaml"
-CORE_BINARY="/usr/bin/AdGuardHome"
+CORE_BINARY="/usr/libexec/agh-manager/AdGuardHome"
 ADGUARD_UID=853
 ADGUARD_GID=853
 ADGUARD_USER="adguardhome"
@@ -50,12 +59,11 @@ UCI_CONFIG_DIRECTORY="/etc/config"
 UCI_DELTA_DIRECTORY="/tmp/.uci"
 MANAGED_CONFIG_SNAPSHOT_DIR="/root/.luci-app-adguardhome"
 MANAGED_CONFIG_SNAPSHOT="${MANAGED_CONFIG_SNAPSHOT_DIR}/managed-adguardhome.config"
-KEEP_FILE="/lib/upgrade/keep.d/luci-app-adguardhome"
+KEEP_FILE="/lib/upgrade/keep.d/luci-app-adguardhome-manager"
 
 # The configured workdir is always the persistent backing store.  Memory mode
 # mirrors only its data tree into this fixed plugin namespace.  The YAML stays
-# at WORKDIR/AdGuardHome.yaml and the packaged binary and official lowercase
-# service remain unchanged.
+# at WORKDIR/AdGuardHome.yaml for both worker modes.
 MEMORY_RUNTIME_DIR="/tmp/luci-app-adguardhome-memory"
 RAM_RUNTIME_HELPER="/usr/share/luci-app-adguardhome/ram-runtime.uc"
 MEMORY_WORK_DIR="${MEMORY_RUNTIME_DIR}/work"
@@ -83,12 +91,12 @@ FIREWALL_OWNER_VALUE="AdGuard Home (luci-app-adguardhome)"
 
 EXTRA_COMMANDS="do_redirect isrunning monitor querylog_monitor reconcile apk_commit network_ready integration_status web_listening overview_status install_check check_work_dir check_config normalize_config settings_update yaml_update yaml_update_job tls_prepare tls_refresh memory_checkpoint memory_writeback memory_writeback_job memory_cleanup memory_prepare memory_status"
 EXTRA_HELP="\tdo_redirect [0|1]\tApply or remove DNS integration
-\tisrunning\t\tReport the official service status
+\tisrunning\t\tReport the managed service status
 \treconcile\t\tReconcile DNS integration with the core state
-\tapk_commit <pre-commit|post-commit>\tReconcile an official core package update
+\tapk_commit <pre-commit|post-commit>\tReconcile a plugin package transaction
 \tnetwork_ready\t\tRetry an enabled, stopped core after an interface comes up
 \tintegration_status <port> <mode>\tRead DNS listener and integration configuration status
-\tweb_listening <port>\tVerify an official-core TCP listener
+\tweb_listening <port>\tVerify a managed core TCP listener
 \toverview_status <dns|0> <mode> <https|0> <http|0>\tRead integration and Web listeners together
 \tinstall_check\t\tVerify the installed service without starting it again
 \tcheck_work_dir <path>\tCheck a persistent work directory
@@ -112,6 +120,41 @@ log_error() {
 
 # @include keep-active-config
 # @include private-files
+
+# A switch may span several calls to this coordinator. Exclude external
+# starts throughout that interval, including the checkpoint before rename.
+# The manager itself holds the exclusive lock only after a verified download.
+lock_core_start() {
+	local dir=/var/run/luci-app-adguardhome-core lock
+	lock="$dir/switch.lock"
+	[ -d "$dir" ] || mkdir -m 0700 "$dir" 2>/dev/null || [ -d "$dir" ] || return 1
+	root_private_directory "$dir" && [ ! -L "$lock" ] || return 1
+	if [ ! -e "$lock" ]; then
+		(umask 077; set -C; : >"$lock") 2>/dev/null || [ -e "$lock" ] || return 1
+	fi
+	root_private_file "$lock" 0 || return 1
+	# A pre-deinstall check can invoke a nested coordinator stop. Do not
+	# replace an inherited descriptor that belongs to an unrelated job.
+	if [ ! -L /proc/self/fd/180 ]; then
+		exec 180<"$lock" || return 1
+	fi
+	[ /proc/self/fd/180 -ef "$lock" ] && /usr/bin/flock -s -n 180 || return 1
+	# A failed switch can leave a running writer. Allow the administrator
+	# to stop it so a subsequent recovery can restore the snapshot.
+	case "$action" in stop|shutdown) return 0 ;; esac
+	[ ! -e /etc/luci-app-adguardhome-core/transaction ] &&
+		[ ! -L /etc/luci-app-adguardhome-core/transaction ]
+}
+
+case "${action:-}" in
+	start|boot|restart|reload|trace|stop|shutdown|network_ready|tls_refresh|tls_prepare|\
+	check_config|normalize_config|yaml_update|memory_prepare|memory_cleanup|memory_checkpoint)
+		[ "${AGH_CORE_TRANSACTION:-0}" = 1 ] || lock_core_start || exit 1 ;;
+	apk_commit)
+		# An unrelated transaction cannot restart a worker during a switch.
+		# Its pre-commit hook still enforces the pending UCI check.
+		if [ "${1:-}" = post-commit ]; then lock_core_start || exit 1; fi ;;
+esac
 
 prepare_managed_config_snapshot_dir() {
 	if [ ! -e "$MANAGED_CONFIG_SNAPSHOT_DIR" ] &&
@@ -188,7 +231,7 @@ ensure_managed_config_present() {
 		log_error "Lowercase AdGuard Home UCI is missing and its recovery snapshot is unavailable"
 		return 1
 	}
-	log_error "Restored missing /etc/config/adguardhome from the private managed snapshot"
+	log_error "Restored missing /etc/config/aghmanager from the private managed snapshot"
 }
 
 count_merged_section() {
@@ -419,6 +462,12 @@ validate_work_dir() {
 validate_managed_work_dir_namespace() {
 	local value="$1" parent filesystem
 	validate_work_dir "$1" || return 1
+	# Never transfer the updater's executable, transaction or lock directories
+	# to uid 853. /var/run is normally a symlink into tmpfs.
+	case "$value/" in
+		/usr/*|/etc/luci-app-adguardhome-core/*|/var/run/luci-app-adguardhome-core/*|/tmp/run/luci-app-adguardhome-core/*)
+			return 1 ;;
+	esac
 	parent="$value"
 	while [ ! -e "$parent" ]; do
 		parent="${parent%/*}"
@@ -528,7 +577,7 @@ validate_dedicated_work_dir() {
 	case "$directory/" in
 		/bin/*|/boot/*|/dev/*|/lib/*|/lib64/*|/overlay/*|/proc/*|/rom/*|/sbin/*|/sys/*|/usr/*|\
 		/etc/config/*|/etc/init.d/*|/etc/rc.d/*|/etc/uci-defaults/*|/etc/ssl/*|/etc/acme/*|\
-		/etc/apk/*|/etc/hotplug.d/*|/root/.luci-app-adguardhome/*)
+		/etc/apk/*|/etc/hotplug.d/*|/etc/luci-app-adguardhome-core/*|/root/.luci-app-adguardhome/*)
 			log_error "Refusing system work directory: $directory"
 			return 1 ;;
 	esac
@@ -780,18 +829,12 @@ memory_state_load() {
 			*) return 2 ;;
 		esac
 	done <"$MEMORY_STATE_FILE"
-	# Only the pre-upgrade adapter can authenticate an intact v4 pair
-	# after APK replaced the old coordinator despite a failed preinst.
-	if [ "${1:-}" = upgrade_v4 ]; then
-		[ "$version" = 4 ] && type agh_validate_v4 >/dev/null 2>&1 || return 2
-	else
-		[ "$version" = 5 ] || return 2
-	fi
+	[ "$version" = 5 ] || return 2
 	for numeric in "$device" "$inode" "$persistent_data_device" \
 		"$persistent_data_inode" "$memory_data_device" "$memory_data_inode"; do
 		case "$numeric" in ""|*[!0-9]*) return 2 ;; esac
 	done
-	if [ "$version" = 5 ] && [ -n "${RAM_RUNTIME_HELPER:-}" ] &&
+	if [ -n "${RAM_RUNTIME_HELPER:-}" ] &&
 	   [ "$MEMORY_RUNTIME_DIR" = /tmp/luci-app-adguardhome-memory ]; then
 		validate_work_dir "$backing" &&
 			/usr/bin/ucode "$RAM_RUNTIME_HELPER" layout "$backing" "$device" "$inode" \
@@ -807,20 +850,16 @@ memory_state_load() {
 			*) uid853_tree_is_plain "$MEMORY_WORK_DIR" || return 2 ;;
 		esac
 	else
-		# The v4 migration adapter has its own mount-pair contract.
 		validate_managed_work_dir_namespace "$backing" || return 2
 		memory_backing_identity "$backing" || return 2
 		[ "$MEMORY_IDENTITY_DEVICE:$MEMORY_IDENTITY_INODE" = "$device:$inode" ] || return 2
 		MEMORY_STATE_PERSISTENT_WORK_DIR="${backing%/}"
-		if [ "${1:-}" = upgrade_v4 ]; then
-			agh_validate_v4 "$backing" "$persistent_data_device" "$persistent_data_inode" \
-				"$memory_data_device" "$memory_data_inode" || return 2
-		elif [ "${1:-full}" = light ]; then
+		if [ "${1:-full}" = light ]; then
 			memory_active_layout_valid "$backing" || return 2
 		else
 			memory_active_tree_valid "$backing" || return 2
 		fi
-		[ "${1:-}" = upgrade_v4 ] || memory_binding_identities_match "$backing" \
+		memory_binding_identities_match "$backing" \
 			"$persistent_data_device" "$persistent_data_inode" \
 			"$memory_data_device" "$memory_data_inode" || return 2
 	fi
@@ -2378,13 +2417,21 @@ snapshot_config_file() {
 	SNAPSHOT_CONFIG_HASH="$hash"
 }
 
-check_core_config_file() {
-	local candidate="$1" expected_hash="$2" inherited_fd="$3" repair_tls="$4"
-	local validation_dir validation_work validation rc ports validated_dns validated_http acl
+managed_core_trusted() {
 	[ -x "$CORE_BINARY" ] || {
 		log_error "AdGuard Home binary is missing: ${CORE_BINARY}"
 		return 1
 	}
+	/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh trusted || {
+		log_error "AdGuard Home binary is unmanaged or failed verification"
+		return 1
+	}
+}
+
+check_core_config_file() {
+	local candidate="$1" expected_hash="$2" inherited_fd="$3" repair_tls="$4"
+	local validation_dir validation_work validation rc ports validated_dns validated_http acl
+	managed_core_trusted || return 1
 	[ -x /sbin/start-stop-daemon ] || {
 		log_error "The required start-stop-daemon helper is missing"
 		return 1
@@ -2630,6 +2677,7 @@ normalize_installer_config() (
 		esac
 	}
 
+	managed_core_trusted || exit 1
 	root_private_config_source "$candidate" || exit 1
 	[ -x /sbin/ujail ] || exit 1
 	[ "$(id -u "$ADGUARD_USER" 2>/dev/null)" = "$ADGUARD_UID" ] || exit 1
@@ -4246,6 +4294,12 @@ notify_passwall() {
 	[ "${passwall_sync:-1}" = 1 ] || return 0
 	[ "${WRAPPER_BOOT:-0}:${WRAPPER_SHUTDOWN:-0}" = 0:0 ] || return 0
 	[ -s /tmp/etc/passwall/var ] || [ -s /tmp/etc/passwall2/var ] || return 0
+	if [ "${AGH_PLUGIN_UPGRADE:-0}" = 1 ]; then
+		# Let the new plugin evaluate the current settings after APK commits.
+		[ -n "$PW_DNS_OLD" ] || return 0
+		(umask 077; set -C; printf '%s\n' "$PW_DNS_OLD" >"$YAML_JOB_RUNTIME_DIR/passwall-retired")
+		return
+	fi
 	# Close inherited procd, integration and RPC locks in a fresh shell.
 	# shellcheck disable=SC2016
 	/usr/bin/setsid /bin/sh -c '
@@ -4734,8 +4788,8 @@ restore_dnsmasq_config() {
 # there is an owned DNS path to withdraw, then check the live service again.
 core_respawn_pending() {
 	local state
-	state="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null |
-		jsonfilter -e '@.adguardhome.instances.adguardhome.running' 2>/dev/null)" || state=""
+	state="$(ubus -t 2 -S call service list '{"name":"aghmanager"}' 2>/dev/null |
+		jsonfilter -e '@.aghmanager.instances.adguardhome.running' 2>/dev/null)" || state=""
 	[ "$state" = false ]
 }
 
@@ -5344,7 +5398,7 @@ disabled_integration_clean() {
 # snapshot alone must never block boot or an independent explicit start.
 apk_preserve_manual_stop() {
 	local snapshot resume key parent rest
-	[ "${APK_SCRIPT:-}:${PKG_UPGRADE:-}:${pkgname:-}" = post-upgrade:1:luci-app-adguardhome ] || return 1
+	[ "${APK_SCRIPT:-}:${PKG_UPGRADE:-}:${pkgname:-}" = post-upgrade:1:luci-app-adguardhome-manager ] || return 1
 	case "${action:-}" in start|install_check) ;; *) return 1 ;; esac
 	snapshot="$NORMALIZER_RUNTIME_DIR/apk-core-before"
 	[ -f "$YAML_JOB_RUNTIME_DIR/removing" ] || return 1
@@ -5367,7 +5421,7 @@ install_check() (
 	if ! open_integration_read_lock -w 30; then
 		failure='unable to acquire the integration lock within 30 seconds'
 	elif ! installation_complete; then
-		failure='incomplete installation; resolve the upgrade error and run apk fix --reinstall luci-app-adguardhome'
+		failure='incomplete installation; resolve the upgrade error and run apk fix --reinstall luci-app-adguardhome-manager'
 	elif ! read_settings; then
 		failure='unable to read valid service settings and runtime paths'
 	elif [ "$service_enabled" != 1 ] || apk_preserve_manual_stop; then
@@ -5468,10 +5522,9 @@ start_official_core() {
 			[ "$config_file" = "$work_dir/AdGuardHome.yaml" ] &&
 			ram_paths_compatible "$config_file" "$work_dir" &&
 			memory_bindings_valid "$work_dir" || return 1
-		/bin/sh /etc/rc.common /usr/share/luci-app-adguardhome/ram-service.sh \
-			start_ram "$config_file"
+		"$OFFICIAL_SERVICE" start_ram "$config_file"
 	else
-		"$OFFICIAL_SERVICE" start >/dev/null 2>&1
+		"$OFFICIAL_SERVICE" start_disk "$config_file"
 	fi
 }
 
@@ -5480,10 +5533,10 @@ official_running() {
 	# interpreter/transport failures distinct from the explicit idle exit.
 	/usr/bin/ucode -e '
 		import { connect } from "ubus";
-		let listing = connect(null, 2)?.call("service", "list", { name: "adguardhome" });
+		let listing = connect(null, 2)?.call("service", "list", { name: "aghmanager" });
 		if (type(listing) != "object") exit(2);
 		if (!length(listing)) exit(3);
-		let service = listing.adguardhome;
+		let service = listing.aghmanager;
 		if (type(service) != "object") exit(2);
 		let instances = ("instances" in service) ? service.instances : {};
 		if (type(instances) != "object") exit(2);
@@ -7106,15 +7159,15 @@ querylog_recover_stopped() (
 	EOF
 	case "$available" in ""|*[!0-9]*) exit 0 ;; esac
 	[ "${1:-}" = emergency ] || [ "$available" -lt "$MEMORY_MIN_TMP_RESERVE_KIB" ] || exit 0
-	listing="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null)" || exit 0
+	listing="$(ubus -t 2 -S call service list '{"name":"aghmanager"}' 2>/dev/null)" || exit 0
 	case "$listing" in
 		'{}'|'{ }') ;;
 		*)
-			instances="$(jsonfilter -s "$listing" -e '@.adguardhome.instances' 2>/dev/null)" || exit 0
+			instances="$(jsonfilter -s "$listing" -e '@.aghmanager.instances' 2>/dev/null)" || exit 0
 			case "$instances" in
 				'{}'|'{ }') ;;
 				*)
-					running="$(jsonfilter -s "$listing" -e '@.adguardhome.instances[*].running' 2>/dev/null)" || exit 0
+					running="$(jsonfilter -s "$listing" -e '@.aghmanager.instances[*].running' 2>/dev/null)" || exit 0
 					[ "$running" = false ] || exit 0
 					;;
 			esac
@@ -7132,19 +7185,19 @@ querylog_check_running() {
 	local listing instance="" flags work runtime="" config="" supervisor command argument pid root
 	local OFFICIAL_SOCKET_PIDS="" record="" QUERYLOG_RUNTIME_DATA mode="${1:-}"
 	QUERYLOG_CHECK_STAGE="procd lookup"
-	listing="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null)" || return 1
+	listing="$(ubus -t 2 -S call service list '{"name":"aghmanager"}' 2>/dev/null)" || return 1
 	QUERYLOG_CHECK_STAGE="procd response"
 	case "$listing" in
-		'{}'|'{ }'|'{"adguardhome":{}}'|'{"adguardhome":{"instances":{}}}') ;;
+		'{}'|'{ }'|'{"aghmanager":{}}'|'{"aghmanager":{"instances":{}}}') ;;
 		*)
 			# jsonfilter also returns 1 for a valid, stopped instance.
 			# Inspect the same snapshot only on a miss, never query twice.
-			if ! instance="$(jsonfilter -e '@.adguardhome.instances[@.running=true].pid' \
-				-e '@.adguardhome.instances[@.running=true].command[*]' 2>/dev/null <<-EOF
+			if ! instance="$(jsonfilter -e '@.aghmanager.instances[@.running=true].pid' \
+				-e '@.aghmanager.instances[@.running=true].command[*]' 2>/dev/null <<-EOF
 				$listing
 				EOF
 			)" || [ -z "$instance" ]; then
-				flags="$(jsonfilter -e '@.adguardhome.instances[*].running' 2>/dev/null <<-EOF
+				flags="$(jsonfilter -e '@.aghmanager.instances[*].running' 2>/dev/null <<-EOF
 					$listing
 					EOF
 				)" || return 1
@@ -7431,7 +7484,7 @@ disable_official_if_linked() {
 	local dir=/etc/rc.d
 	[ -f "$OFFICIAL_SERVICE" ] && [ -x "$OFFICIAL_SERVICE" ] || return 1
 	if [ -d "$dir" ] && [ -r "$dir" ] && [ -x "$dir" ]; then
-		set -- "$dir"/[SK]??adguardhome
+		set -- "$dir"/[SK]??aghmanager
 		[ "$#" -gt 1 ] || [ -e "$1" ] || [ -L "$1" ] || return 0
 	fi
 	"$OFFICIAL_SERVICE" disable >/dev/null 2>&1
@@ -7747,7 +7800,7 @@ settings_update() {
 
 official_unregistered() {
 	local listing
-	listing="$(ubus -t 2 -S call service list '{"name":"adguardhome"}' 2>/dev/null)" &&
+	listing="$(ubus -t 2 -S call service list '{"name":"aghmanager"}' 2>/dev/null)" &&
 		[ "$listing" = '{}' ]
 }
 
@@ -7847,7 +7900,7 @@ orchestrate_core_locked() {
 	fi
 	runtime_fingerprint="$(core_runtime_fingerprint startup)" || runtime_fingerprint=""
 	if ! start_official_core; then
-		log_error "Official AdGuard Home service start command failed"
+		log_error "Managed AdGuard Home service start command failed"
 		clear_recorded_integration_locked >/dev/null 2>&1 || true
 		return 1
 	fi
@@ -8042,25 +8095,35 @@ reconcile() {
 	run_locked reconcile_core_locked
 }
 
+# @include firmware-service
+
 core_package_fingerprint() {
-	local path watch_plugin=0
-	# APK replaces package files by rename, including same-version reinstalls.
-	# ls includes inode/size/mtime without requiring the optional stat applet or
-	# reading the whole core binary. Never interpret this snapshot as shell code.
-	# ponytail: APK rename is the boundary; use a hash if in-place updates are supported.
-	# A bare upgrade may replace only the plugin. Its default_postinst
-	# starts the service even when the coordinator was manually stopped.
-	case "${1:-}" in stopped:*) watch_plugin=1 ;; esac
-	set -- "$CORE_BINARY" "$OFFICIAL_SERVICE"
+	local path firmware=0
+	# The manager replaces the binary by rename. APK only replaces the
+	# plugin files, so its snapshot excludes the independently managed core.
+	case "$#" in
+		0) set -- "$CORE_BINARY" "$OFFICIAL_SERVICE" ;;
+		*) firmware=1; set -- "$OFFICIAL_SERVICE" "${initscript:-/etc/init.d/AdGuardHome}" ;;
+	esac
 	if ! installation_complete; then
 		# Distinguish an old failed installation from a new failure.
 		# Reinstalling the plugin replaces this inode even at equal version.
 		printf 'incomplete\n'
-		watch_plugin=1
 	fi
-	[ "$watch_plugin" = 0 ] || set -- "$@" "${initscript:-/etc/init.d/AdGuardHome}"
 	for path in "$@"; do
 		if [ -e "$path" ] || [ -L "$path" ]; then
+			LC_ALL=C ls -lni "$path" 2>/dev/null || return 1
+		else
+			printf 'missing %s\n' "$path"
+		fi
+	done
+	# A direct or dependency upgrade may have run the firmware package's
+	# postinst, which ignores enabled=0. Check only APK transactions and
+	# keep its identity separate from the manager's manual-stop decision.
+	[ "$firmware" = 1 ] || return 0
+	printf 'firmware='
+	for path in /etc/init.d/adguardhome /usr/bin/AdGuardHome; do
+		if [ -f "$path" ] && [ ! -L "$path" ]; then
 			LC_ALL=C ls -lni "$path" 2>/dev/null || return 1
 		else
 			printf 'missing %s\n' "$path"
@@ -8093,14 +8156,13 @@ apk_reconcile_locked() {
 	fi
 	# Autostart may have been re-enabled without changing the core or its PID.
 	# Correct only rc.d links; this must not restart a healthy core.
-	for link in "${OFFICIAL_RC_DIR:-/etc/rc.d}"/[SK]??adguardhome; do
+	for link in "${OFFICIAL_RC_DIR:-/etc/rc.d}"/[SK]??aghmanager; do
 		[ -e "$link" ] || [ -L "$link" ] || continue
 		"$OFFICIAL_SERVICE" disable >/dev/null 2>&1 || return 1
 		break
 	done
 	if [ "$changed" = stopped ]; then
-		# The official post-upgrade starts its service unconditionally.
-		# A mixed transaction may also have re-created our monitors.
+		# An unconditional post-upgrade start can recreate both monitors.
 		# Restore a manual stop without changing the user's enabled flag.
 		stop_wrapper_locked 0 || return 1
 		if coordinator_present; then
@@ -8151,7 +8213,7 @@ apk_commit() {
 	if [ "$phase" = pre-commit ]; then
 		# This volatile snapshot is replaced on every transaction, including
 		# after interruption. Never hold a lock across an APK transaction.
-		if [ "$operation" = remove ] || [ "$operation" = core ] || [ "$operation" = plugin ]; then
+		if [ "$operation" = remove ] || [ "$operation" = plugin ]; then
 			case "$transaction" in ''|0*|*[!0-9]*) return 1 ;; esac
 			coordinator_present || present=$?
 			[ "$present" -le 1 ] || return 1
@@ -8159,19 +8221,7 @@ apk_commit() {
 				# default_postinst starts the coordinator even for a reinstall.
 				# Keep a deliberate runtime stop distinct from disabling boot.
 				if [ "$present" = 1 ] && installation_complete &&
-				   [ "$(uci -q get adguardhome.config.enabled)" = 1 ]; then
-					official_running || { [ "$?" = 1 ] || return 1; resume="stopped:$transaction"; }
-				fi
-			elif [ "$operation" = core ]; then
-				# The official post-upgrade will start a *disk* writer before
-				# the post-commit hook can inspect the new package. Finish any
-				# RAM generation now, while APK can still abort replacement.
-				if [ -e "$MEMORY_STATE_FILE" ] || [ -L "$MEMORY_STATE_FILE" ] ||
-				   [ -e "$MEMORY_STATE_FILE.retired" ] || [ -L "$MEMORY_STATE_FILE.retired" ]; then
-					prestop=1
-					[ "$present" != 0 ] || resume="restore:$transaction"
-				fi
-				if [ "$present" = 1 ]; then
+				   [ "$(uci -q get aghmanager.config.enabled)" = 1 ]; then
 					official_running || { [ "$?" = 1 ] || return 1; resume="stopped:$transaction"; }
 				fi
 			elif [ "$present" = 0 ]; then
@@ -8208,21 +8258,10 @@ apk_commit() {
 			# rc.common lock before asking the coordinator to stop normally.
 			exec 1000>&-
 			run_bounded 180 5 /etc/init.d/AdGuardHome stop || {
-				if [ "$operation" = remove ]; then
-					log_error "Removal blocked: DNS withdrawal or AdGuard Home stop failed"
-					echo "Removal blocked. Check DNS recovery and RAM write-back before uninstalling AdGuard Home." >&2
-				else
-					log_error "Core update blocked: DNS withdrawal or RAM shutdown failed"
-					echo "Core update blocked. Check DNS recovery and RAM write-back before retrying." >&2
-				fi
+				log_error "Removal blocked: DNS withdrawal or AdGuard Home stop failed"
+				echo "Removal blocked. Check DNS recovery and RAM write-back before uninstalling AdGuard Home." >&2
 				return 1
 			}
-			if [ "$operation" = core ] &&
-			   { [ -e "$MEMORY_STATE_FILE" ] || [ -L "$MEMORY_STATE_FILE" ] ||
-			     [ -e "$MEMORY_STATE_FILE.retired" ] || [ -L "$MEMORY_STATE_FILE.retired" ]; }; then
-				log_error "Core update blocked: RAM state was not retired"
-				return 1
-			fi
 		fi
 		return 0
 	fi
@@ -8234,33 +8273,37 @@ apk_commit() {
 				;;
 		esac
 		current="$(core_package_fingerprint "$resume")" || return 1
-		[ "$previous" = "$current" ] || changed=1
+		case "$previous" in
+			*firmware=*)
+				if [ "${previous##*firmware=}" != "${current##*firmware=}" ]; then
+					disable_firmware_service changed || {
+						log_error "Unable to disable the updated firmware AdGuard Home service"
+						return 1
+					}
+				fi ;;
+		esac
+		[ "${previous%firmware=*}" = "${current%firmware=*}" ] || changed=1
 		if [ "$changed" = 0 ] && [ "$operation" != remove ]; then
 			case "$current" in
 				incomplete*)
 					# Leave the existing gate and services alone. The APK
 					# transaction did not replace either affected package.
-					log_error "Existing AdGuard Home installation is incomplete; run apk fix --reinstall luci-app-adguardhome after resolving the original error"
+					log_error "Existing AdGuard Home installation is incomplete; run apk fix --reinstall luci-app-adguardhome-manager after resolving the original error"
 					rm -f "$snapshot"
 					return
 					;;
 			esac
 		fi
-		# APK can retain a dependency or fail a download after pre-commit.
-		# Restore only the service pre-stopped by this transaction, even
-		# when neither the core binary nor the init script was replaced.
-		if { [ "$operation" = remove ] || [ "$operation" = core ]; } &&
-		   [ "$resume" = "restore:$transaction" ]; then
-			# A bare upgrade may have replaced only this plugin. Pre-commit
-			# verified the old RAM generation was retired. A healthy new one
-			# was already started by postinst and must not be restarted again.
-			if [ "$operation" != core ] || [ "$changed" != 0 ] ||
-			   [ ! -f "$MEMORY_STATE_FILE" ] || ! install_check >/dev/null 2>&1; then
-				changed=1
-			fi
-		elif [ "$resume" = "stopped:$transaction" ] &&
-		     { [ "$operation" = plugin ] || { [ "$operation" = core ] && [ "$changed" = 1 ]; }; }; then
+		# A retained package may need its pre-stopped service back. A
+		# reinstalled plugin already converged via default_postinst; do
+		# not stop a resumed RAM generation for a second checkpoint.
+		if [ "$operation" = remove ] && [ "$resume" = "restore:$transaction" ]; then
+			changed=1
+		elif [ "$operation" = plugin ] && [ "$changed" = 1 ] &&
+		     [ "$resume" = "stopped:$transaction" ]; then
 			changed=stopped
+		elif [ "$changed" = 1 ] && installation_complete; then
+			changed=0
 		fi
 	fi
 	# Also check enabled=0 with no monitor, and first installation where this
@@ -8533,6 +8576,7 @@ monitor() {
 	local interval last_interval="" interval_seconds=0
 	local last_verified="" verified
 	local now=0 next_writeback=0 writeback_rc=0
+	local core_next=180 core_now core_rest
 	# rc.common serializes init commands with fd 1000.  This long-running
 	# procd command enters through rc.common as well, so release the inherited
 	# control lock before looping; otherwise every later start/stop/reload waits
@@ -8541,6 +8585,15 @@ monitor() {
 	trap monitor_terminate TERM INT
 	monitor_timer_open || true
 	while :; do
+		# The worker also checks its persistent last-attempt timestamp so
+		# restarting the monitor does not force an extra network request.
+		if read -r core_now core_rest </proc/uptime && [ "${core_now%%.*}" -ge "$core_next" ]; then
+			core_next=$((${core_now%%.*} + 86400))
+			if [ ! -e /etc/luci-app-adguardhome-core/no-auto ] &&
+			   [ -f /usr/share/luci-app-adguardhome/core-manager.sh ]; then
+				/bin/sh /usr/share/luci-app-adguardhome/core-manager.sh scheduled </dev/null >/dev/null 2>&1 &
+			fi
+		fi
 		[ "$MONITOR_TIMER_READY" != 1 ] || monitor_writer_hint
 		interval="$(run_locked monitor_interval_locked)" || {
 			if [ "$?" = 75 ]; then
@@ -8609,8 +8662,15 @@ monitor() {
 }
 
 isrunning() {
-	if official_running; then echo "running"; return 0; fi
-	if [ ! -x /usr/bin/AdGuardHome ]; then echo "no bin"; return 2; fi
+	if official_running; then echo "running"; return 0;
+	elif [ "$?" != 1 ]; then echo "unknown"; return 3; fi
+	# A registered instance in respawn backoff, or a surviving process
+	# under the service account, can still write during a binary switch.
+	if [ "${AGH_CORE_TRANSACTION:-0}" = 1 ]; then
+		official_unregistered && ! adguard_uid_process_exists && official_unregistered ||
+			{ echo "unknown"; return 3; }
+	fi
+	if [ ! -x /usr/libexec/agh-manager/AdGuardHome ]; then echo "no bin"; return 2; fi
 	echo "not run"
 	return 1
 }
@@ -8670,8 +8730,7 @@ start_service() {
 		log_error "Unsafe YAML job runtime; refusing to start the coordinator"
 		exit 1
 	fi
-	# Keep the official script untouched; only the coordinator owns boot and
-	# shutdown ordering. Package post-install can still call official start.
+	# The worker is outside init.d. Clear any stale independent boot links.
 	if ! "$OFFICIAL_SERVICE" disable >/dev/null 2>&1; then
 		log_error "Unable to disable independent AdGuard Home autostart"
 		exit 1
@@ -8774,6 +8833,20 @@ stop_wrapper_locked() {
 		[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_recover_stopped emergency ||
 			log_error "Unable to check RAM query log space after core shutdown"
 		[ ! -f "${MEMORY_STATE_FILE:-}" ] || querylog_tmp_ready pair || return 1
+		if [ "${AGH_PLUGIN_UPGRADE:-0}" = 1 ] && [ "$MEMORY_STOP_COMMITTED" = 0 ] &&
+		   [ "$service_enabled" = 1 ] && [ "$memory_requested" = 1 ] &&
+		   [ "$MEMORY_BACKING_WORK_DIR" = "$persistent_work_dir" ]; then
+			# The new package will independently authenticate this stopped
+			# generation before resuming it. Never accept a zero exit alone.
+			root_private_directory "$YAML_JOB_RUNTIME_DIR" &&
+				root_private_file "$YAML_JOB_RUNTIME_DIR/removing" 0 &&
+				official_stopped && ! adguard_uid_process_exists &&
+				memory_copy_stopped_data_locked &&
+				memory_bindings_valid "$MEMORY_BACKING_WORK_DIR" &&
+				official_stopped && ! adguard_uid_process_exists &&
+				(umask 077; set -C; cat "$MEMORY_STATE_FILE" >"$YAML_JOB_RUNTIME_DIR/ram-checkpoint")
+			return
+		fi
 		if [ "${2:-}" = restart ] && [ "$MEMORY_STOP_COMMITTED" = 0 ] &&
 		   [ "$service_enabled" = 1 ] && [ "$memory_requested" = 1 ] &&
 		   [ "$MEMORY_BACKING_WORK_DIR" = "$persistent_work_dir" ]; then

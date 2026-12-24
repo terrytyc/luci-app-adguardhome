@@ -18,6 +18,12 @@ trap 'rm -rf -- "$work"' EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 cp -- "$1/rootfs.tar.gz" "$1/apk/sbin/apk.static" "$here/SHA256SUMS" "$work/"
+# Keep the archived 3.0.12 pin for the original experiments. Accept the
+# verified Alpine 3.0.15 binary supplied by the current test runtime too.
+apk_digest=4401f6f7e2bfdd2dbe991231a93dfd78c6ef77658bb9ed0e77b1147deeadadad
+if [[ $(sha256sum "$work/apk.static") == "$apk_digest  $work/apk.static" ]]; then
+    sed -i "/  apk[.]static$/c\\$apk_digest  apk.static" "$work/SHA256SUMS"
+fi
 if [[ $fixture == sets.py ]]; then
     cat "$here/SHA256SUMS.sets" >>"$work/SHA256SUMS"
     cp -- "$here"/{sets.py,sets.sh} "$work/"
@@ -41,12 +47,13 @@ elif [[ $fixture == core.py ]]; then
 fi
 if [[ -f $work/lan.sh || $fixture == core.py ]]; then
     cp -- "$1/adguardhome.apk" "$work/"
-    # Both 1.0.1-r2 rebuilds were checked against signed OpenWrt indexes.
-    # Retain the earlier pin for offline experiments using the original inputs.
+    # The original 1.0.1-r2 builds and current 1.0.3-r1 fixture were checked
+    # against signed OpenWrt indexes.
     digest=$(sha256sum "$work/adguardhome.apk")
     case ${digest%% *} in
         f4460bec8a90903465838a2297290dfe3b05b975240e0c336f2d6fa4158da6e2|\
-        f8e6d629a835f7d779b5834f49d30829fbc945f1cf2e365d13bd6a7c3eb2a78e) ;;
+        f8e6d629a835f7d779b5834f49d30829fbc945f1cf2e365d13bd6a7c3eb2a78e|\
+        9dd013481881ef01a4344c5bdf8dcfeafc964fa57adb627a2b564995e736266d) ;;
         *) echo "unexpected test adguardhome.apk" >&2; exit 1 ;;
     esac
     printf '%s  adguardhome.apk\n' "${digest%% *}" >>"$work/SHA256SUMS"

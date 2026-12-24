@@ -56,8 +56,8 @@ for expanded in "${temp_dir}/init.expanded" "${temp_dir}/defaults.expanded"; do
 		exit 1
 	fi
 done
-[ "$(grep -Fc '$(AdGuardHome/RunBounded)' "$makefile")" = 3 ] || {
-	printf 'preinst, its legacy stop adapter and prerm must embed the shared helper\n' >&2
+[ "$(grep -Fc '$(AdGuardHome/RunBounded)' "$makefile")" = 2 ] || {
+	printf 'preinst and prerm must embed the shared helper\n' >&2
 	exit 1
 }
 grep -Fq 'include $(ADGUARDHOME_SOURCE_DIR)scripts/run-bounded.mk' "$makefile"

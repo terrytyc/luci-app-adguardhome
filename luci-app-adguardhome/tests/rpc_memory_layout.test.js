@@ -62,7 +62,7 @@ const CUSTOM_WORK_DIR = '/mnt/storage/AdGuardHome';
 const CUSTOM_CONFIG = `${CUSTOM_WORK_DIR}/AdGuardHome.yaml`;
 const MEMORY_RUNTIME_DIR = '/tmp/luci-app-adguardhome-memory';
 const MEMORY_WORK_DIR = `${MEMORY_RUNTIME_DIR}/work`;
-const CORE_BINARY = '/usr/bin/AdGuardHome';
+const CORE_BINARY = '/usr/libexec/agh-manager/AdGuardHome';
 const STATE_PATH = `${MEMORY_RUNTIME_DIR}/state`;
 const BACKING_DEVICE = 2049;
 const BACKING_INODE = 42;
@@ -163,13 +163,13 @@ function metadata(pathname) {
 function uciCursor() {
 	fixture.cursorReads++;
 	return {
-		load: name => name === '/etc/config/adguardhome',
+		load: name => name === '/etc/config/aghmanager',
 		get(config, section, option) {
 			const key = `${config}.${section}.${option}`;
 			return {
-				'adguardhome.config.work_dir': fixture.workDir,
-				'adguardhome.config.config_file': fixture.configFile,
-				'adguardhome.luci.run_from_memory': fixture.requested,
+				'aghmanager.config.work_dir': fixture.workDir,
+				'aghmanager.config.config_file': fixture.configFile,
+				'aghmanager.luci.run_from_memory': fixture.requested,
 			}[key];
 		},
 		unload() {},
@@ -222,7 +222,7 @@ const sandbox = {
 	connect() {
 		return {
 			call: () => ({
-				adguardhome: {
+				aghmanager: {
 					instances: {
 						adguardhome: { running: fixture.serviceRunning, command: fixture.command },
 					},
@@ -252,10 +252,10 @@ assert.doesNotMatch(source, /^const MEMORY_CONFIG_PATH\b/m,
 	'the RPC must not define an active YAML path in RAM');
 assert.doesNotMatch(source, /^const LEGACY_MEMORY_CONFIG_PATH\b/m,
 	'the RPC must not retain an obsolete RAM YAML path');
-assert.match(source, /^const CONFIG_NAME = 'adguardhome';$/m,
-	'the RPC must read the single lowercase UCI package');
+assert.match(source, /^const CONFIG_NAME = 'aghmanager';$/m,
+	'the RPC must read the manager UCI package');
 assert.match(source, /^const CONFIG_SECTION = 'config';$/m,
-	'the RPC must read official core settings from config');
+	'the RPC must read managed core settings from config');
 assert.match(source, /^const LUCI_SECTION = 'luci';$/m,
 	'the RPC must read plugin settings from luci');
 assert.doesNotMatch(source, /'AdGuardHome'\s*,\s*'AdGuardHome'/,

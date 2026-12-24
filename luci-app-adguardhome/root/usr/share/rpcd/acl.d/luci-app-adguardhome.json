@@ -3,12 +3,12 @@
 		"description": "Grant permissions for the AdGuard Home LuCI app",
 		"read": {
 			"ubus": {
-				"luci.adguardhome": [ "get_overview", "get_version", "get_settings", "get_log" ]
+				"luci.adguardhome": [ "get_overview", "get_version", "get_settings", "get_log", "get_core_state" ]
 			}
 		},
 		"write": {
 			"ubus": {
-				"luci.adguardhome": [ "get_yaml", "set_yaml", "reset_yaml", "get_credentials", "set_credentials", "get_yaml_update", "set_settings", "get_settings_update", "memory_writeback", "get_memory_writeback" ]
+				"luci.adguardhome": [ "get_yaml", "set_yaml", "reset_yaml", "get_credentials", "set_credentials", "get_yaml_update", "set_settings", "get_settings_update", "memory_writeback", "get_memory_writeback", "core_action" ]
 			}
 		}
 	}

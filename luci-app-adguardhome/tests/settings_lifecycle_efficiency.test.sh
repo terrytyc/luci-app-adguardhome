@@ -22,7 +22,7 @@ printf 'key\n' >"$work_dir/key"
 printf 'tls:\n  enabled: true\n  certificate_path: %s/certificate\n  private_key_path: %s/key\n' \
 	"$work_dir" "$work_dir" >"$config_file"
 OFFICIAL_INPUT='config adguardhome config; gc=100'
-uci() { [ "$*" = '-q show adguardhome.config' ]; printf '%s\n' "$OFFICIAL_INPUT"; }
+uci() { [ "$*" = '-q show aghmanager.config' ]; printf '%s\n' "$OFFICIAL_INPUT"; }
 official_pid() { printf '%s\n' "$$"; }
 snapshot_config_file() {
 	cp "$1" "$2"
@@ -93,28 +93,28 @@ uci() {
 			count delta
 			if [ "$PENDING_AT_CHECK" -gt 0 ] &&
 			   [ "$(call_count delta)" -ge "$PENDING_AT_CHECK" ]; then
-				printf "adguardhome.config.enabled='1'\n"
+				printf "aghmanager.config.enabled='1'\n"
 			fi
 			return 0 ;;
 		-q:get) count raw-get ;;
 		*) return 1 ;;
 	esac
 	case "$3" in
-		adguardhome.config.enabled) printf '%s\n' "$RAW_ENABLED" ;;
-		adguardhome.config.config_file) printf '%s\n' "$RAW_CONFIG" ;;
-		adguardhome.config.work_dir) printf '%s\n' "$STORED_WORK" ;;
-		adguardhome.config.verbose) printf '%s\n' "$STORED_VERBOSE" ;;
-		adguardhome.luci.redirect) printf '%s\n' "$STORED_MODE" ;;
-		adguardhome.luci.run_from_memory) printf '%s\n' "$RAW_MEMORY" ;;
-		adguardhome.luci.memory_writeback_interval) printf '%s\n' "$RAW_INTERVAL" ;;
+		aghmanager.config.enabled) printf '%s\n' "$RAW_ENABLED" ;;
+		aghmanager.config.config_file) printf '%s\n' "$RAW_CONFIG" ;;
+		aghmanager.config.work_dir) printf '%s\n' "$STORED_WORK" ;;
+		aghmanager.config.verbose) printf '%s\n' "$STORED_VERBOSE" ;;
+		aghmanager.luci.redirect) printf '%s\n' "$STORED_MODE" ;;
+		aghmanager.luci.run_from_memory) printf '%s\n' "$RAW_MEMORY" ;;
+		aghmanager.luci.memory_writeback_interval) printf '%s\n' "$RAW_INTERVAL" ;;
 		*) return 1 ;;
 	esac
 }
-config_load() { CONFIG_luci_passwall_sync="$STORED_SYNC"; [ "$1" = adguardhome ] && count config-load; }
+config_load() { CONFIG_luci_passwall_sync="$STORED_SYNC"; [ "$1" = aghmanager ] && count config-load; }
 validate_loaded_merged_sections() { return 0; }
 config_get() {
 	[ "$1" = current ] || return 1
-	current="$(uci -q get "adguardhome.$2.$3")"
+	current="$(uci -q get "aghmanager.$2.$3")"
 }
 load_settings() {
 	count "load:${1:-full}"
@@ -497,8 +497,8 @@ for edit in committed snapshot-error pending; do (
 	revision="$(settings_values_revision 1 /persistent 0 dnsmasq-upstream 1 60)"
 	settings_update_locked 1 /persistent 0 dnsmasq-upstream 1 60 "$revision"
 	[ "$(cat "$events")" = monitor ]
-	ln -s "$OFFICIAL_SERVICE" "$test_tmp/rc.d/S99adguardhome"
-	ln -s "$OFFICIAL_SERVICE" "$test_tmp/rc.d/K01adguardhome"
+	ln -s "$OFFICIAL_SERVICE" "$test_tmp/rc.d/S99aghmanager"
+	ln -s "$OFFICIAL_SERVICE" "$test_tmp/rc.d/K01aghmanager"
 	settings_update_locked 1 /persistent 0 dnsmasq-upstream 1 60 "$revision"
 	[ "$(cat "$events")" = "$(printf 'monitor\ndisable\nmonitor')" ]
 )

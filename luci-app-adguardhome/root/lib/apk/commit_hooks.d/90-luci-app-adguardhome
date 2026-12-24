@@ -7,8 +7,6 @@ case "$1" in pre-commit|post-commit) ;; *) exit 0 ;; esac
 
 # APK passes the phase, not the solver's package list. Recognize the direct
 # parent's operation and package operands, not substrings in paths or options.
-# The official package starts its lowercase service from persistent UCI during
-# post-upgrade. A RAM writer must finish *before* that script can run.
 apk_operation() {
 	local arg command="" skip=0 operands=0 operation="" options=1 depends=0 plugin=0
 	APK_OPERATION=""
@@ -35,20 +33,17 @@ apk_operation() {
 		fi
 		operands=1
 		case "$command:$arg" in
-			del:luci-app-adguardhome|del:luci-app-adguardhome@*) operation=remove ;;
+			del:luci-app-adguardhome-manager|del:luci-app-adguardhome-manager@*) operation=remove ;;
 			del:*) ;;
-			*:luci-app-adguardhome|*:luci-app-adguardhome[@=~\<\>]*|*:luci-app-adguardhome.apk|*:*/luci-app-adguardhome.apk|*:luci-app-adguardhome-[0-9]*.apk|*:*/luci-app-adguardhome-[0-9]*.apk)
+			*:luci-app-adguardhome-manager|*:luci-app-adguardhome-manager[@=~\<\>]*|*:luci-app-adguardhome-manager.apk|*:*/luci-app-adguardhome-manager.apk|*:luci-app-adguardhome-manager-[0-9]*.apk|*:*/luci-app-adguardhome-manager-[0-9]*.apk)
 				plugin=1
 				[ -n "$operation" ] || operation=plugin ;;
-			fix:luci-i18n-adguardhome-*) plugin=1 ;;
-			*:adguardhome|*:adguardhome[@=~\<\>]*|*:adguardhome.apk|*:*/adguardhome.apk|*:adguardhome-[0-9]*.apk|*:*/adguardhome-[0-9]*.apk)
-				operation=core ;;
+			fix:luci-i18n-adguardhome-manager-*) plugin=1 ;;
 		esac
 	done <"/proc/$PPID/cmdline"
-	# An unqualified upgrade or repair may replace the core. Named upgrades
-	# of the LuCI packages alone use the normal RAM checkpoint handoff.
-	case "$command:$operands" in upgrade:0|fix:0) operation=core ;; esac
-	[ "$depends:$plugin" != 1:1 ] || operation=core
+	# An unqualified upgrade or dependency repair may replace the plugin.
+	case "$command:$operands" in upgrade:0|fix:0) operation=plugin ;; esac
+	[ "$depends:$plugin" != 1:1 ] || operation=plugin
 	[ -n "$operation" ] || return 1
 	APK_OPERATION="$operation"
 }

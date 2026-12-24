@@ -32,7 +32,7 @@ printf 'root:x:0:\n' > "$root/etc/group"
 cp "$repo/luci-app-adguardhome/root/usr/share/rpcd/ucode/luci.adguardhome" "$root/tmp/rpc.uc"
 cp "$repo/scripts/tests/rpc-lifecycle.uc" "$root/tmp/probe.uc"
 cp "$repo/luci-app-adguardhome/root/usr/share/luci-app-adguardhome/default.yaml" "$root/mnt/adguardhome/AdGuardHome.yaml"
-cat > "$root/etc/config/adguardhome" <<'UCI'
+cat > "$root/etc/config/aghmanager" <<'UCI'
 config adguardhome 'config'
 	option enabled '0'
 	option work_dir '/mnt/adguardhome'

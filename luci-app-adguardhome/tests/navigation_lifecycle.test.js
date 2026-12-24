@@ -1716,7 +1716,7 @@ async function main() {
 	assert.equal(successfulSettings.visibleValues.get('luci.memory_writeback_interval'), '77',
 		'dependent fields must redraw from the authoritative option cache');
 
-	for (const name of [ 'overview', 'yaml', 'log' ]) {
+	for (const name of [ 'overview', 'yaml', 'log', 'core' ]) {
 		const source = fs.readFileSync(path.join(
 			packageRoot,
 			`htdocs/luci-static/resources/view/adguardhome/${name}.js`
@@ -1733,7 +1733,8 @@ async function main() {
 			`${name} must guard asynchronous DOM updates`);
 		assert.match(source, /operation\.abandonInactiveLoad\(/,
 			`${name} must prevent an obsolete load continuation from rendering`);
-		if (name === 'log')
+		// Log and core status use inline feedback, without an apply modal.
+		if (name === 'log' || name === 'core')
 			continue;
 		assert.match(source, /const operationTicket = operation\.start\(\)/,
 			`${name} must retain the operation ticket for its long request`);

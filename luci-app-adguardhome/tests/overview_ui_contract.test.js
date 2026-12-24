@@ -24,11 +24,12 @@ const operation = fs.readFileSync(path.join(packageRoot,
 	'htdocs/luci-static/resources/adguardhome/operation.js'), 'utf8');
 assert.ok(operation.includes(`L.resource('adguardhome/style.css') + '?v=${cssVersion}'`),
 	`update the shared stylesheet URL when the CSS changes (expected ?v=${cssVersion})`);
-for (const page of [ 'overview', 'yaml', 'log' ])
+for (const page of [ 'overview', 'yaml', 'log', 'core' ])
 	assert.match(fs.readFileSync(path.join(path.dirname(overviewPath), page + '.js'), 'utf8'),
 		/href:\s*operation\.stylesheet\(\)/);
 
 const credentialFieldSource = extractFunction('credentialField');
+assert.doesNotMatch(source, /official adguardhome package/);
 const sandbox = {
 	_: value => value,
 	E(tag, attrs, children) {
@@ -51,6 +52,11 @@ for (const directory of [ '/dns', '/opt/mydns', '/srv/nested/dns', '/tmp/disk/dn
 		'the browser must leave filesystem validation to the router');
 for (const directory of [ '/', '/etc', '/etc/../dns', 'dns', '/dns/' ])
 	assert.notEqual(sandbox.validateWorkDir(null, directory), true);
+for (const base of [ '/etc', '/tmp/run', '/var/run' ]) {
+	const state = base + '/luci-app-adguardhome-core';
+	assert.notEqual(sandbox.validateWorkDir(null, state), true);
+	assert.notEqual(sandbox.validateWorkDir(null, state + '/previous', true), true);
+}
 for (const directory of [ '/usr/bin/agh', '/etc/config/dns', '/root/.luci-app-adguardhome/state' ]) {
 	assert.notEqual(sandbox.validateWorkDir(null, directory), true);
 	assert.equal(sandbox.validateWorkDir(null, directory, true), true,

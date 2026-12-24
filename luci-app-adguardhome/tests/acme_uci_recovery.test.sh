@@ -31,12 +31,12 @@ config_file="$fixture/AdGuardHome.yaml"
 : >"$config_file"
 work_dir="$fixture"
 redirect_mode=none
-load_settings() { service_enabled=1; uci_guard_no_delta adguardhome; }
+load_settings() { service_enabled=1; uci_guard_no_delta aghmanager; }
 validate_work_dir_mount_dependency() { :; }
 load_active_tls_access() { TLS_USES_ACME=1 TLS_FINGERPRINT="$material"; }
 check_core_config() { :; }
 sync_tls_access() {
-	uci -q set "$key=${concurrent:-$material}" && uci -q commit adguardhome || return 1
+	uci -q set "$key=${concurrent:-$material}" && uci -q commit aghmanager || return 1
 	[ "$fault" != snapshot ]
 }
 official_running() { return 1; }
@@ -47,16 +47,16 @@ start_official_core() { starts=$((starts + 1)); }
 load_runtime_dns_port() { dns_port=53335; }
 wait_for_core_ready() {
 	[ "$fault" = pending ] || return 0
-	uci set adguardhome.luci.redirect=redirect
-	cp "$UCI_CONFIG_DIRECTORY/adguardhome" "$fixture/before"
-	cp "$UCI_DELTA_DIRECTORY/adguardhome" "$fixture/pending"
+	uci set aghmanager.luci.redirect=redirect
+	cp "$UCI_CONFIG_DIRECTORY/aghmanager" "$fixture/before"
+	cp "$UCI_DELTA_DIRECTORY/aghmanager" "$fixture/pending"
 	return 1
 }
 apply_integration_locked() { :; }
 record_ready_core_runtime() { :; }
 
-key=adguardhome.luci.managed_tls_fingerprint
-printf "config luci 'luci'\n option redirect 'none'\n option managed_tls_fingerprint 'old'\n" >"$UCI_CONFIG_DIRECTORY/adguardhome"
+key=aghmanager.luci.managed_tls_fingerprint
+printf "config luci 'luci'\n option redirect 'none'\n option managed_tls_fingerprint 'old'\n" >"$UCI_CONFIG_DIRECTORY/aghmanager"
 starts=0 material=new registry='{"AdGuardHome":false}'
 fault=none
 if tls_refresh_locked; then exit 1; fi
@@ -72,10 +72,10 @@ if tls_refresh_locked; then exit 1; fi
 fault=pending
 if tls_refresh_locked; then exit 1; fi
 [ "$starts" = 1 ]
-cmp "$fixture/before" "$UCI_CONFIG_DIRECTORY/adguardhome"
-cmp "$fixture/pending" "$UCI_DELTA_DIRECTORY/adguardhome"
+cmp "$fixture/before" "$UCI_CONFIG_DIRECTORY/aghmanager"
+cmp "$fixture/pending" "$UCI_DELTA_DIRECTORY/aghmanager"
 [ "$(cat "$NORMALIZER_RUNTIME_DIR/acme-retry")" = new ]
-uci revert adguardhome
+uci revert aghmanager
 fault=none registry='{}'
 tls_refresh_locked
 [ "$starts" = 1 ]
@@ -98,5 +98,5 @@ restore_tls_fingerprint old new
 [ "$(uci get "$key")" = other ]
 restore_tls_fingerprint '' other
 if uci -q get "$key"; then exit 1; fi
-[ -z "$(uci changes adguardhome)" ]
+[ -z "$(uci changes aghmanager)" ]
 printf 'ok - ACME recovery preserves pending edits and retries only under an active coordinator\n'

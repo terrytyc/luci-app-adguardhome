@@ -353,7 +353,8 @@ function validateWorkDir(_sectionId, value, saved = false) {
 	if (segments.includes('.') || segments.includes('..'))
 		return _('Path must not contain "." or ".." components.');
 
-	if (/^\/(bin|boot|dev|etc|lib|lib64|mnt|overlay|proc|rom|root|run|sbin|sys|tmp|usr|var)$/.test(value))
+	if (/^\/(bin|boot|dev|etc|lib|lib64|mnt|overlay|proc|rom|root|run|sbin|sys|tmp|usr|var)$/.test(value) ||
+	    /^\/(etc|tmp\/run|var\/run)\/luci-app-adguardhome-core(\/|$)/.test(value))
 		return _('Choose a dedicated working directory, not a system directory.');
 
 	if (saved !== true && /^\/(?:bin|boot|dev|lib|lib64|overlay|proc|rom|sbin|sys|usr|etc\/(?:config|init\.d|rc\.d|uci-defaults|ssl|acme|apk|hotplug\.d)|root\/\.luci-app-adguardhome)(?:\/|$)/.test(value))
@@ -515,7 +516,7 @@ return view.extend({
 		const map = new form.JSONMap(
 			settings ? settingsMapData(settings) : { _status: {} },
 			_('AdGuard Home'),
-			_('The core is provided and updated by the official adguardhome package. Default web login: admin / admin.'),
+			_('Use Core Management to install or update AdGuard Home. The default web username and password are both admin.'),
 		);
 		// JSONMap deliberately skips the UCI ACL probe performed by form.Map.
 		// Derive its read-only state from the menu ACL so read-only sessions do

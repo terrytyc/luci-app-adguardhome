@@ -24,17 +24,11 @@ check_selection() {
 	'
 	[[ $(<"$temporary/output") == "$expected" ]] || die "release selection: $requested"
 }
-check_selection v3.0.0-r1 $'v3.0.0-r2\nv3.0.0-r1' ''
-check_selection v3.0.0-r2 $'v3.0.0-r2\nv3.0.0-r1' 'current=v3.0.0-r2'
-check_selection '' $'v3.0.0-r2\nv3.0.0-r1' 'current=v3.0.0-r2'
-check_selection '' v3.0.0-r1 'current=v3.0.0-r1'
-check_selection v3.0.0-r10 $'v3.0.0-r9\nv3.0.0-r2\nv3.0.0-r10' 'current=v3.0.0-r10'
-check_selection '' $'v3.0.0-r9\nv3.0.0-r10\nv3.1.0-r1' 'current=v3.1.0-r1'
-check_selection v3.0.0-r9 $'v3.0.0-r9\nv3.0.0-r10' ''
-check_selection '' $'v3.5.0-r1\nv3.5.1' 'current=v3.5.1'
-check_selection v3.5.10 $'v3.5.9\nv3.5.10\nv3.5.10-r1\nv3.6.0-rc1' 'current=v3.5.10'
-check_selection '' $'v3.5.10\nv3.6.0' 'current=v3.6.0'
-check_selection v3.9.9 $'v3.9.9\nv4.0.0' ''
+check_selection '' $'v3.0.0-r2\nv3.9.0' ''
+check_selection v3.9.0 $'v3.9.0\nv4.0.0' ''
+check_selection v4.0.9 $'v4.0.9\nv4.0.10' ''
+check_selection v4.0.10 $'v4.0.9\nv4.0.10\nv4.0.10-r1\nv4.1.0-rc1' 'current=v4.0.10'
+check_selection '' $'v4.0.10\nv4.1.0' 'current=v4.1.0'
 check_selection v4.0.0 $'v3.10.0\nv4.0.0\nv4.0.1-r1\nv5.0\nv05.0.0' 'current=v4.0.0'
 check_selection '' $'v9.0.0\nv10.0.0' 'current=v10.0.0'
 [[ $(grep -Fc "if: steps.releases.outputs.current != ''" "$workflow") == 7 ]] || die 'build steps must skip old releases'
@@ -119,7 +113,7 @@ for outcome in success failure pending empty commit-error runs-error invalid-com
 	partial-rerun; do
 	gate_rc=0
 	: >"$temporary/gate-output"
-	OUTCOME=$outcome GATE="$gate" CURRENT_TAG=v3.0.0-r2 \
+	OUTCOME=$outcome GATE="$gate" CURRENT_TAG=v4.0.0 \
 		GITHUB_REPOSITORY=test/project GITHUB_OUTPUT="$temporary/gate-output" bash -c '
 		gh() {
 			[[ $1 == api ]] || return 9
@@ -137,7 +131,7 @@ for outcome in success failure pending empty commit-error runs-error invalid-com
 				return
 			fi
 			case "$2" in
-				repos/test/project/commits/v3.0.0-r2)
+				repos/test/project/commits/v4.0.0)
 					[[ $OUTCOME != commit-error ]] || return 7
 					[[ $OUTCOME != empty-commit ]] || return 0
 					if [[ $OUTCOME == invalid-commit ]]; then printf "not-a-sha\n"
@@ -182,17 +176,17 @@ mkdir -p "$fixture/scripts" "$package_dir/root" "$bin" \
 	"$sdk/feeds/base/feeds/local" "$sdk/staging_dir/host/bin"
 ln -s feeds/base "$sdk/package"
 cp "$repo/scripts/build-apk.sh" "$repo/scripts/verify-apk.sh" "$fixture/scripts/"
-printf 'PKG_VERSION:=3.0.0\nPKG_RELEASE:=1\n' >"$package_dir/Makefile"
+printf 'PKG_NAME:=luci-app-adguardhome-manager\nPKG_VERSION:=4.0.0\nPKG_RELEASE:=\n' >"$package_dir/Makefile"
 printf 'committed\n' >"$package_dir/root/marker"
 git -C "$fixture" init -q
 git -C "$fixture" config user.name Test
 git -C "$fixture" config user.email test@example.invalid
 git -C "$fixture" add .
-git -C "$fixture" commit -qm r1
-git -C "$fixture" tag v3.0.0-r1
-printf 'PKG_VERSION:=3.5.1\nPKG_RELEASE:=\n' >"$package_dir/Makefile"
-git -C "$fixture" commit -qam 3.5.1
-printf 'PKG_VERSION:=99.0.0\nPKG_RELEASE:=9\n' >"$package_dir/Makefile"
+git -C "$fixture" commit -qm 4.0.0
+git -C "$fixture" tag v4.0.0
+printf 'PKG_NAME:=luci-app-adguardhome-manager\nPKG_VERSION:=4.0.1\nPKG_RELEASE:=\n' >"$package_dir/Makefile"
+git -C "$fixture" commit -qam 4.0.1
+printf 'PKG_NAME:=uncommitted\nPKG_VERSION:=99.0.0\nPKG_RELEASE:=9\n' >"$package_dir/Makefile"
 printf 'uncommitted\n' >"$package_dir/root/marker"
 printf 'must not ship\n' >"$package_dir/root/untracked"
 printf 'CONFIG_TARGET_ARCH_PACKAGES="x86_64"\n' >"$sdk/.config"
@@ -217,15 +211,15 @@ out=$sdk/bin/packages/x86_64/local
 mkdir -p "$out"
 origin=$(readlink -f "$pkg")
 origin=${origin#"$sdk/"}
-for name in luci-app-adguardhome luci-i18n-adguardhome-zh-cn; do
+for name in luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn; do
 	{
 		printf 'info:\n  name: %s\n  version: %s\n  arch: noarch\n  origin: %s\n  depends:\n' "$name" "$version" "$origin"
-		if [[ $name == luci-app-adguardhome ]]; then
-			printf '    - adguardhome>=0.107.76-r1\n    - dnsmasq\n    - firewall4\n    - rsync\n'
-			printf '  replaces: # 1 items\n    - luci-app-AdGuardHome\n'
+		if [[ $name == luci-app-adguardhome-manager ]]; then
+			printf "    - '!luci-app-adguardhome'\n"
+			printf '    - %s\n' dnsmasq firewall4 rsync curl ca-bundle gpgv2
 			hooks='pre-install post-install pre-deinstall post-deinstall pre-upgrade post-upgrade'
 		else
-			printf '    - luci-app-adguardhome\n'
+			printf '    - luci-app-adguardhome-manager\n'
 			hooks='pre-install pre-upgrade'
 		fi
 		printf 'scripts:\n'
@@ -234,7 +228,7 @@ for name in luci-app-adguardhome luci-i18n-adguardhome-zh-cn; do
 			case "$hook" in
 				pre-install|pre-upgrade)
 					printf '    pending_uci_changes="$(uci -q changes 2>/dev/null)"\n'
-					[[ $name != luci-app-adguardhome ]] || printf '    run_bounded 180 5 /etc/init.d/AdGuardHome stop\n' ;;
+					[[ $name != luci-app-adguardhome-manager ]] || printf '    run_bounded 180 5 env AGH_PLUGIN_UPGRADE=1 /etc/init.d/AdGuardHome stop\n' ;;
 				post-install|post-upgrade)
 					printf '    default_postinst\n    # AdGuard Home initialization failed; installed files were kept for repair.\n    /etc/init.d/rpcd reload\n' ;;
 				pre-deinstall)
@@ -248,12 +242,16 @@ for name in luci-app-adguardhome luci-i18n-adguardhome-zh-cn; do
 			esac
 		done
 		printf '# data block\n# payload-version: %s\n' "$version"
+		printf '# payload-conffile: /etc/config/aghmanager\n'
 		printf '# payload-conffile: /etc/AdGuardHome/AdGuardHome.yaml\n# payload-conffile: /root/.luci-app-adguardhome/\n'
+		printf '# runtime: %s\n' aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc
+		printf '# config: %s\n' etc/config/aghmanager etc/capabilities/aghmanager.json
+		printf '# view: adguardhome/core_%s\n' "${version//./_}"
 		printf '# payload-yaml-gutter: valid\n'
 		printf '# payload-layout: responsive\n'
 	} >"$out/$name-$version.apk"
 done
-[[ -z ${BAD_CORE_DEPENDENCY:-} ]] || sed -i 's/adguardhome>=0.107.76-r1/adguardhome/' "$out/luci-app-adguardhome-$version.apk"
+[[ -z ${BAD_CORE_DEPENDENCY:-} ]] || sed -i '/^    - rsync$/a\    - adguardhome' "$out/luci-app-adguardhome-manager-$version.apk"
 SH
 cat >"$sdk/staging_dir/host/bin/apk" <<'SH'
 #!/bin/sh
@@ -266,12 +264,24 @@ case "$1" in
 	extract)
 		[ "$2" = --allow-untrusted ] && [ "$3" = --destination ] && [ -d "$4" ]
 		case "$5" in
-			*/luci-app-adguardhome-*)
+			*/luci-app-adguardhome-manager-*)
 				mkdir -p "$4/lib/apk/packages" "$4/usr/share/luci-app-adguardhome"
 				if grep -q '^# payload-conffile: ' "$5"; then
-					sed -n 's/^# payload-conffile: //p' "$5" >"$4/lib/apk/packages/luci-app-adguardhome.conffiles"
+					sed -n 's/^# payload-conffile: //p' "$5" >"$4/lib/apk/packages/luci-app-adguardhome-manager.conffiles"
 				fi
 				sed -n 's/^# payload-version: //p' "$5" >"$4/usr/share/luci-app-adguardhome/version"
+				for name in $(sed -n 's/^# runtime: //p' "$5"); do
+					printf '%s\n' "$name" >"$4/usr/share/luci-app-adguardhome/$name"
+					[ "$name" != aghmanager ] || chmod +x "$4/usr/share/luci-app-adguardhome/$name"
+				done
+				for file in $(sed -n 's/^# config: //p' "$5"); do
+					mkdir -p "$4/$(dirname "$file")"
+					printf 'configuration\n' >"$4/$file"
+				done
+				mkdir -p "$4/www/luci-static/resources/view/adguardhome" "$4/usr/share/luci/menu.d"
+				view=$(sed -n 's/^# view: //p' "$5")
+				printf '"%s"\n' "$view" >"$4/usr/share/luci/menu.d/luci-app-adguardhome.json"
+				printf 'view\n' >"$4/www/luci-static/resources/view/$view.js"
 				mkdir -p "$4/www/luci-static/resources/adguardhome"
 				css='.adguardhome-view .adguardhome-editor{padding:.75rem}'
 				if grep -qx '# payload-yaml-gutter: valid' "$5"; then
@@ -315,12 +325,12 @@ done
 for artifact in "$temporary/first/"*; do
 	cmp "$artifact" "$temporary/second/${artifact##*/}"
 done
-archive=$temporary/first/luci-app-adguardhome-3.5.1.tar.gz
+archive=$temporary/first/luci-app-adguardhome-manager-4.0.1.tar.gz
 [[ $(tar -xOf "$archive" luci-app-adguardhome/root/marker) == committed ]] || die 'dirty file shipped'
 tar -tzf "$archive" >"$temporary/archive.list"
 ! grep -q untracked "$temporary/archive.list" || die 'untracked file shipped'
-SOURCE_REF=v3.0.0-r1 OUTPUT_DIR=$temporary/tag bash "$script"
-[[ -f $temporary/tag/luci-app-adguardhome-3.0.0-r1.apk ]] || die 'tag build used working-tree version'
+SOURCE_REF=v4.0.0 OUTPUT_DIR=$temporary/tag bash "$script"
+[[ -f $temporary/tag/luci-app-adguardhome-manager-4.0.0.apk ]] || die 'tag build used working-tree version'
 assert_build_tmp_clean
 if FAIL_BUILD=1 bash "$script"; then die 'build failure was ignored'; fi
 [[ $(readlink "$package_link") == "$package_dir" ]] || die 'SDK link not restored after failure'
@@ -341,8 +351,8 @@ expect_failure() {
 	}
 }
 apk=$sdk/staging_dir/host/bin/apk
-main_name=luci-app-adguardhome-3.5.1.apk
-i18n_name=luci-i18n-adguardhome-zh-cn-3.5.1.apk
+main_name=luci-app-adguardhome-manager-4.0.1.apk
+i18n_name=luci-i18n-adguardhome-manager-zh-cn-4.0.1.apk
 bad_count=0
 check_apk_failure() {
 	local package=$1 reason=$2 edit=$3 target=$main_name
@@ -352,21 +362,34 @@ check_apk_failure() {
 	mkdir "$bad_dir"
 	cp "$temporary/first/"*.apk "$bad_dir/"
 	sed -i "$edit" "$bad_dir/$target"
-	expect_failure "$reason" sh "$repo/scripts/verify-apk.sh" "$apk" 3.5.1 \
+	expect_failure "$reason" sh "$repo/scripts/verify-apk.sh" "$apk" 4.0.1 \
 		"$bad_dir/$main_name" "$bad_dir/$i18n_name"
 }
 check_apk_failure main 'APK name mismatch' 's/^  name: .*/  name: unrelated/'
 check_apk_failure main 'APK version mismatch' 's/^  version: .*/  version: 3.0.0-r1/'
 check_apk_failure i18n 'APK version mismatch' 's/^  version: .*/  version: 3.0.0-r1/'
 check_apk_failure main 'APK is not noarch' 's/^  arch: .*/  arch: x86_64/'
-check_apk_failure main 'versioned adguardhome dependency' 's/adguardhome>=0.107.76-r1/adguardhome/'
-check_apk_failure main 'versioned adguardhome dependency' 's/adguardhome>=0.107.76-r1/adguardhome>=0.107.0-r1/'
-check_apk_failure main 'dnsmasq dependency' '/^    - dnsmasq$/d'
-check_apk_failure main 'firewall4 dependency' '/^    - firewall4$/d'
-check_apk_failure main 'rsync dependency' '/^    - rsync$/d'
-check_apk_failure i18n 'luci-app-adguardhome dependency' '/^    - luci-app-adguardhome$/d'
-check_apk_failure main 'luci-app-AdGuardHome file replacement' '/^    - luci-app-AdGuardHome$/d'
+check_apk_failure main 'must not depend on or conflict with the adguardhome package' '/^    - rsync$/a\    - adguardhome>=0.107.76-r1'
+check_apk_failure main 'must not depend on or conflict with the adguardhome package' '/^    - rsync$/a\    - adguardhome-any'
+check_apk_failure main 'must not depend on or conflict with the adguardhome package' "/^    - rsync$/a\\    - '!adguardhome'"
+check_apk_failure main 'must not replace other packages' '/^scripts:/i\  replaces: # 1 items\n    - luci-app-AdGuardHome'
+for dependency in dnsmasq firewall4 rsync curl ca-bundle gpgv2; do
+	check_apk_failure main "$dependency dependency" "/^    - $dependency$/d"
+done
+check_apk_failure main 'luci-app-adguardhome conflict' "/^    - '!luci-app-adguardhome'$/d"
+check_apk_failure i18n 'luci-app-adguardhome-manager dependency' '/^    - luci-app-adguardhome-manager$/d'
+for file in usr/libexec/agh-manager/AdGuardHome usr/bin/AdGuardHome etc/init.d/adguardhome \
+	etc/config/adguardhome etc/capabilities/adguardhome.json etc/sysctl.d/50-adguardhome.conf \
+	etc/uci-defaults/adguardhome lib/upgrade/keep.d/adguardhome; do
+	check_apk_failure main "must not ship /$file" "\$a\\# config: $file"
+done
+check_apk_failure main 'managed configuration: /etc/capabilities/aghmanager.json' '/^# config: .*json$/d'
+check_apk_failure main 'versioned core management page' '/^# view:/d'
+for file in aghmanager core-release.sh core-release.uc adguardhome-release.asc core-manager.sh core-trust.uc; do
+	check_apk_failure main "managed runtime file: $file" "/^# runtime: $file$/d"
+done
 check_apk_failure main 'conffile manifest is missing' '/^# payload-conffile:/d'
+check_apk_failure main 'does not preserve its UCI configuration' '\|^# payload-conffile: /etc/config/aghmanager$|d'
 check_apk_failure main 'does not preserve its active YAML' '\|^# payload-conffile: /etc/AdGuardHome/AdGuardHome.yaml$|d'
 check_apk_failure main 'does not preserve its private snapshot directory' '\|^# payload-conffile: /root/.luci-app-adguardhome/$|d'
 check_apk_failure main 'embedded version does not match' 's/^# payload-version: .*/# payload-version: 3.0.0-r1/'
@@ -398,7 +421,7 @@ check_apk_failure main 'may restart a service' \
 check_apk_failure main 'does not clean up around its verified stop' \
 	'/^    default_prerm$/d; /^    trap - 0 HUP INT TERM$/i\    default_prerm'
 check_apk_failure main 'verified cleanup state' '/verified AdGuard Home removal state/d'
-expect_failure 'versioned adguardhome dependency' env BAD_CORE_DEPENDENCY=1 \
+expect_failure 'must not depend on or conflict with the adguardhome package' env BAD_CORE_DEPENDENCY=1 \
 	OUTPUT_DIR="$temporary/rejected-build" bash "$script"
 [[ ! -e $temporary/rejected-build ]] || die 'invalid build was published'
 [[ $(readlink "$package_link") == "$package_dir" ]] || die 'SDK link not restored after APK verification failure'
@@ -413,21 +436,28 @@ openssl pkey -in "$temporary/private-key.pem" -pubout \
 APK_SIGNING_KEY_B64=$(base64 <"$temporary/private-key.pem" | tr -d '\n')
 export APK_SIGNING_KEY_B64
 publish=$repo/scripts/publish-feed.sh
-expect_failure 'not a stable release tag' sh "$publish" "$apk" "$temporary/public-key.pem" \
-	v3.5.1-r1 "$temporary/first" "$temporary/bad-suffix"
-sh "$publish" "$apk" "$temporary/public-key.pem" v3.5.1 "$temporary/first" "$temporary/feed"
+for tag in v3.5.0-r1 v3.9.0 v4.0.1-r1 v4.1.0-rc1; do
+	expect_failure 'not a stable release tag' sh "$publish" "$apk" "$temporary/public-key.pem" \
+		"$tag" "$temporary/first" "$temporary/bad-suffix"
+done
+sh "$publish" "$apk" "$temporary/public-key.pem" v4.0.1 "$temporary/first" "$temporary/feed"
 [[ $(<"$temporary/feed/packages.adb") == "$main_name"$'\n'"$i18n_name" ]] || die 'feed indexed the wrong release pair'
 [[ -f $temporary/feed/$main_name && -f $temporary/feed/$i18n_name ]] || die 'current feed pair is missing'
 [[ $(find "$temporary/feed" -maxdepth 1 -type f -name '*.apk' | wc -l) == 2 ]] ||
 	die 'feed retained APKs outside the current release'
 expect_failure 'current APK version does not match its release tag' sh "$publish" "$apk" \
-	"$temporary/public-key.pem" v3.0.0-r1 "$temporary/first" "$temporary/rejected-current"
-expect_failure 'Usage:' sh "$publish" "$apk" "$temporary/public-key.pem" v3.5.1 \
-	"$temporary/first" "$temporary/rejected-history" v3.0.0-r1 "$temporary/tag"
+	"$temporary/public-key.pem" v4.0.0 "$temporary/first" "$temporary/rejected-current"
+expect_failure 'Usage:' sh "$publish" "$apk" "$temporary/public-key.pem" v4.0.1 \
+	"$temporary/first" "$temporary/rejected-history" v4.0.0 "$temporary/tag"
+mkdir "$temporary/mixed"
+cp "$temporary/first/"*.apk "$temporary/mixed/"
+touch "$temporary/mixed/luci-app-adguardhome-3.9.0.apk"
+expect_failure 'exactly one main and one zh-cn APK' sh "$publish" "$apk" \
+	"$temporary/public-key.pem" v4.0.1 "$temporary/mixed" "$temporary/rejected-mixed"
 check_apk_failure main 'pre-upgrade UCI guard no longer checks all default deltas' '/^  pre-upgrade: |$/,/^  [-a-z]*: |$/{ /pending_uci_changes=/d; }'
 expect_failure 'pre-upgrade UCI guard no longer checks all default deltas' sh "$publish" "$apk" \
-	"$temporary/public-key.pem" v3.5.1 "$bad_dir" "$temporary/rejected-hook"
-for rejected in current history hook; do
+	"$temporary/public-key.pem" v4.0.1 "$bad_dir" "$temporary/rejected-hook"
+for rejected in current history hook mixed; do
 	[[ ! -e $temporary/rejected-$rejected ]] || die "invalid $rejected feed was published"
 done
 printf 'release selection, pinned build inputs, APK contracts, current signed feed and SDK cleanup tests passed\n'

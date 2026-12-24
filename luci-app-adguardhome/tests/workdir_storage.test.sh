@@ -44,6 +44,10 @@ validate_managed_work_dir_namespace /dns-custom
 ! validate_managed_work_dir_namespace /proc/dns-custom || exit 1
 ! validate_managed_work_dir_namespace /etc || exit 1
 ! validate_managed_work_dir_namespace / || exit 1
+for path in /etc/luci-app-adguardhome-core /etc/luci-app-adguardhome-core/transaction \
+	/usr /usr/bin /usr/libexec/agh-manager/AdGuardHome /var/run/luci-app-adguardhome-core; do
+	! validate_managed_work_dir_namespace "$path" || exit 1
+done
 ! validate_managed_work_dir_namespace /etc/../dns-custom || exit 1
 ! validate_managed_work_dir_namespace /etc/passwd/dns-custom || exit 1
 

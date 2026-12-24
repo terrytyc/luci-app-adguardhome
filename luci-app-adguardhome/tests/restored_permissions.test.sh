@@ -3,7 +3,6 @@ set -eu
 
 script_dir="$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)"
 init_file="${script_dir}/../root/etc/init.d/AdGuardHome"
-defaults_file="${script_dir}/../root/etc/uci-defaults/40_luci-AdGuardHome"
 temporary="$(mktemp -d /tmp/luci-agh-restored-permissions.XXXXXX)"
 trap 'rm -rf "$temporary"' EXIT HUP INT TERM
 
@@ -73,13 +72,8 @@ mv "$temporary/real.yaml" "$config_file"
 ln -s "$temporary" "$work_dir/data"
 ! secure_active_paths || exit 1
 
-eval "$(function_body "$defaults_file" secure_target_work_dir)"
-valid_managed_work_dir() { :; }
-TARGET_WORK_DIR="$temporary/existing-workdir"
-mkdir -m 0777 "$TARGET_WORK_DIR"
-[ "$(id -u)" != 0 ] || chown 65534:65534 "$TARGET_WORK_DIR"
-before="$(LC_ALL=C ls -ldn "$TARGET_WORK_DIR" | awk '{ print $3 ":" $4 ":" $1 }')"
-secure_target_work_dir
-[ "$(LC_ALL=C ls -ldn "$TARGET_WORK_DIR" | awk '{ print $3 ":" $4 ":" $1 }')" = "$before" ]
+# Installation preserves the existing tree without chowning it.
+! grep -Eq '(^|[[:space:]])(chmod|chown).*TARGET_WORK_DIR' \
+	"$script_dir/../root/etc/uci-defaults/40_luci-AdGuardHome" || exit 1
 
 printf 'ok - restored broad permissions are accepted without weakening path checks\n'

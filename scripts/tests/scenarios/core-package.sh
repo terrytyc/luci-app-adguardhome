@@ -7,6 +7,61 @@ work="$ram/work"
 live="$work/data/upgrade-sentinel"
 disk=/etc/AdGuardHome/data/upgrade-sentinel
 yaml=/etc/AdGuardHome/AdGuardHome.yaml
+bin=/usr/libexec/agh-manager/AdGuardHome
+base=/etc/luci-app-adguardhome-core
+run=/var/run/luci-app-adguardhome-core
+release=/usr/share/luci-app-adguardhome/core-release.sh
+getstate() { ubus -S call luci.adguardhome get_core_state; }
+op() {
+	local expected="$2" reply n=0
+	reply=$(ubus -S call luci.adguardhome core_action "{\"action\":\"$1\",\"version\":\"${3:-}\"}")
+	echo "$reply" | grep -q '"accepted":true' || fail "Rejected $1: $reply"
+	while :; do
+		state=$(getstate) || fail 'Cannot read manager state'
+		echo "$state" | grep -q '"busy":false' && break
+		n=$((n+1))
+		[ "$n" -lt 60 ] || fail "Stalled operation $1: $state"
+		sleep 1
+	done
+	echo "$state" | grep -q "\"result\":\"$expected\"" &&
+		echo "$state" | grep -q "\"action\":\"$1\"" || fail "$1 expected $expected, got $state"
+}
+# Only the release transport is replaced. Exercise the actual two binaries,
+# manager, RPC, trust receipts, service, RAM writer and DNS integration.
+mv "$bin" /test/release-1.0.3
+mv /test/oldcore /test/release-1.0.1
+[ ! -e /test/held-yaml ] || { [ ! -e "$yaml" ] && mv /test/held-yaml "$yaml" || fail "First install wrote a YAML"; }
+rm "$base/active"
+cat >"$release" <<'STUB'
+#!/bin/sh
+tag=$(cat /test/tag)
+if [ "$tag" = error ]; then echo network >&2; exit 1; fi
+if [ "$1" = stage ]; then
+	[ "$2" = "v$tag" ] || { echo stale >&2; exit 1; }
+	cp "/test/release-$tag" "$3/AdGuardHome" && chmod 0755 "$3/AdGuardHome" || exit 1
+fi
+echo "v$tag"
+STUB
+cp "$release" /test/staged-release
+op auto_off ok
+echo 1.0.1 >/test/tag
+op check ok
+echo "$state" | grep -q '"available":true' || fail 'No first install available'
+op install stale 1.0.0
+printf '#!/bin/sh\ntouch /test/unknown-executed\n' >"$bin"
+chmod 0755 "$bin"
+op install unmanaged 1.0.1
+[ ! -e /test/unknown-executed ] || fail 'Untrusted binary executed'
+rm "$bin"
+mv "$yaml" /test/held-yaml
+op install ok 1.0.1
+[ "$(uci get aghmanager.config.enabled)" = 0 ] && ! core_pid &&
+	echo "$state" | grep -q '"installed":"1.0.1"' || fail 'Fresh install started or untrusted'
+[ ! -e /test/held-yaml ] || { [ ! -e "$yaml" ] && mv /test/held-yaml "$yaml" || fail "First install wrote a YAML"; }
+rm "$base/active"
+op install ok 1.0.1
+[ -s "$base/active" ] || fail 'Identical verified file was not adopted'
+echo 'ok - empty install, duplicate, untrusted and stale release handling'
 
 reinstall() {
 	apk --allow-untrusted --network=no --repositories-file /dev/null \
@@ -33,7 +88,7 @@ check_running() {
 		[ ! "$work/data" -ef /etc/AdGuardHome/data ] || fail "RAM mismatch after $1"
 	instance=$(writer)
 	pid=${instance%%:*}
-	[ "/proc/$pid/exe" -ef /usr/bin/AdGuardHome ] &&
+	[ "/proc/$pid/exe" -ef /usr/libexec/agh-manager/AdGuardHome ] &&
 		tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fxq "$work" ||
 		fail "The supervised writer is not using RAM after $1"
 	[ "$(sha256sum "$yaml")" = "$saved_yaml" ] || fail "YAML drift after $1"
@@ -46,11 +101,11 @@ check_running() {
 uci set 'dhcp.@dnsmasq[0].port=5053'
 uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
 uci commit dhcp
-uci set adguardhome.config.enabled=1
-uci set adguardhome.luci.run_from_memory=1
-uci set adguardhome.luci.memory_writeback_interval=120
-uci set adguardhome.luci.redirect=dnsmasq-upstream
-uci commit adguardhome
+uci set aghmanager.config.enabled=1
+uci set aghmanager.luci.run_from_memory=1
+uci set aghmanager.luci.memory_writeback_interval=120
+uci set aghmanager.luci.redirect=dnsmasq-upstream
+uci commit aghmanager
 "$coordinator" start || fail 'Initial RAM startup'
 saved_yaml=$(sha256sum "$yaml")
 check_running startup
@@ -58,10 +113,11 @@ echo initial >"$live"
 chown 853:853 "$live"
 original=$(writer)
 exec 173<"$work/data"
-require_success luci-i18n-adguardhome-zh-cn
+require_success luci-i18n-adguardhome-manager-zh-cn
 [ "$original" = "$(writer)" ] && [ ! -e "$disk" ] ||
 	fail 'Locale-only transaction stopped or checkpointed RAM'
-require_success luci-app-adguardhome
+require_success luci-app-adguardhome-manager
+cp /test/staged-release "$release"
 check_running plugin
 logread | grep -F 'Verified stopped RAM checkpoint from package upgrade' >/dev/null ||
 	fail 'Unchanged stopped checkpoint was copied twice'
@@ -70,76 +126,60 @@ logread | grep -F 'Verified stopped RAM checkpoint from package upgrade' >/dev/n
 exec 173<&-
 echo 'ok - locale preserved the writer and main package reused the RAM directory'
 
-# An unsafe RAM file must abort APK before the official post-upgrade
-# starts a second generation on disk. The original files must survive.
-ln -s /dev/null "$work/data/unsafe-test"
-if reinstall adguardhome; then fail 'Unsafe RAM retirement did not abort APK'; fi
-grep -q 'Core update blocked' /tmp/core.log && [ -f "$ram/state" ] &&
-	[ "$(cat "$live")" = initial ] || fail 'Failed retirement lost the RAM generation'
-rm "$work/data/unsafe-test"
-"$coordinator" start || fail 'Recovery from rejected transaction'
-check_running recovery
-echo 'ok - failed RAM retirement blocked core replacement and retained recoverable data'
-
-for mode in standalone batch; do
-	echo "$mode" >"$live"
-	[ "$(cat "$disk")" != "$mode" ] || fail 'Test edit was not confined to RAM'
-	if [ "$mode" = standalone ]; then
-		require_success adguardhome
-	else
-		require_success luci-i18n-adguardhome-zh-cn adguardhome
-	fi
-	grep -q 'Reinstalling adguardhome ' /tmp/core.log || fail 'Core was not replaced'
-	check_running "$mode"
-	[ "$(cat "$live")" = "$mode" ] && [ "$(cat "$disk")" = "$mode" ] ||
-		fail 'Missing checkpoint after official core reinstall'
-	echo "ok - $mode official core transaction restored RAM, DNS and YAML"
-done
-"$coordinator" memory_writeback || fail 'Live write-back after core reinstall'
+echo before >"$live"
+echo error >/test/tag
+op check network
+[ "$(cat "$live")" = before ] && check_running unavailable
+echo 1.0.3 >/test/tag
+op check ok
+uci set aghmanager.config.verbose=1
+op install pending 1.0.3
+uci revert aghmanager
+op install ok 1.0.3
+[ "$(cat "$disk")" = before ] && [ "$(cat "$live")" = before ] &&
+	echo "$state" | grep -q '"previous":"1.0.1"' || fail "No rollback or checkpoint: $state"
+[ "$(cat "$base/previous/data/upgrade-sentinel")" = before ] || fail 'Stale snapshot'
+# 1.0.3 may normalize YAML once on first load.
+cp -p "$base/previous/data/upgrade-sentinel" /test/clean
+printf corrupt >"$base/previous/data/upgrade-sentinel"
+op rollback stale 1.0.1
+cp -p /test/clean "$base/previous/data/upgrade-sentinel"
+old_yaml=$saved_yaml
+saved_yaml=$(sha256sum "$yaml")
+check_running upgraded
+echo second >"$live"
+touch -r "$base/previous/data/upgrade-sentinel" "$live"
+op rollback ok 1.0.1
+saved_yaml=$old_yaml
+check_running rollback
+[ "$(cat "$live")" = before ] && [ "$(cat "$base/previous/data/upgrade-sentinel")" = second ] ||
+	fail 'Rollback missed a generation'
+echo 'ok - live upgrade and rollback restored the matching data and YAML'
 "$coordinator" stop || fail 'Manual stop'
-logger -t agh-test manual-stop-before-reinstall
-require_success luci-app-adguardhome
-# A final stopped state used to hide a complete start/stop in the middle
-# of the transaction. The existing procd and core both report startup.
-logread | awk '
-	/agh-test: manual-stop-before-reinstall/ { seen = 1; next }
-	seen && /AdGuard Home coordinator start|dnsproxy: listening to/ { started = 1 }
-	END { exit !(seen && !started) }
-' || fail 'Plugin reinstall transiently started the manually stopped service'
-if /etc/init.d/adguardhome running || [ -e "$ram" ] || uci -q get 'dhcp.@dnsmasq[0].luci_adguardhome_owner'; then
-	fail 'Plugin reinstall overrode a manual stop'
-fi
-require_success adguardhome
-if /etc/init.d/adguardhome running || [ -e "$ram" ]; then
-	fail 'Official post-upgrade overrode a manual stop'
-fi
-[ "$(uci get adguardhome.config.enabled)" = 1 ] || fail 'Manual stop disabled autostart'
-"$coordinator" network_ready || fail 'Interface callback after manual stop'
-if /etc/init.d/adguardhome running; then fail 'A stale monitor undid the manual stop'; fi
-peak=/var/run/luci-app-adguardhome/core-peak-kib
-[ -s "$peak" ] && [ "$(cat "$peak")" -gt 0 ] || fail 'Missing prior core peak'
-
-uci set adguardhome.luci.run_from_memory=0
-uci commit adguardhome
-"$coordinator" start || fail 'Local startup'
-require_success adguardhome
-"$coordinator" install_check && [ ! -e "$ram" ] &&
-	check_storage_mode 0 &&
-	[ "$(cat "$disk")" = batch ] && [ "$(sha256sum "$yaml")" = "$saved_yaml" ] &&
-	nslookup localhost. 127.0.0.1:5053 >/dev/null &&
-	nslookup localhost. 127.0.0.1:53335 >/dev/null || fail 'Local core replacement'
-"$coordinator" stop || fail 'Local shutdown'
-uci set adguardhome.luci.run_from_memory=1
-uci commit adguardhome
-echo 'ok - local core replacement retained data, configuration and DNS'
-
-# Simulate a missing package after APK has selected a valid repository
-# entry. Some APK versions prefetch, others fail after the pre-stop.
-"$coordinator" start || fail 'Resume before unavailable package test'
-check_running resume
-for path in /test/adguardhome-*.apk; do mv "$path" "$path.unavailable"; done
-if reinstall adguardhome; then fail 'Missing package unexpectedly succeeded'; fi
-sleep 2
-check_running download
-[ "$(cat "$live")" = batch ] || fail 'Failed APK download lost RAM data'
-echo 'CORE_PACKAGE_OK reinstall=standalone,batch stop=manual,failed handoff=plugin unrelated=locale download=failed'
+op rollback ok 1.0.3
+[ ! -e "$ram" ] && ! core_pid && [ "$(cat "$disk")" = second ] ||
+	fail 'Stopped rollback started a writer or missed its snapshot'
+uci set aghmanager.luci.run_from_memory=0
+uci commit aghmanager
+"$coordinator" start && "$coordinator" install_check || fail 'Local startup'
+op rollback ok 1.0.1
+check_storage_mode 0 && [ ! -e "$ram" ] && [ "$(cat "$disk")" = before ] &&
+	nslookup localhost. 127.0.0.1:5053 >/dev/null || fail 'Local rollback'
+cat >/test/release-1.0.4 <<'BROKEN'
+#!/bin/sh
+[ "$1" = --version ] || exit 1
+echo 'AdGuard Home, version v1.0.4'
+BROKEN
+echo 1.0.4 >/test/tag
+op check ok
+op install recovered 1.0.4
+"$coordinator" install_check && core_pid && [ "$(cat "$disk")" = before ] &&
+	[ ! -e "$base/transaction" ] && nslookup localhost. 127.0.0.1:5053 >/dev/null ||
+	fail 'Broken candidate did not restore the old writer'
+"$coordinator" stop || fail 'Final stop'
+# Reproduce an interrupted swap before the next cold start.
+cp -a "$base/previous" "$base/pending"
+echo rollback >"$base/transaction"
+"$coordinator" start && "$coordinator" install_check && [ ! -e "$base/transaction" ] &&
+	[ "$(cat "$disk")" = second ] || fail 'Cold recovery of interrupted switch'
+echo 'CORE_PACKAGE_OK initial=verified modes=local,ram rollback=manual,failed,interrupted locale=unchanged'

@@ -74,9 +74,6 @@ chmod 0755 "$root/opt/wrapper/AdGuardHome"
 cat > "$root/usr/bin/ubus" <<'SH'
 #!/bin/sh
 printf '%s\n' "$*" >> /tmp/service-events
-case "$*" in
-	*'call service delete {"name":"delayed-filter"}') [ ! -e /tmp/fail-delete ] || exit 1 ;;
-esac
 exec /bin/ubus-native -s /tmp/install-ubus.sock "$@"
 SH
 chmod 0755 "$root/usr/bin/ubus"
@@ -84,7 +81,7 @@ ln -s ../usr/bin/ubus "$root/bin/ubus"
 
 # GNU make expands the actual hook and its canonical shared helpers.
 {
-	printf 'PKG_NAME:=luci-app-adguardhome\ninclude %s/scripts/*.mk\n' "$package"
+	printf 'PKG_NAME:=luci-app-adguardhome-manager\ninclude %s/scripts/*.mk\n' "$package"
 	awk '/^define / { copying=1 } copying { print } /^endef$/ { copying=0 }' \
 		"${INSTALL_MAKEFILE:-$package/Makefile}"
 	printf '$(file >%s/preinst,$(Package/$(PKG_NAME)/preinst))\nall:; @:\n' "$temporary"
@@ -95,7 +92,9 @@ make --no-print-directory -s -f "$temporary/hooks.make"
 cp "$temporary/"{preinst,postinst} "$root/tmp/"
 for version in 1 2 3 4; do
 	payload=$temporary/payload-$version
-	mkdir -p "$payload/etc/"{init.d,uci-defaults,hotplug.d/acme,AdGuardHome}
+	mkdir -p "$payload/etc/"{init.d,uci-defaults,hotplug.d/acme,AdGuardHome} "$payload/usr/share/luci-app-adguardhome"
+	cp "$package/root/usr/share/luci-app-adguardhome/core-service.sh" "$payload/usr/share/luci-app-adguardhome/aghmanager"
+	chmod 0755 "$payload/usr/share/luci-app-adguardhome/aghmanager"
 	for path in etc/init.d/AdGuardHome etc/uci-defaults/40_luci-AdGuardHome; do
 		awk -v helper_dir="$package/scripts" -f "$package/scripts/expand-helpers.awk" \
 			"$package/root/$path" > "$payload/$path"
@@ -105,7 +104,7 @@ for version in 1 2 3 4; do
 	chmod 0755 "$payload/etc/init.d/AdGuardHome" "$payload/etc/uci-defaults/40_luci-AdGuardHome" "$payload/etc/hotplug.d/acme/95-AdGuardHome"
 	hooks=()
 	[[ $version == 1 ]] || hooks=(--script "pre-install:$temporary/preinst" --script "pre-upgrade:$temporary/preinst")
-	"$apk" mkpkg --info name:luci-app-adguardhome --info "version:$version-r0" --info arch:noarch \
+	"$apk" mkpkg --info name:luci-app-adguardhome-manager --info "version:$version-r0" --info arch:noarch \
 		--files "$payload" "${hooks[@]}" --output "$temporary/package-$version.apk" >/dev/null
 done
 foreign=$temporary/foreign/etc/hotplug.d/acme
@@ -136,12 +135,12 @@ ubus list service | grep -qx service || fail 'native procd did not connect'
 ubus call service set '{"name":"dns-filter","instances":{"main":{"command":["/opt/managed/AdGuardHome","/tmp/process.uc","managed"],"respawn":["3600","1","0"]}}}' >/dev/null
 ubus call service set '{"name":"shell-filter","instances":{"main":{"command":["/bin/sh","-c","/opt/managed/AdGuardHome /tmp/process.uc wrapped_core & wait"],"respawn":["3600","1","0"]}}}' >/dev/null
 ubus call service set '{"name":"backup","instances":{"main":{"command":["/bin/sh","-c","exec /opt/unrelated/sleep /tmp/process.uc wrapped AdGuardHome"],"respawn":["3600","1","0"]}}}' >/dev/null
-# Imported service stop is broken; its programs and stale candidates must still
-# be replaced. All user-owned paths sit beside files from the actual payload.
+# Only the APK-owned coordinator may handle the upgrade stop. Reject
+# unknown stale candidates instead of silently deleting user programs.
 cat > "$root/etc/init.d/AdGuardHome" <<'OLD'
 #!/bin/sh
 printf 'old:%s\n' "$1" >> /tmp/service-events
-[ "$1" != stop ]
+[ "$1" = stop ] && [ "$AGH_PLUGIN_UPGRADE" = 1 ] && [ ! -f /tmp/fail-stop ]
 OLD
 chmod 0755 "$root/etc/init.d/AdGuardHome"
 for path in etc/init.d/AdGuardHome etc/uci-defaults/40_luci-AdGuardHome etc/hotplug.d/acme/95-AdGuardHome; do
@@ -181,8 +180,8 @@ rm "$root/opt/deleted/AdGuardHome"
 mv "$root/opt/renamed/AdGuardHome" "$root/opt/renamed/agh-backup"
 [[ $(cat "$root/proc/$renamed/comm") == AdGuardHome && $(readlink "$root/proc/$renamed/exe") == */agh-backup ]] || fail 'renamed core fixture lost its original comm'
 [[ $(cat "$root/proc/$shell/comm") == AdGuardHome && $(readlink "$root/proc/$shell/exe") == */bin/busybox ]] || fail 'shell fixture does not exercise the same-name interpreter boundary'
-# An unknown service sharing core and unrelated instances must be rejected
-# before either instance or the old coordinator is stopped.
+# Even a mixed procd service with a matching executable name is outside
+# manager ownership. Neither its instances nor its aliases should change.
 ubus call service set '{"name":"mixed","instances":{"core":{"command":["/opt/managed/AdGuardHome","/tmp/process.uc","mixed_core"]},"other":{"command":["/opt/unrelated/sleep","/tmp/process.uc","mixed_other"]}}}' >/dev/null
 cp "$root/etc/init.d/AdGuardHome" "$root/etc/init.d/mixed"
 ln -s ../init.d/mixed "$root/etc/rc.d/S89mixed-alias"
@@ -191,45 +190,52 @@ for attempt in {1..100}; do
 	sleep .02
 done
 [[ -f $root/tmp/mixed_core.ready && -f $root/tmp/mixed_other.ready ]] || fail 'mixed service did not start'
-if chroot "$root" /bin/sh /tmp/preinst > "$temporary/mixed.log" 2>&1; then
-	fail 'mixed service was not rejected'
+gate=$root/var/run/luci-app-adguardhome-yaml
+: >"$root/tmp/service-events"
+if chroot "$root" /bin/sh /tmp/preinst > "$temporary/unowned.log" 2>&1; then
+	fail 'unowned program candidate was accepted'
 fi
-grep -q mixed "$temporary/mixed.log" || fail 'mixed preflight failed for a different reason'
-[[ ! -e $root/tmp/mixed_core.term && ! -e $root/tmp/mixed_other.term && -L $root/etc/rc.d/S89mixed-alias ]] || fail 'mixed service was partially stopped'
-! grep -q '^old:stop' "$root/tmp/service-events" || fail 'mixed preflight stopped the coordinator'
-[[ $(ubus call service list '{"name":"mixed"}' | grep -c '"running": true') == 2 ]] || fail 'mixed service lost an instance'
-ubus call service delete '{"name":"mixed"}' >/dev/null
-rm "$root/etc/init.d/mixed" "$root/etc/rc.d/S89mixed-alias"
-started=$SECONDS
-run_apk add "$temporary/package-2.apk" || fail 'upgrade transaction failed'
-[[ $((SECONDS - started)) -ge 10 ]] || fail 'KILL fallback did not wait for TERM cleanup'
-for pid in "$normal" "$stubborn" "$deleted" "$variant" "$renamed"; do
-	! kill -0 "$pid" 2>/dev/null || fail 'an AdGuard Home executable survived cleanup'
-done
-wait "$normal" || fail 'normal core did not exit through TERM'
-wait "$deleted" || fail 'deleted executable did not exit through TERM'
-wait "$variant" || fail 'uppercase core did not exit through TERM'
-wait "$renamed" || fail 'renamed running core did not exit through TERM'
-rc=0; wait "$stubborn" || rc=$?
-[[ $rc == 137 && -f $root/tmp/stubborn.term ]] || fail 'TERM-to-KILL fallback was not exercised'
-kill -0 "$unrelated" && [[ ! -e $root/tmp/unrelated.term ]] || fail 'unrelated process was signaled'
-kill -0 "$shell" && [[ ! -e $root/tmp/shell.term ]] || fail 'same-name shell wrapper was signaled'
-[[ ! -e $root/var/run/luci-app-adguardhome-yaml/install-incomplete ]] || fail 'successful cleanup retained its gate'
+grep -q 'Unmanaged file /etc/init.d/AdGuardHome.apk-new' "$temporary/unowned.log" || fail 'wrong candidate guard'
+[[ -f $gate/install-incomplete && ! -s $root/tmp/service-events ]] || fail 'preflight ran a service or lost its gate'
 for path in etc/init.d/AdGuardHome etc/uci-defaults/40_luci-AdGuardHome etc/hotplug.d/acme/95-AdGuardHome; do
-	cmp "$root/$path" "$temporary/payload-2/$path" || fail "old executable was retained: $path"
-	[[ ! -e $root/$path.apk-new ]] || fail "stale APK candidate survived: $path"
+	[[ $(<"$root/$path.apk-new") == 'stale candidate' ]] || fail "unowned file changed: $path"
+	rm "$root/$path.apk-new"
 done
-for service in "${services[@]}"; do
-	grep -Fq "{\"name\":\"$service\"}" "$root/tmp/service-events" || fail "service was not deleted: $service"
-	[[ ! -L $root/etc/rc.d/S99$service ]] || fail "autostart link survived: $service"
+
+# A broken coordinator must stop the transaction logic without any fallback
+# that would kill a process or disable a third-party procd service.
+: > "$root/tmp/fail-stop"
+if chroot "$root" /bin/sh /tmp/preinst > "$temporary/stopped.log" 2>&1; then
+	fail 'broken coordinator was accepted'
+fi
+grep -q 'Unable to stop AdGuard Home' "$temporary/stopped.log" || fail 'wrong failure during upgrade stop'
+[[ $(<"$root/tmp/service-events") == old:stop && -f $gate/install-incomplete ]] || fail 'unexpected service actions'
+rm "$root/tmp/fail-stop"
+run_apk add "$temporary/package-2.apk" || fail 'upgrade transaction failed'
+[[ $(<"$root/tmp/service-events") == $'old:stop\nold:stop' ]] || fail 'upgrade did not retry the coordinator stop'
+[[ ! -e $gate/install-incomplete ]] || fail 'successful upgrade retained its incomplete gate'
+for path in etc/init.d/AdGuardHome etc/uci-defaults/40_luci-AdGuardHome etc/hotplug.d/acme/95-AdGuardHome; do
+	cmp "$root/$path" "$temporary/payload-2/$path" || fail "old program was retained: $path"
+	[[ ! -e $root/$path.apk-new ]] || fail "APK generated a duplicate candidate: $path"
 done
-[[ ! -L $root/etc/rc.d/S88imported-alias && ! -L $root/etc/rc.d/S81custom-dns ]] || fail 'alternate autostart link names survived'
-[[ -L $root/etc/rc.d/S99AdGuardHomeExporter && -L $root/etc/rc.d/S99backup ]] || fail 'unrelated autostart links were removed'
-[[ -f $root/tmp/managed.term && -f $root/tmp/wrapped_core.term && ! -e $root/tmp/wrapped.term ]] || fail 'managed core or unrelated wrapper was handled incorrectly'
-ubus call service list '{"name":"dns-filter"}' | grep -q 'dns-filter' && fail 'managed core service can still respawn'
-ubus call service list '{"name":"shell-filter"}' | grep -q 'shell-filter' && fail 'core shell service can still respawn'
-ubus call service list '{"name":"backup"}' | grep -q '"running": true' || fail 'unrelated shell service did not survive'
-sha256sum --check --status "$temporary/user.sha256" || fail 'user configuration, data or certificate changed'
+assert_foreign_unchanged() {
+	local pid service
+	for pid in "$normal" "$stubborn" "$deleted" "$variant" "$renamed" "$unrelated" "$shell"; do
+		kill -0 "$pid" || fail "a foreign process was killed: $pid"
+	done
+	for service in "${services[@]:1}" AdGuardHomeExporter backup; do
+		[[ -L $root/etc/rc.d/S99$service ]] || fail "unrelated boot link was deleted: $service"
+	done
+	[[ -L $root/etc/rc.d/S88imported-alias && -L $root/etc/rc.d/S81custom-dns && -L $root/etc/rc.d/S89mixed-alias ]] ||
+		fail 'alternate autostart link was changed'
+	for service in dns-filter shell-filter backup; do
+		ubus call service list "{\"name\":\"$service\"}" | grep -q '"running": true' || fail "foreign procd service stopped: $service"
+	done
+	[[ $(ubus call service list '{"name":"mixed"}' | grep -c '"running": true') == 2 ]] || fail 'mixed service lost an instance'
+	! compgen -G "$root/tmp/*.term" >/dev/null || fail 'foreign process received TERM'
+	sha256sum --check --status "$temporary/user.sha256" || fail 'user configuration, data or certificate changed'
+}
+assert_foreign_unchanged
 
 # Execute the real package postinst after the platform consumed uci-defaults.
 # Only service actions are stubbed; verify its explicit upgrade enable call.
@@ -253,26 +259,6 @@ fi
 grep -q 'service verification failed' "$temporary/postinst.log" || fail 'postinst failed for a different reason'
 [[ ! -e $root/var/run/luci-app-adguardhome-yaml/removing ]] || fail 'failed service verification left edits blocked'
 
-# Failed service deletion leaves a pending respawn even while no core PID
-# exists. The final native service query must reject that incomplete cleanup.
-# Keep the respawn gap longer than the bounded shutdown wait.
-ubus call service set '{"name":"delayed-filter","instances":{"main":{"command":["/opt/managed/AdGuardHome","/tmp/process.uc","delayed"],"respawn":["3600","30","0"]}}}' >/dev/null
-for attempt in {1..100}; do [[ -f $root/tmp/delayed.ready ]] && break; sleep .02; done
-[[ -f $root/tmp/delayed.ready ]] || fail 'delayed core did not start'
-ubus call service list '{"name":"delayed-filter","verbose":true}' | grep -q '"timeout": 30,' || fail 'native procd did not accept the thirty-second respawn timeout'
-: > "$root/tmp/fail-delete"
-sha256sum "$root/etc/init.d/AdGuardHome" "$root/etc/hotplug.d/acme/95-AdGuardHome" > "$temporary/programs.sha256"
-if chroot "$root" /bin/sh /tmp/preinst > "$temporary/delete.log" 2>&1; then
-	fail 'failed service deletion was accepted'
-fi
-grep -q 'still registered' "$temporary/delete.log" || fail 'delete failure took a different path'
-ubus call service list '{"name":"delayed-filter"}' > "$temporary/delayed-state.json"
-[[ -f $root/tmp/delayed.term ]] && grep -q '"running": false' "$temporary/delayed-state.json" || fail 'delayed respawn did not leave a gap without a core PID'
-sha256sum --check --status "$temporary/programs.sha256" || fail 'failed service deletion removed plugin programs'
-[[ -f $root/var/run/luci-app-adguardhome-yaml/install-incomplete ]] || fail 'failed service deletion discarded its gate'
-rm "$root/tmp/fail-delete"
-ubus call service delete '{"name":"delayed-filter"}' >/dev/null
-
 # A different package owning an executable candidate must not lose that file
 # or any current plugin programs during the attempted cleanup.
 run_apk add "$temporary/foreign.apk" || fail 'foreign owner fixture did not install'
@@ -281,27 +267,26 @@ sha256sum "$root/etc/init.d/AdGuardHome" "$root/etc/hotplug.d/acme/95-AdGuardHom
 if chroot "$root" /bin/sh /tmp/preinst > "$temporary/owner.log" 2>&1; then
 	fail 'foreign package owner was not rejected'
 fi
-grep -q foreign-app "$temporary/owner.log" || fail 'owner preflight failed for a different reason'
+grep -q 'Unmanaged file /etc/hotplug.d/acme/95-AdGuardHome.apk-new' "$temporary/owner.log" || fail 'owner preflight failed for a different reason'
 sha256sum --check --status "$temporary/owned.sha256" || fail 'foreign owner preflight removed or changed a program'
 run_apk del foreign-app || fail 'foreign owner fixture could not be removed'
 
-# A foreign core may prevent the old coordinator from stopping. It must be
-# stopped before retrying the same coordinator, allowing recovery to complete.
+# A zero exit without a matching stopped-generation receipt is insufficient.
 cat > "$root/etc/init.d/AdGuardHome" <<'OLD'
 #!/bin/sh
-stop_wrapper_locked() { [ -f /tmp/retry.term ]; }
-[ "$1" = stop ] || exit 0
-printf 'stop\n' >> /tmp/retry-stops
-stop_wrapper_locked
+[ "$1" = stop ] && [ "$AGH_PLUGIN_UPGRADE" = 1 ]
 OLD
-chroot "$root" /opt/normal/AdGuardHome /tmp/process.uc retry & retry=$!
-for attempt in {1..100}; do [[ -f $root/tmp/retry.ready ]] && break; sleep .02; done
-[[ -f $root/tmp/retry.ready ]] || fail 'retry process did not start'
+mkdir -p "$root/tmp/luci-app-adguardhome-memory"
+ram=$root/tmp/luci-app-adguardhome-memory/state
+(umask 077; printf 'unsaved RAM data\n' >"$ram"; cp "$ram" "$gate/ram-checkpoint")
+if chroot "$root" /bin/sh /tmp/preinst >"$temporary/no-checkpoint.log" 2>&1; then
+	fail 'stale checkpoint was reused'
+fi
+grep -q 'RAM write-back is incomplete' "$temporary/no-checkpoint.log" || fail 'wrong missing checkpoint error'
+[[ ! -e $gate/ram-checkpoint && -f $gate/install-incomplete ]] || fail 'stale checkpoint or missing gate'
+rm "$ram"
 run_apk add "$temporary/package-3.apk" || fail 'coordinator stop retry did not recover'
-! kill -0 "$retry" 2>/dev/null || fail 'retry left the foreign core alive'
-wait "$retry" || fail 'retry core did not exit through TERM'
-[[ $(cat "$root/tmp/retry-stops") == $'stop\nstop' ]] || fail 'coordinator was not retried exactly once'
-[[ ! -e $root/var/run/luci-app-adguardhome-yaml/install-incomplete ]] || fail 'successful retry retained its gate'
+[[ ! -e $gate/install-incomplete ]] || fail 'successful retry retained its gate'
 
 # A plugin stop/write-back failure blocks destructive cleanup. APK may still
 # extract its payload, but the real defaults entry point must obey the gate.
@@ -313,7 +298,7 @@ OLD
 mkdir -p "$root/tmp/luci-app-adguardhome-memory"
 printf 'unsaved RAM data\n' > "$root/tmp/luci-app-adguardhome-memory/state"
 run_apk add "$temporary/package-4.apk" || true
-grep -q 'Unable to finish coordinator cleanup' "$temporary/apk.log" || fail 'stop failure was not reached'
+grep -q 'Unable to stop AdGuard Home' "$temporary/apk.log" || fail 'stop failure was not reached'
 [[ -f $root/var/run/luci-app-adguardhome-yaml/install-incomplete ]] || fail 'stop failure did not retain the install gate'
 [[ $(cat "$root/tmp/luci-app-adguardhome-memory/state") == 'unsaved RAM data' ]] || fail 'failed stop discarded RAM data'
 if chroot "$root" /bin/sh /etc/uci-defaults/40_luci-AdGuardHome > "$temporary/defaults.log" 2>&1; then
@@ -321,8 +306,8 @@ if chroot "$root" /bin/sh /etc/uci-defaults/40_luci-AdGuardHome > "$temporary/de
 fi
 grep -q 'installation cleanup is incomplete' "$temporary/defaults.log" || fail 'defaults failed for a different reason'
 sha256sum --check --status "$temporary/user.sha256" || fail 'failed installation changed user files'
-kill -0 "$unrelated" || fail 'failure path killed the unrelated process'
-printf 'INSTALL_CLEANUP_OK term=4 kill=1 unrelated=3 procd=deleted mixed=blocked owner=blocked delete_failure=blocked service_names=7 aliases=removed programs=replaced user_files=preserved upgrade=enabled retry=recovered failed_stop=blocked\n'
+assert_foreign_unchanged
+printf 'INSTALL_CLEANUP_OK foreign_processes=preserved procd=preserved aliases=preserved owner=blocked programs=replaced user_files=preserved upgrade=enabled retry=recovered failed_stop=blocked stale_receipt=blocked\n'
 SH
 # No core-like process exists until this private PID namespace is active.
 timeout --kill-after=2s 90s unshare --mount --pid --fork --kill-child bash -c '

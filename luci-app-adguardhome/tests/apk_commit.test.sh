@@ -26,10 +26,10 @@ CORE_BINARY="$test_tmp/core"
 OFFICIAL_SERVICE="$test_tmp/official"
 YAML_JOB_RUNTIME_DIR="$test_tmp/runtime"
 OFFICIAL_RC_DIR="$test_tmp"
-ln -s "$OFFICIAL_SERVICE" "$OFFICIAL_RC_DIR/S99adguardhome"
+ln -s "$OFFICIAL_SERVICE" "$OFFICIAL_RC_DIR/S99aghmanager"
 NORMALIZER_RUNTIME_DIR="$test_tmp/normalizer"
 MEMORY_STATE_FILE="$test_tmp/state"
-PLUGIN_CONFIG=adguardhome OFFICIAL_CONFIG=adguardhome OFFICIAL_SECTION=config
+PLUGIN_CONFIG=aghmanager OFFICIAL_CONFIG=aghmanager OFFICIAL_SECTION=config
 initscript=/etc/init.d/AdGuardHome
 snapshot="$NORMALIZER_RUNTIME_DIR/apk-core-before"
 events="$test_tmp/events"
@@ -42,9 +42,9 @@ chmod 0755 "$OFFICIAL_SERVICE"
 
 record() { printf '%s\n' "$*" >>"$events"; }
 log_error() { printf '%s\n' "$*" >>"$logs"; }
-uci_guard_no_delta() { [ "$*" = adguardhome ] && [ "$APK_TEST_FAILURE" != guard ]; }
+uci_guard_no_delta() { [ "$*" = aghmanager ] && [ "$APK_TEST_FAILURE" != guard ]; }
 config_load() {
-	[ "$*" = adguardhome ] && [ "$APK_TEST_FAILURE" != config ] || return 1
+	[ "$*" = aghmanager ] && [ "$APK_TEST_FAILURE" != config ] || return 1
 	CONFIG_config_enabled="$TEST_ENABLED"
 	if [ -n "${sync+x}" ]; then CONFIG_luci_passwall_sync="$sync"; fi
 }
@@ -100,28 +100,28 @@ assert_events() {
 			exit 1
 		}
 	}
-	check_operation remove /sbin/apk del luci-app-adguardhome
-	check_operation remove apk --repositories-file /test/list --sync=no del other luci-app-adguardhome@local
-	check_operation none apk del luci-i18n-adguardhome-zh-cn
-	check_operation none apk del --simulate luci-app-adguardhome
-	check_operation plugin apk fix luci-app-adguardhome
-	check_operation plugin apk add del luci-app-adguardhome
-	check_operation plugin apk --repository del add luci-app-adguardhome
-	check_operation core apk fix --reinstall adguardhome
-	check_operation core apk fix --reinstall --depends luci-app-adguardhome
-	check_operation core apk fix -rd luci-i18n-adguardhome-zh-cn
+	check_operation remove /sbin/apk del luci-app-adguardhome-manager
+	check_operation remove apk --repositories-file /test/list --sync=no del other luci-app-adguardhome-manager@local
+	check_operation none apk del luci-i18n-adguardhome-manager-zh-cn
+	check_operation none apk del --simulate luci-app-adguardhome-manager
+	check_operation plugin apk fix luci-app-adguardhome-manager
+	check_operation plugin apk --repository del add luci-app-adguardhome-manager
+	check_operation none apk fix --reinstall adguardhome
+	check_operation plugin apk fix --reinstall --depends luci-app-adguardhome-manager
+	check_operation plugin apk fix -rd luci-i18n-adguardhome-manager-zh-cn
 	check_operation none apk fix --reinstall --depends another-package
-	check_operation core apk upgrade
-	check_operation core apk.static --arch x86_64 -X /test/packages.adb upgrade --available
-	check_operation core .apk.bin fix
-	check_operation core apk add --upgrade other 'adguardhome@custom=1.2' luci-app-adguardhome
-	check_operation core apk upgrade 'adguardhome>=0.107.76-r1'
-	check_operation core apk add /tmp/adguardhome-1.0.1-r2.apk
-	check_operation core apk add ./adguardhome.apk
-	check_operation plugin apk add /tmp/luci-app-adguardhome-3.8.0.apk
-	check_operation plugin apk upgrade luci-app-adguardhome luci-i18n-adguardhome-zh-cn
-	check_operation plugin apk add 'luci-app-adguardhome@custom=3.8.2'
-	check_operation core apk add luci-app-adguardhome adguardhome
+	check_operation plugin apk upgrade
+	check_operation plugin apk.static --arch x86_64 -X /test/packages.adb upgrade --available
+	check_operation plugin .apk.bin fix
+	check_operation none apk upgrade 'adguardhome>=0.107.76-r1'
+	check_operation none apk add /tmp/adguardhome-1.0.1-r2.apk
+	check_operation none apk add ./adguardhome.apk
+	check_operation none apk add /tmp/luci-app-adguardhome-3.8.0.apk
+	check_operation none apk del luci-app-adguardhome
+	check_operation none apk add luci-app-adguardhome-manager-test
+	check_operation plugin apk add /tmp/luci-app-adguardhome-manager-4.0.0.apk
+	check_operation plugin apk upgrade luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn
+	check_operation plugin apk add 'luci-app-adguardhome-manager@custom=4.0.0'
 	check_operation none apk upgrade --repository adguardhome other
 	check_operation none apk add --virtual adguardhome unrelated
 	check_operation none apk upgrade adguardhome-helper
@@ -157,121 +157,39 @@ assert_events() {
 	done
 )
 
-# A lowercase package install must not run over an active RAM writer.
-# If a download fails or an all-package transaction retains this core,
-# the post hook still owes the service that this transaction pre-stopped.
+# The core is no longer an APK. A bare upgrade or named reinstall must
+# neither prestop a RAM generation nor restart one resumed by postinst.
 (
 	TEST_ENABLED=1 TEST_RUNNING=1 TEST_COORDINATOR='{}'
-	run_bounded() {
-		[ "$*" = "180 5 /etc/init.d/AdGuardHome stop" ] || exit 1
-		record prestop
-		[ "$APK_TEST_FAILURE" != prestop ] || return 1
-		TEST_RUNNING=0 TEST_COORDINATOR=""
-		[ "$APK_TEST_FAILURE" = stale ] || rm -f "$MEMORY_STATE_FILE"
-	}
-	(
-		reset_events
-		: >"$MEMORY_STATE_FILE.retired"
-		if apk_commit pre-commit core 99; then exit 1; fi
-		assert_events prestop
-		[ -f "$MEMORY_STATE_FILE.retired" ]
-		rm "$MEMORY_STATE_FILE.retired"
-	)
-	for failure in prestop stale; do
-		reset_events
-		: >"$MEMORY_STATE_FILE"
-		APK_TEST_FAILURE=$failure
-		if apk_commit pre-commit core 100 2>"$test_tmp/blocked"; then exit 1; fi
-		assert_events prestop
-		[ -f "$MEMORY_STATE_FILE" ]
-	done
-	install_check() {
-		record recheck
-		[ "$result" = resumed ]
-	}
-	for result in replaced retained interrupted resumed unhealthy replaced-running; do
-		reset_events
-		TEST_RUNNING=1 TEST_COORDINATOR='{}'
-		: >"$MEMORY_STATE_FILE"
-		apk_commit pre-commit core 101
-		grep -qx 'restore:101' "$snapshot"
-		transaction=101
-		case "$result" in
-			replaced) replace_file "$CORE_BINARY"; TEST_RUNNING=1 ;;
-			interrupted) transaction=102 ;;
-			resumed|unhealthy|replaced-running)
-				[ "$result" != replaced-running ] || replace_file "$CORE_BINARY"
-				TEST_RUNNING=1 TEST_COORDINATOR='{}'
-				: >"$MEMORY_STATE_FILE"
-				;;
-		esac
-		apk_commit post-commit core "$transaction"
-		case "$result" in
-			interrupted) assert_events "$(printf 'prestop\nlocked:apk_reconcile_locked 0\nofficial:disable')" ;;
-			resumed) assert_events "$(printf 'prestop\nrecheck\nlocked:apk_reconcile_locked 0\nofficial:disable')" ;;
-			unhealthy) assert_events "$(printf 'prestop\nrecheck\nlocked:apk_reconcile_locked 1\nofficial:disable\norchestrate')" ;;
-			*) assert_events "$(printf 'prestop\nlocked:apk_reconcile_locked 1\nofficial:disable\norchestrate')" ;;
-		esac
-		rm -f "$MEMORY_STATE_FILE"
-	done
-	reset_events
-	TEST_RUNNING=0 TEST_COORDINATOR=""
-	apk_commit pre-commit core 103
-	grep -qx 'stopped:103' "$snapshot"
-	replace_file "$OFFICIAL_SERVICE"
-	TEST_RUNNING=1
-	apk_commit post-commit core 103
-	assert_events "$(printf 'locked:apk_reconcile_locked stopped\nofficial:disable\nstop-wrapper:0')"
-	# A bare APK upgrade can replace just the plugin. Its default_postinst
-	# starts the coordinator, but both official package files stay unchanged.
 	initscript="$test_tmp/plugin"
 	: >"$initscript"
+	: >"$MEMORY_STATE_FILE"
+	run_bounded() { record unexpected-prestop; return 1; }
+	for path in "$CORE_BINARY" "$OFFICIAL_SERVICE" "$initscript"; do
+		reset_events
+		apk_commit pre-commit plugin 101
+		replace_file "$path"
+		apk_commit post-commit plugin 101
+		assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
+		[ -f "$MEMORY_STATE_FILE" ]
+	done
+	rm "$MEMORY_STATE_FILE"
+	uci() { [ "$*" = '-q get aghmanager.config.enabled' ] && echo 1; }
 	for result in plugin unrelated; do
 		reset_events
 		TEST_RUNNING=0 TEST_COORDINATOR=""
-		apk_commit pre-commit core 105
+		apk_commit pre-commit plugin 105
 		grep -qx 'stopped:105' "$snapshot"
 		[ "$result" != plugin ] || replace_file "$initscript"
 		TEST_RUNNING=1 TEST_COORDINATOR='{}'
-		apk_commit post-commit core 105
+		apk_commit post-commit plugin 105
 		if [ "$result" = plugin ]; then
 			assert_events "$(printf 'locked:apk_reconcile_locked stopped\nofficial:disable\nstop-wrapper:0\ndelete-coordinator')"
 		else
-			# No package was replaced. Preserve a concurrent explicit start.
 			assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 		fi
 	done
-	reset_events
-	TEST_RUNNING=1 TEST_COORDINATOR='{}'
-	apk_commit pre-commit core 104
-	apk_commit post-commit core 104
-	assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 )
-
-# Upgrade, same-version reinstall and init-script-only replacement all count
-# as core-package changes, regardless of the configured enabled state.
-for change in upgrade reinstall script-only; do
-	for TEST_ENABLED in 0 1; do
-		TEST_RUNNING="$TEST_ENABLED"
-		reset_events
-		apk_commit pre-commit
-		assert_events ''
-		root_private_file "$snapshot"
-		case "$change" in
-			upgrade) printf 'next version\n' >>"$CORE_BINARY" ;;
-			reinstall) replace_file "$CORE_BINARY" ;;
-			script-only) replace_file "$OFFICIAL_SERVICE" ;;
-		esac
-		apk_commit post-commit
-		[ ! -e "$snapshot" ]
-		if [ "$TEST_ENABLED" = 1 ]; then
-			assert_events "$(printf 'locked:apk_reconcile_locked 1\nofficial:disable\norchestrate')"
-		else
-			assert_events "$(printf 'locked:apk_reconcile_locked 1\nofficial:disable\nstop-wrapper:0\nmonitor')"
-		fi
-		grep -qx "Reconciled AdGuard Home service (enabled $TEST_ENABLED)" "$logs"
-	done
-done
 
 # Matching enabled/running state repairs independent autostart without loading
 # settings or restarting the core. Mismatched state is repaired on first install.
@@ -304,7 +222,7 @@ reset_events
 apk_commit pre-commit
 replace_file "$CORE_BINARY"
 apk_commit pre-commit
-[ "$(cat "$snapshot")" = "$(core_package_fingerprint)" ]
+[ "$(cat "$snapshot")" = "$(core_package_fingerprint "")" ]
 assert_events ''
 apk_commit post-commit
 assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
@@ -328,7 +246,7 @@ done
 for failure in guard config sections disable orchestrate stop monitor lock; do
 	reset_events
 	TEST_ENABLED=1 TEST_RUNNING=1
-	case "$failure" in stop|monitor) TEST_ENABLED=0 TEST_RUNNING=0 ;; esac
+	case "$failure" in stop|monitor) TEST_ENABLED=0 ;; orchestrate) TEST_RUNNING=0 ;; esac
 	apk_commit pre-commit
 	replace_file "$CORE_BINARY"
 	APK_TEST_FAILURE="$failure"
@@ -354,7 +272,7 @@ if apk_commit invalid-phase; then exit 1; fi
 
 # A missing package file must not block apk fix: record its absence, then
 # recognize the repaired file as a change at post-commit.
-for missing_path in "$CORE_BINARY" "$OFFICIAL_SERVICE"; do
+for missing_path in "$OFFICIAL_SERVICE"; do
 	reset_events
 	TEST_ENABLED=1 TEST_RUNNING=0
 	mv "$missing_path" "$missing_path.missing"
@@ -363,7 +281,7 @@ for missing_path in "$CORE_BINARY" "$OFFICIAL_SERVICE"; do
 	assert_events ''
 	mv "$missing_path.missing" "$missing_path"
 	apk_commit post-commit
-	assert_events "$(printf 'locked:apk_reconcile_locked 1\nofficial:disable\norchestrate')"
+	assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable\norchestrate')"
 	[ ! -e "$snapshot" ]
 done
 
@@ -374,7 +292,7 @@ apk_commit pre-commit
 previous_snapshot="$(cat "$snapshot")"
 (
 	ls() {
-		[ "$*" != "-lni $CORE_BINARY" ] || return 1
+		[ "$*" != "-lni $OFFICIAL_SERVICE" ] || return 1
 		command ls "$@"
 	}
 	for phase in pre-commit post-commit; do
@@ -401,7 +319,7 @@ rm -f "$snapshot"
 	apk_commit post-commit
 	assert_events ''
 	grep -q 'Existing AdGuard Home installation is incomplete' "$logs"
-	for path in "$initscript" "$CORE_BINARY"; do
+	for path in "$initscript" "$OFFICIAL_SERVICE"; do
 		apk_commit pre-commit
 		replace_file "$path"
 		if apk_commit post-commit; then exit 1; fi
@@ -463,7 +381,7 @@ rm -f "$snapshot"
 	reset_events
 	network_ready
 	assert_events 'locked:apk_reconcile_locked 0'
-	ln -s missing "$OFFICIAL_RC_DIR/K01adguardhome"
+	ln -s missing "$OFFICIAL_RC_DIR/K01aghmanager"
 	reset_events
 	network_ready
 	assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
@@ -529,7 +447,7 @@ assert_events "$(printf 'locked:apk_reconcile_locked 0\nofficial:disable')"
 		printf 'Name:\tsh\nPPid:\t145\n' >"$test_tmp/parent-status"
 		printf 'stopped:145\n' >"$snapshot"
 		chmod 0600 "$snapshot"
-		action=start APK_SCRIPT=post-upgrade PKG_UPGRADE=1 pkgname=luci-app-adguardhome
+		action=start APK_SCRIPT=post-upgrade PKG_UPGRADE=1 pkgname=luci-app-adguardhome-manager
 		TEST_ENABLED=1 WRAPPER_BOOT=0
 		if apk_preserve_manual_stop; then exit 1; fi
 		: >"$YAML_JOB_RUNTIME_DIR/removing"

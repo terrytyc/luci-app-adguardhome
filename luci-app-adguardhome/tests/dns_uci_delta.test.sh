@@ -86,7 +86,7 @@ dns_port=53335
 
 seed_config() {
 	printf "config dnsmasq 'main'\n option noresolv '1'\n list server '127.0.0.1#53335'\nconfig dhcp 'lan'\n option start '100'\n" | uci import dhcp
-	printf "config luci 'luci'\n option managed_dnsmasq_upstream '53335'\n option managed_dnsmasq_noresolv_present '1'\n option managed_dnsmasq_noresolv_value '1'\n" | uci import adguardhome
+	printf "config luci 'luci'\n option managed_dnsmasq_upstream '53335'\n option managed_dnsmasq_noresolv_present '1'\n option managed_dnsmasq_noresolv_value '1'\n" | uci import aghmanager
 	printf "config redirect '%s'\n option name '%s'\nconfig defaults 'defaults'\n option forward 'REJECT'\n" \
 		"$FIREWALL_SECTION" "$FIREWALL_OWNER_VALUE" | uci import firewall
 }
@@ -101,17 +101,17 @@ seed_config() {
 	# are exercised separately in the OpenWrt installation suite.
 	uci_guard_config_file_valid() { [ -f "$1" ] && [ ! -L "$1" ]; }
 	uci_private() {
-		if [ "$1:$2" = set:adguardhome.config.verbose=1 ]; then
-			[ -z "$(uci changes adguardhome)" ] || return 1
+		if [ "$1:$2" = set:aghmanager.config.verbose=1 ]; then
+			[ -z "$(uci changes aghmanager)" ] || return 1
 			case "$edit" in
-				saved) uci set adguardhome.config.enabled=0 && uci commit adguardhome || return 1 ;;
-				staged) uci set adguardhome.config.extra=draft || return 1 ;;
+				saved) uci set aghmanager.config.enabled=0 && uci commit aghmanager || return 1 ;;
+				staged) uci set aghmanager.config.extra=draft || return 1 ;;
 			esac
 		fi
 		uci_actual -q -c "$uci_private_dir" "$1" "$uci_private_dir/$2"
 	}
 	for edit in saved staged clean; do
-		cat >"$test_tmp/config/adguardhome" <<'CONFIG'
+		cat >"$test_tmp/config/aghmanager" <<'CONFIG'
 config adguardhome 'config'
 	option enabled '1'
 	option verbose '0'
@@ -119,28 +119,28 @@ config adguardhome 'config'
 config luci 'luci'
 	option redirect 'none'
 CONFIG
-		SETTINGS_FILE_REVISION="$(uci_config_revision adguardhome)"
+		SETTINGS_FILE_REVISION="$(uci_config_revision aghmanager)"
 		SETTINGS_CONFLICT=0 rc=0
 		settings_commit_persistent 1 /persistent 1 dnsmasq-upstream 1 120 || rc=$?
 		case "$edit" in
 			clean)
 				[ "$rc:$SETTINGS_CONFLICT" = 0:0 ]
-				[ "$SETTINGS_FILE_REVISION" = "$(uci_config_revision adguardhome)" ]
+				[ "$SETTINGS_FILE_REVISION" = "$(uci_config_revision aghmanager)" ]
 				settings_persistent_matches 1 /persistent 1 dnsmasq-upstream 1 120 ;;
 			saved|staged)
 				[ "$rc:$SETTINGS_CONFLICT" = 1:1 ]
-				[ "$(uci get adguardhome.config.verbose)" = 0 ]
-				[ "$(uci get adguardhome.luci.redirect)" = none ]
+				[ "$(uci get aghmanager.config.verbose)" = 0 ]
+				[ "$(uci get aghmanager.luci.redirect)" = none ]
 				if [ "$edit" = saved ]; then
-					[ "$(uci get adguardhome.config.enabled)" = 0 ]
+					[ "$(uci get aghmanager.config.enabled)" = 0 ]
 				else
-					[ "$(uci get adguardhome.config.extra)" = draft ]
-					[ "$(uci changes adguardhome | wc -l)" -eq 1 ]
-					uci revert adguardhome
+					[ "$(uci get aghmanager.config.extra)" = draft ]
+					[ "$(uci changes aghmanager | wc -l)" -eq 1 ]
+					uci revert aghmanager
 				fi ;;
 		esac
-		[ -z "$(uci changes adguardhome)" ]
-		[ "$(uci get adguardhome.config.extra)" = preserve ]
+		[ -z "$(uci changes aghmanager)" ]
+		[ "$(uci get aghmanager.config.extra)" = preserve ]
 	done
 )
 
@@ -165,14 +165,14 @@ done
 
 # Upstream ownership commits the plugin package too, so protect its CLI delta.
 seed_config
-uci set adguardhome.luci.redirect=none
-before="$(uci changes adguardhome)"
+uci set aghmanager.luci.redirect=none
+before="$(uci changes aghmanager)"
 for operation in set_dnsmasq_upstream clear_managed_dnsmasq_upstream; do
 	if "$operation"; then exit 1; fi
-	[ "$(uci changes adguardhome)" = "$before" ]
+	[ "$(uci changes aghmanager)" = "$before" ]
 	[ -z "$(uci changes dhcp)" ]
 done
-uci revert adguardhome
+uci revert aghmanager
 
 # Pending edits must not hide a committed owned firewall rule from cleanup.
 for pending_change in delete-section delete-owner rename-section change-owner; do
@@ -205,22 +205,22 @@ fi
 # reject it before treating the managed takeover as absent. Malformed plugin
 # UCI is likewise an error, never a successful no-op.
 seed_config
-uci delete adguardhome.luci.managed_dnsmasq_upstream
-before="$(uci changes adguardhome)"
+uci delete aghmanager.luci.managed_dnsmasq_upstream
+before="$(uci changes aghmanager)"
 committed="$(cksum <"$test_tmp/config/dhcp")"
 if clear_managed_dnsmasq_upstream; then exit 1; fi
-[ "$(uci changes adguardhome)" = "$before" ]
+[ "$(uci changes aghmanager)" = "$before" ]
 [ "$(cksum <"$test_tmp/config/dhcp")" = "$committed" ]
-uci revert adguardhome
-printf "config 'unterminated\n" >"$test_tmp/config/adguardhome"
+uci revert aghmanager
+printf "config 'unterminated\n" >"$test_tmp/config/aghmanager"
 if clear_managed_dnsmasq_upstream; then exit 1; fi
 [ "$(cksum <"$test_tmp/config/dhcp")" = "$committed" ]
 seed_config
 
 # An unrelated pending delta must not block a genuine no-op cleanup.
 seed_config
-uci delete adguardhome.luci.managed_dnsmasq_upstream
-uci commit adguardhome
+uci delete aghmanager.luci.managed_dnsmasq_upstream
+uci commit aghmanager
 uci set dhcp.lan.start=222
 before="$(uci changes dhcp)"
 clear_managed_dnsmasq_upstream || exit 1
@@ -243,8 +243,8 @@ clear_managed_dnsmasq_upstream || exit 1
 set_dnsmasq_upstream || exit 1
 [ "$(uci get dhcp.main.server)" = '127.0.0.1#53335' ]
 [ "$(uci get dhcp.main.noresolv)" = 1 ]
-[ "$(uci get adguardhome.luci.managed_dnsmasq_noresolv_present)" = 1 ]
-[ "$(uci get adguardhome.luci.managed_dnsmasq_noresolv_value)" = 1 ]
+[ "$(uci get aghmanager.luci.managed_dnsmasq_noresolv_present)" = 1 ]
+[ "$(uci get aghmanager.luci.managed_dnsmasq_noresolv_value)" = 1 ]
 [ -z "$(uci changes dhcp)" ]
 uci add_list "firewall.$FIREWALL_SECTION.dest_ip=192.0.2.53"
 uci add_list "firewall.$FIREWALL_SECTION.dest_ip=2001:db8::53"
@@ -334,21 +334,21 @@ uci revert firewall
 # resolver must block takeover, while an exact scalar managed value can be
 # removed without losing its recovery marker prematurely.
 printf "config dnsmasq 'main'\n option server '8.8.8.8'\n" | uci import dhcp
-printf "config luci 'luci'\n" | uci import adguardhome
+printf "config luci 'luci'\n" | uci import aghmanager
 if set_dnsmasq_upstream; then
 	printf 'scalar public DNS upstream was accepted\n' >&2
 	exit 1
 fi
 [ "$(uci get dhcp.main.server)" = 8.8.8.8 ]
-[ -z "$(uci changes dhcp)" ] && [ -z "$(uci changes adguardhome)" ]
+[ -z "$(uci changes dhcp)" ] && [ -z "$(uci changes aghmanager)" ]
 
 printf "config dnsmasq 'main'\n option noresolv '1'\n option server '127.0.0.1#53335'\n" |
 	uci import dhcp
 printf "config luci 'luci'\n option managed_dnsmasq_upstream '53335'\n option managed_dnsmasq_noresolv_present '1'\n option managed_dnsmasq_noresolv_value '1'\n" |
-	uci import adguardhome
+	uci import aghmanager
 clear_managed_dnsmasq_upstream || exit 1
 if uci -q get dhcp.main.server ||
-   uci -q get adguardhome.luci.managed_dnsmasq_upstream; then
+   uci -q get aghmanager.luci.managed_dnsmasq_upstream; then
 	exit 1
 fi
 [ "$(uci get dhcp.main.noresolv)" = 1 ]
@@ -372,7 +372,7 @@ fi
 	for test_fault in fail old new delta gone; do
 		fault=setup reloads=0
 		printf "config dnsmasq 'main'\n list server '/test.local/192.0.2.1'\n" | uci import dhcp
-		printf "config luci 'luci'\n" | uci import adguardhome
+		printf "config luci 'luci'\n" | uci import aghmanager
 		set_dnsmasq_upstream
 		uci add_list dhcp.main.server=192.0.2.2
 		uci commit dhcp
@@ -382,7 +382,7 @@ fi
 		reloads=0 fault="$test_fault"
 		if clear_managed_dnsmasq_upstream; then exit 1; fi
 		[ ! -e /proc/self/fd/181 ]
-		[ "$(uci get adguardhome.luci.managed_dnsmasq_upstream)" = 53335 ]
+		[ "$(uci get aghmanager.luci.managed_dnsmasq_upstream)" = 53335 ]
 		if [ "$fault" = fail ]; then
 			[ "$reloads" = 2 ]
 			cmp "$test_tmp/config/dhcp" "$test_tmp/wanted"
@@ -407,14 +407,14 @@ for previous_noresolv in absent 0 1; do
 		printf "config dnsmasq 'main'\n option noresolv '%s'\n" \
 			"$previous_noresolv" | uci import dhcp
 	fi
-	printf "config luci 'luci'\n" | uci import adguardhome
+	printf "config luci 'luci'\n" | uci import aghmanager
 	set_dnsmasq_upstream || exit 1
 	if [ "$previous_noresolv" = absent ]; then
-		[ "$(uci get adguardhome.luci.managed_dnsmasq_noresolv_present)" = 0 ]
-		if uci -q get adguardhome.luci.managed_dnsmasq_noresolv_value; then exit 1; fi
+		[ "$(uci get aghmanager.luci.managed_dnsmasq_noresolv_present)" = 0 ]
+		if uci -q get aghmanager.luci.managed_dnsmasq_noresolv_value; then exit 1; fi
 	else
-		[ "$(uci get adguardhome.luci.managed_dnsmasq_noresolv_present)" = 1 ]
-		[ "$(uci get adguardhome.luci.managed_dnsmasq_noresolv_value)" = \
+		[ "$(uci get aghmanager.luci.managed_dnsmasq_noresolv_present)" = 1 ]
+		[ "$(uci get aghmanager.luci.managed_dnsmasq_noresolv_value)" = \
 			"$previous_noresolv" ]
 	fi
 	clear_managed_dnsmasq_upstream || exit 1
@@ -423,14 +423,14 @@ for previous_noresolv in absent 0 1; do
 	else
 		[ "$(uci get dhcp.main.noresolv)" = "$previous_noresolv" ]
 	fi
-	if uci -q get adguardhome.luci.managed_dnsmasq_noresolv_present ||
-	   uci -q get adguardhome.luci.managed_dnsmasq_noresolv_value; then
+	if uci -q get aghmanager.luci.managed_dnsmasq_noresolv_present ||
+	   uci -q get aghmanager.luci.managed_dnsmasq_noresolv_value; then
 		exit 1
 	fi
 done
 
 printf "config dnsmasq 'main'\n option noresolv '0'\n" | uci import dhcp
-printf "config luci 'luci'\n" | uci import adguardhome
+printf "config luci 'luci'\n" | uci import aghmanager
 TEST_SNAPSHOT_FAIL=1
 if set_dnsmasq_upstream; then
 	printf 'failed takeover unexpectedly succeeded\n' >&2
@@ -439,9 +439,9 @@ fi
 TEST_SNAPSHOT_FAIL=0
 [ "$(uci get dhcp.main.noresolv)" = 0 ]
 if uci -q get dhcp.main.server ||
-   uci -q get adguardhome.luci.managed_dnsmasq_upstream ||
-   uci -q get adguardhome.luci.managed_dnsmasq_noresolv_present ||
-   uci -q get adguardhome.luci.managed_dnsmasq_noresolv_value; then
+   uci -q get aghmanager.luci.managed_dnsmasq_upstream ||
+   uci -q get aghmanager.luci.managed_dnsmasq_noresolv_present ||
+   uci -q get aghmanager.luci.managed_dnsmasq_noresolv_value; then
 	exit 1
 fi
 
@@ -483,7 +483,7 @@ fi
 			uci set "dhcp.main.noresolv=$previous_noresolv"
 			uci commit dhcp
 		fi
-		printf "config luci 'luci'\n" | uci import adguardhome
+		printf "config luci 'luci'\n" | uci import aghmanager
 		restart_calls=0
 		if set_dnsmasq_upstream; then exit 1; fi
 		[ "$restart_calls" = 2 ]
@@ -493,8 +493,8 @@ fi
 		else
 			[ "$(uci get dhcp.main.noresolv)" = "$previous_noresolv" ]
 		fi
-		if uci -q get adguardhome.luci.managed_dnsmasq_upstream; then exit 1; fi
-		[ -z "$(uci changes dhcp)" ] && [ -z "$(uci changes adguardhome)" ]
+		if uci -q get aghmanager.luci.managed_dnsmasq_upstream; then exit 1; fi
+		[ -z "$(uci changes dhcp)" ] && [ -z "$(uci changes aghmanager)" ]
 	done
 )
 
@@ -540,12 +540,12 @@ fi
 	uci revert dhcp
 	memory_durability_barrier() { :; }
 	set_dnsmasq_upstream
-	reload_service_if_present() { uci set adguardhome.luci.redirect=none; }
+	reload_service_if_present() { uci set aghmanager.luci.redirect=none; }
 	if clear_managed_dnsmasq_upstream; then exit 1; fi
-	[ "$(uci changes adguardhome)" = "adguardhome.luci.redirect='none'" ]
-	if uci -q get "$UCI_CONFIG_DIRECTORY/adguardhome.luci.redirect"; then exit 1; fi
-	[ "$(uci get adguardhome.luci.managed_dnsmasq_upstream)" = 53335 ]
-	uci revert adguardhome
+	[ "$(uci changes aghmanager)" = "aghmanager.luci.redirect='none'" ]
+	if uci -q get "$UCI_CONFIG_DIRECTORY/aghmanager.luci.redirect"; then exit 1; fi
+	[ "$(uci get aghmanager.luci.managed_dnsmasq_upstream)" = 53335 ]
+	uci revert aghmanager
 	reload_service_if_present() { :; }
 	clear_managed_dnsmasq_upstream
 )
@@ -554,9 +554,9 @@ fi
 # value to a replacement, even when it is the only remaining dnsmasq section.
 for identity in replacement retry renamed copied-server; do
 	printf "config dnsmasq 'main'\n option noresolv '0'\n" | uci import dhcp
-	printf "config luci 'luci'\n" | uci import adguardhome
+	printf "config luci 'luci'\n" | uci import aghmanager
 	set_dnsmasq_upstream
-	[ "$(uci get dhcp.main.luci_adguardhome_owner)" = "$(uci get adguardhome.luci.managed_dnsmasq_owner)" ]
+	[ "$(uci get dhcp.main.luci_adguardhome_owner)" = "$(uci get aghmanager.luci.managed_dnsmasq_owner)" ]
 	case "$identity" in
 		replacement|copied-server)
 			uci delete dhcp.main
@@ -570,7 +570,7 @@ for identity in replacement retry renamed copied-server; do
 				clear_managed_dnsmasq_upstream
 			else
 				if clear_managed_dnsmasq_upstream; then exit 1; fi
-				[ "$(uci get adguardhome.luci.managed_dnsmasq_upstream)" = 53335 ]
+				[ "$(uci get aghmanager.luci.managed_dnsmasq_upstream)" = 53335 ]
 			fi
 			[ "$(cksum <"$test_tmp/config/dhcp")" = "$original" ]
 			;;
@@ -584,15 +584,15 @@ for identity in replacement retry renamed copied-server; do
 				reload_service_if_present() { return 1; }
 				if clear_managed_dnsmasq_upstream; then exit 1; fi
 				if uci -q get dhcp.moved.server; then exit 1; fi
-				[ "$(uci get adguardhome.luci.managed_dnsmasq_upstream)" = 53335 ]
+				[ "$(uci get aghmanager.luci.managed_dnsmasq_upstream)" = 53335 ]
 			fi
 			reload_service_if_present() { :; }
 			clear_managed_dnsmasq_upstream
 			[ "$(uci get dhcp.new.noresolv)" = 1 ]
 			[ "$(uci get dhcp.moved.noresolv)" = 0 ]
 			if uci -q get dhcp.moved.luci_adguardhome_owner ||
-			   uci -q get adguardhome.luci.managed_dnsmasq_owner ||
-			   uci -q get adguardhome.luci.managed_dnsmasq_upstream; then exit 1; fi
+			   uci -q get aghmanager.luci.managed_dnsmasq_owner ||
+			   uci -q get aghmanager.luci.managed_dnsmasq_upstream; then exit 1; fi
 			;;
 	esac
 done
@@ -601,12 +601,12 @@ done
 # only an authenticated, committed marker, without publishing the delta.
 (
 	printf "config dnsmasq 'main'\n option noresolv '0'\n" | uci import dhcp
-	printf "config luci 'luci'\n" | uci import adguardhome
+	printf "config luci 'luci'\n" | uci import aghmanager
 	set_dnsmasq_upstream
-	uci set adguardhome.luci.memory_writeback_interval=17
-	uci set adguardhome.luci.managed_dnsmasq_upstream=1111
-	pending="$(uci changes adguardhome)"
-	committed="$(cksum <"$test_tmp/config/adguardhome")"
+	uci set aghmanager.luci.memory_writeback_interval=17
+	uci set aghmanager.luci.managed_dnsmasq_upstream=1111
+	pending="$(uci changes aghmanager)"
+	committed="$(cksum <"$test_tmp/config/aghmanager")"
 	load_settings() { return 2; }
 	official_running() { [ "${TEST_RUNNING:-0}" = 1 ]; }
 	ubus() { printf '%s' "${TEST_RESPAWN:-}"; }
@@ -633,16 +633,16 @@ done
 	[ "$(cat "$test_tmp/dns-reloads")" = reload ]
 	[ "$(uci get dhcp.main.noresolv)" = 0 ]
 	if uci -q get dhcp.main.server; then exit 1; fi
-	[ "$(uci changes adguardhome)" = "$pending" ]
-	[ "$(cksum <"$test_tmp/config/adguardhome")" = "$committed" ]
-	uci revert adguardhome
+	[ "$(uci changes aghmanager)" = "$pending" ]
+	[ "$(cksum <"$test_tmp/config/aghmanager")" = "$committed" ]
+	uci revert aghmanager
 	clear_managed_dnsmasq_upstream
-	if uci -q get adguardhome.luci.managed_dnsmasq_upstream; then exit 1; fi
+	if uci -q get aghmanager.luci.managed_dnsmasq_upstream; then exit 1; fi
 )
 
 # The real settings loader must tell monitoring that an ordinary pending edit
 # is busy, without stopping a healthy core or touching DNS/the user's delta.
-printf "config adguardhome 'config'\n option enabled '1'\n option work_dir '/etc/AdGuardHome'\nconfig luci 'luci'\n option redirect 'none'\n" | uci import adguardhome
+printf "config adguardhome 'config'\n option enabled '1'\n option work_dir '/etc/AdGuardHome'\nconfig luci 'luci'\n option redirect 'none'\n" | uci import aghmanager
 UCI_CONFIG_DIRECTORY="$test_tmp/config"
 UCI_DELTA_DIRECTORY="$test_tmp/delta"
 OFFICIAL_SERVICE=/bin/true
@@ -652,9 +652,9 @@ CORE_STOPS=0
 DNS_CLEANUPS=0
 clear_recorded_integration_locked() { DNS_CLEANUPS=$((DNS_CLEANUPS + 1)); }
 wait_for_core_stopped() { CORE_RUNNING=0; CORE_STOPS=$((CORE_STOPS + 1)); }
-uci set adguardhome.luci.memory_writeback_interval=120
-before="$(uci changes adguardhome)"
-committed="$(cksum <"$test_tmp/config/adguardhome")"
+uci set aghmanager.luci.memory_writeback_interval=120
+before="$(uci changes aghmanager)"
+committed="$(cksum <"$test_tmp/config/aghmanager")"
 rc=0
 load_settings light || rc=$?
 [ "$rc:$MONITOR_SETTINGS_READY" = 2:0 ]
@@ -665,22 +665,22 @@ load_settings light || rc=$?
 )
 reconcile_core_locked
 [ "$CORE_RUNNING:$CORE_STOPS:$DNS_CLEANUPS" = 1:0:0 ]
-[ "$(uci changes adguardhome)" = "$before" ]
-[ "$(cksum <"$test_tmp/config/adguardhome")" = "$committed" ]
-uci revert adguardhome
+[ "$(uci changes aghmanager)" = "$before" ]
+[ "$(cksum <"$test_tmp/config/aghmanager")" = "$committed" ]
+uci revert aghmanager
 ensure_managed_config_present
 [ "$CORE_RUNNING:$CORE_STOPS:$DNS_CLEANUPS" = 1:0:0 ]
 
 # A pending edit must not hide an unsafe committed file, and malformed UCI
 # must still fail closed rather than being treated as a harmless busy round.
-uci set adguardhome.luci.memory_writeback_interval=120
-chmod 0666 "$test_tmp/config/adguardhome"
+uci set aghmanager.luci.memory_writeback_interval=120
+chmod 0666 "$test_tmp/config/aghmanager"
 rc=0
 reconcile_core_locked || rc=$?
 [ "$rc:$CORE_RUNNING:$CORE_STOPS:$DNS_CLEANUPS" = 1:0:1:1 ]
-chmod 0600 "$test_tmp/config/adguardhome"
-uci revert adguardhome
-printf "config 'unterminated\n" >"$test_tmp/config/adguardhome"
+chmod 0600 "$test_tmp/config/aghmanager"
+uci revert aghmanager
+printf "config 'unterminated\n" >"$test_tmp/config/aghmanager"
 rc=0
 reconcile_core_locked || rc=$?
 [ "$rc:$CORE_STOPS:$DNS_CLEANUPS" = 1:2:2 ]

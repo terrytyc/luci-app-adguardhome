@@ -32,12 +32,10 @@ tag_version() {
 		*) die "not a stable release tag: $1" ;;
 	esac
 	case "$version" in
-		*[!0-9.r-]*) die "unsafe release tag: $1" ;;
+		*[!0-9.]*) die "not a stable release tag: $1" ;;
 	esac
-	# Manual republication must still work for the last revisioned releases.
 	printf '%s\n' "$version" | grep -Exq \
-		-e '([3-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' \
-		-e '3\.([0-4]\.[0-9]+-r[1-9][0-9]*|5\.0-r1)' ||
+		'([4-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)' ||
 		die "not a stable release tag: $1"
 	printf '%s\n' "$version"
 }
@@ -106,8 +104,8 @@ for package_path in "$current_dir"/*.apk; do
 done
 [ "$package_count" -eq 2 ] ||
 	die 'current release must contain exactly one main and one zh-cn APK'
-main_package=$current_dir/luci-app-adguardhome-$current_version.apk
-i18n_package=$current_dir/luci-i18n-adguardhome-zh-cn-$current_version.apk
+main_package=$current_dir/luci-app-adguardhome-manager-$current_version.apk
+i18n_package=$current_dir/luci-i18n-adguardhome-manager-zh-cn-$current_version.apk
 if [ ! -f "$main_package" ] || [ -L "$main_package" ] ||
    [ ! -f "$i18n_package" ] || [ -L "$i18n_package" ]; then
 	die 'current APK version does not match its release tag'

@@ -35,17 +35,18 @@ jobs:
           set -Eeuo pipefail
           die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-          stable='^v([3-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
-          legacy='^v3\.([0-4]\.[0-9]+-r[1-9][0-9]*|5\.0-r1)$'
           release_list=$(gh api --paginate \
             "repos/$GITHUB_REPOSITORY/releases?per_page=100" \
             --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' |
-            grep -Ex -e "$stable" -e "$legacy" | sort -Vr) ||
+            awk '/^v([4-9]|[1-9][0-9]+)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/' | sort -Vr) ||
             die 'unable to list releases'
           mapfile -t stable_tags < <(printf '%s' "$release_list")
 
           current=${stable_tags[0]:-}
-          [[ -n $current ]] || die 'no stable release tag found'
+          if [[ -z $current ]]; then
+            printf 'No stable manager release yet. Skipping feed publication.\n'
+            exit 0
+          fi
 
           if [[ -n $REQUESTED_TAG && $REQUESTED_TAG != "$current" ]]; then
             printf 'Skipping %s. Latest stable release is %s\n' "$REQUESTED_TAG" "$current"

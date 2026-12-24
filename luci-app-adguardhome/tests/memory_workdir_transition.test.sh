@@ -80,7 +80,7 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 (
 	eval "$normalize_persistent_body"
 	eval "$normalize_body"
-	OFFICIAL_CONFIG=adguardhome
+	OFFICIAL_CONFIG=aghmanager
 	OFFICIAL_SECTION=config
 	UCI_WORK=""
 	UCI_CONFIG=""
@@ -97,16 +97,16 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 	uci_guard_no_delta() { [ "$UCI_DELTA" = 0 ]; }
 	uci() {
 		case "$2:$3" in
-			get:adguardhome.config) printf 'adguardhome\n' ;;
-			get:adguardhome.config.work_dir) printf '%s\n' "$UCI_WORK" ;;
-			get:adguardhome.config.config_file) printf '%s\n' "$UCI_CONFIG" ;;
-			set:adguardhome.config.config_file=*)
+			get:aghmanager.config) printf 'adguardhome\n' ;;
+			get:aghmanager.config.work_dir) printf '%s\n' "$UCI_WORK" ;;
+			get:aghmanager.config.config_file) printf '%s\n' "$UCI_CONFIG" ;;
+			set:aghmanager.config.config_file=*)
 				UCI_CONFIG="${3#*=}"
 				;;
-			commit:adguardhome)
+			commit:aghmanager)
 				COMMIT_COUNT=$((COMMIT_COUNT + 1))
 				;;
-			revert:adguardhome) ;;
+			revert:aghmanager) ;;
 			*) return 1 ;;
 		esac
 	}
@@ -187,7 +187,7 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 	eval "$(function_body "$init_file" settings_restore_config)"
 	eval "$settings_body"
 
-	OFFICIAL_CONFIG=adguardhome
+	OFFICIAL_CONFIG=aghmanager
 	OFFICIAL_SECTION=config
 	OFFICIAL_SERVICE="$service"
 	OLD=/etc/AdGuardHome-old
@@ -203,8 +203,8 @@ retire_line="$(printf '%s\n' "$deactivate_body" |
 	FAIL_NEW=1
 	uci() {
 		case "$3" in
-			adguardhome.config.work_dir) printf '%s\n' "$COMMITTED_WORK" ;;
-			adguardhome.config.config_file) printf '%s/AdGuardHome.yaml\n' "$COMMITTED_WORK" ;;
+			aghmanager.config.work_dir) printf '%s\n' "$COMMITTED_WORK" ;;
+			aghmanager.config.config_file) printf '%s/AdGuardHome.yaml\n' "$COMMITTED_WORK" ;;
 			*) return 1 ;;
 		esac
 	}

@@ -53,24 +53,24 @@ if [ -n "${UCODE:-}" ]; then
 			"$UCODE_LOADER" --library-path "$UCODE_LIBRARY_PATH" "$UCODE" \
 				-L "$ADGUARDHOME_TEST_UCI_ROOT/usr/lib/ucode" "$@"
 		}
-		export TEST_PROCD='{"adguardhome":{"instances":{"a":{"running":true,"pid":20},"b":{"running":false}}}}'
+		export TEST_PROCD='{"aghmanager":{"instances":{"a":{"running":true,"pid":20},"b":{"running":false}}}}'
 		official_running
 		[ "$(official_pid)" = 20 ]
 		if official_stopped; then exit 1; fi
-		TEST_PROCD='{"adguardhome":{"instances":{"a":{"running":true,"pid":20},"b":{"running":true,"pid":30}}}}'
+		TEST_PROCD='{"aghmanager":{"instances":{"a":{"running":true,"pid":20},"b":{"running":true,"pid":30}}}}'
 		official_running
 		if official_pid; then exit 1; fi
-		for TEST_PROCD in '{}' '{"adguardhome":{}}' '{"adguardhome":{"instances":{"a":{"running":false}}}}'; do
+		for TEST_PROCD in '{}' '{"aghmanager":{}}' '{"aghmanager":{"instances":{"a":{"running":false}}}}'; do
 			official_stopped
 			if official_pid; then exit 1; fi
 		done
-		for TEST_PROCD in null bad '{"wrong":{}}' '{"adguardhome":{"instances":null}}' \
-			'{"adguardhome":{"instances":{"a":{}}}}' '{"adguardhome":{"instances":{"a":{"running":"true"}}}}'; do
+		for TEST_PROCD in null bad '{"wrong":{}}' '{"aghmanager":{"instances":null}}' \
+			'{"aghmanager":{"instances":{"a":{}}}}' '{"aghmanager":{"instances":{"a":{"running":"true"}}}}'; do
 			if official_running; then exit 1; else [ "$?" = 2 ]; fi
 			if official_stopped || official_pid; then exit 1; fi
 		done
 		for pid in 0 -1 null '"20"'; do
-			TEST_PROCD='{"adguardhome":{"instances":{"a":{"running":true,"pid":'"$pid"'}}}}'
+			TEST_PROCD='{"aghmanager":{"instances":{"a":{"running":true,"pid":'"$pid"'}}}}'
 			official_running
 			if official_pid; then exit 1; fi
 		done
@@ -101,7 +101,7 @@ descendant_body="$(function_body "$init_file" pid_is_supervised_descendant)"
 	: >"$persistent_work_dir/AdGuardHome.yaml"
 	ubus() {
 		if [ -n "${JSONFILTER_BINARY:-}" ]; then
-			printf '{"adguardhome":{"instances":{"core":{"running":true,"pid":%s,"command":["%s","--config","%s","--work-dir","%s"]}}}}\n' \
+			printf '{"aghmanager":{"instances":{"core":{"running":true,"pid":%s,"command":["%s","--config","%s","--work-dir","%s"]}}}}\n' \
 				"$$" "$CORE_BINARY" "$command_config" "$command_work"
 		else
 			printf '%s\n' "$$" "$CORE_BINARY" --config "$command_config" --work-dir "$command_work"
@@ -203,7 +203,7 @@ descendant_body="$(function_body "$init_file" pid_is_supervised_descendant)"
 [ ! -s "$pid_text_calls" ]
 
 calls="${test_tmp}/calls"
-CORE_BINARY=/usr/bin/AdGuardHome
+CORE_BINARY=/usr/libexec/agh-manager/AdGuardHome
 MEMORY_ACTIVE=0
 LIVE=1
 AUTHENTICATED=1
@@ -440,7 +440,7 @@ fi
 	log_error() { :; }
 	service_enabled=1 MEMORY_ACTIVE=1
 	memory_paths_verified() { :; }
-	PLUGIN_CONFIG=adguardhome PLUGIN_SECTION=luci
+	PLUGIN_CONFIG=aghmanager PLUGIN_SECTION=luci
 	MEMORY_BACKING_WORK_DIR="${test_tmp}/A"
 	MEMORY_DATA_DIR="$MEMORY_WORK_DIR/data"
 	table udp 00000000 07

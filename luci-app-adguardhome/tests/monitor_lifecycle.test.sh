@@ -284,7 +284,7 @@ done
 	chmod 0755 "$OFFICIAL_SERVICE"
 	clear_recorded_integration_locked() { printf 'cleanup\n' >>"$MONITOR_TEST_OFFICIAL_LOG"; }
 	TEST_ENABLED=1 TEST_RUNNING=1 TEST_RAM=0 TEST_MODE=dnsmasq-upstream TEST_COMMIT_FAIL=0
-	ln -s "$OFFICIAL_SERVICE" "$test_tmp/rc.d/S99adguardhome"
+	ln -s "$OFFICIAL_SERVICE" "$test_tmp/rc.d/S99aghmanager"
 	for action in orchestrate_core_locked reload_service; do
 		: >"$MONITOR_TEST_OFFICIAL_LOG"
 		MONITOR_TEST_FAILURE=""
@@ -297,10 +297,10 @@ done
 		[ "$(cat "$MONITOR_TEST_OFFICIAL_LOG")" = disable ]
 		[ "$TEST_RUNNING:$CORE_STARTS" = "1:$previous_starts" ]
 	done
-	rm "$test_tmp/rc.d/S99adguardhome"
-	ln -s "$test_tmp/missing" "$test_tmp/rc.d/K01adguardhome"
+	rm "$test_tmp/rc.d/S99aghmanager"
+	ln -s "$test_tmp/missing" "$test_tmp/rc.d/K01aghmanager"
 	if disable_official_if_linked; then exit 1; fi
-	rm "$test_tmp/rc.d/K01adguardhome"
+	rm "$test_tmp/rc.d/K01aghmanager"
 	rmdir "$test_tmp/rc.d"
 	if disable_official_if_linked; then exit 1; fi
 	mkdir "$test_tmp/rc.d"
@@ -315,12 +315,12 @@ done
 	wait_for_core_stopped() { printf 'wait\n' >>"$MONITOR_TEST_OFFICIAL_LOG"; }
 	adguard_uid_process_exists() { printf 'uid\n' >>"$MONITOR_TEST_OFFICIAL_LOG"; [ "$scenario" = writer ]; }
 	ubus() {
-		[ "$*" = '-t 2 -S call service list {"name":"adguardhome"}' ] || return 1
+		[ "$*" = '-t 2 -S call service list {"name":"aghmanager"}' ] || return 1
 		case "$scenario" in
 			absent|writer) echo '{}' ;;
 			trigger) echo '{"adguardhome":{}}' ;;
-			active) echo '{"adguardhome":{"instances":{"core":{"running":true}}}}' ;;
-			respawn) echo '{"adguardhome":{"instances":{"core":{"running":false}}}}' ;;
+			active) echo '{"aghmanager":{"instances":{"core":{"running":true}}}}' ;;
+			respawn) echo '{"aghmanager":{"instances":{"core":{"running":false}}}}' ;;
 			late) if grep -qx uid "$MONITOR_TEST_OFFICIAL_LOG"; then echo '{"adguardhome":{}}'; else echo '{}'; fi ;;
 			malformed) echo '{' ;;
 			offline) echo '{}'; return 1 ;;

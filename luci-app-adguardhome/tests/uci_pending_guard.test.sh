@@ -30,14 +30,14 @@ extract_hook() {
 	' "$makefile"
 }
 main_hook="$(extract_hook "$main_start")"
-i18n_hook="$(extract_hook 'define Package/luci-i18n-adguardhome-zh-cn/preinst')"
+i18n_hook="$(extract_hook 'define Package/luci-i18n-adguardhome-manager-zh-cn/preinst')"
 [ "$(grep -Fc "$guard_reference" "$makefile")" = 2 ]
 printf '%s\n' "$main_hook" | grep -Fq "$guard_reference"
 printf '%s\n' "$i18n_hook" | grep -Fq "$guard_reference"
 guard_line="$(printf '%s\n' "$main_hook" | grep -nF "$guard_reference" | cut -d: -f1)"
-stop_line="$(printf '%s\n' "$main_hook" | grep -n -m1 -F 'AGHStop /etc/init.d/AdGuardHome' | cut -d: -f1)"
+stop_line="$(printf '%s\n' "$main_hook" | grep -n -m1 -F 'AGH_PLUGIN_UPGRADE=1 /etc/init.d/AdGuardHome stop' | cut -d: -f1)"
 [ "$guard_line" -lt "$stop_line" ]
-i18n_line="$(grep -n '^define Package/luci-i18n-adguardhome-zh-cn/preinst$' "$makefile" | cut -d: -f1)"
+i18n_line="$(grep -n '^define Package/luci-i18n-adguardhome-manager-zh-cn/preinst$' "$makefile" | cut -d: -f1)"
 include_reference="include ${make_dollar}(TOPDIR)/feeds/luci/luci.mk"
 include_line="$(grep -nF "$include_reference" "$makefile" | cut -d: -f1)"
 [ "$i18n_line" -lt "$include_line" ]
