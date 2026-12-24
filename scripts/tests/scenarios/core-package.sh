@@ -16,9 +16,10 @@ cron=/usr/share/luci-app-adguardhome/core-cron.sh
 tab=/etc/crontabs/root
 getstate() { ubus -S call luci.adguardhome get_core_state; }
 op() {
-	local expected="$2" reply n=0
+	local expected="$2" reply submitted n=0
 	reply=$(ubus -S call luci.adguardhome core_action "{\"action\":\"$1\",\"version\":\"${3:-}\",\"update_time\":\"${4:-}\"}")
 	echo "$reply" | grep -q '"accepted":true' || fail "Rejected $1: $reply"
+	submitted=$(jsonfilter -s "$reply" -e '@.token')
 	while :; do
 		state=$(getstate) || fail 'Cannot read manager state'
 		echo "$state" | grep -q '"busy":false' && break
@@ -26,7 +27,8 @@ op() {
 		[ "$n" -lt 60 ] || fail "Stalled operation $1: $state"
 		sleep 1
 	done
-	echo "$state" | grep -q "\"result\":\"$expected\"" &&
+	[ -n "$submitted" ] && [ "$(jsonfilter -s "$state" -e '@.token')" = "$submitted" ] &&
+		echo "$state" | grep -q "\"result\":\"$expected\"" &&
 		echo "$state" | grep -q "\"action\":\"$1\"" || fail "$1 expected $expected, got $state"
 }
 unchanged_yaml() {
@@ -55,14 +57,21 @@ unchanged_yaml() {
 }
 
 scheduled() {
-	local now
-	now=$(date +%H:%M)
+	local now mins receipt manager="${2:-$cmd}"
+	# Exercise a window that is already open. Do not race the real crond
+	# at the minute boundary while this test invokes the worker by hand.
+	set -- "$1" $(date '+%H %M')
+	mins=$(( ((1$2-100)*60 + 1$3-100 + 1440-5) % 1440 ))
+	now=$(printf '%02d:%02d' "$((mins/60))" "$((mins%60))")
 	op "$1" ok '' "$now"
+	receipt=$(jsonfilter -s "$state" -e '@.token')
 	[ "$(jsonfilter -s "$state" -e '@.update_time')" = "$now" ] || fail 'Clock preference lost'
 	# Simulate a new day without changing the shared machine clock.
 	rm -f "$run/scheduled"
-	sh "$cmd" scheduled || fail "Scheduled $1 failed"
+	sh "$manager" scheduled || fail "Scheduled $1 failed"
 	state=$(getstate)
+	[ "$(jsonfilter -s "$state" -e '@.saved_schedule_token')" = "$receipt" ] ||
+		fail 'Scheduled worker displaced the successful schedule receipt'
 	[ -s "$run/scheduled" ] || fail "Scheduled $1 did not complete"
 }
 
@@ -280,7 +289,20 @@ uci revert aghmanager
 # The earlier failed 1.0.4 and rollback are covered above. Simulate a
 # machine with no hold, and exercise the actual scheduled path in RAM.
 rm -f "$base/hold"
-scheduled auto_update
+# Read state inside a service call while ash is waiting for its child.
+# Only the child should have closed the manager's lock descriptors.
+sed 's|^APP=.*|APP=/test/observe-service|' "$cmd" >/test/observed-manager
+cat >/test/observe-service <<'SH'
+#!/bin/sh
+if [ "$1" = check_work_dir ]; then
+	[ ! -e /proc/self/fd/9 ] && ubus -S call luci.adguardhome get_core_state >/test/during-service || exit 1
+fi
+exec /etc/init.d/AdGuardHome "$@"
+SH
+chmod 0755 /test/observe-service
+scheduled auto_update /test/observed-manager
+[ "$(jsonfilter -i /test/during-service -e '@.busy')" = true ] ||
+	fail 'Scheduled installation reported as interrupted during a service call'
 [ "$(jsonfilter -s "$state" -e '@.installed')" = 1.0.3 ] || fail "RAM auto update: $state"
 sh "$cmd" scheduled && [ "$(getstate)" = "$state" ] || fail 'Duplicate same-window action'
 op auto_off ok

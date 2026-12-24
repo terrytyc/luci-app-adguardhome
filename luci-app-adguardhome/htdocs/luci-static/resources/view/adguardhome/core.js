@@ -359,7 +359,7 @@ return view.extend({
 		const time = !schedule ? '' : TIME.test(this.updateTime.value) ? this.updateTime.value : this.state.update_time;
 		this.working = true;
 		this.update(this.state, null, action);
-		let warning, state, token;
+		let warning, state, token, outcome;
 		try {
 			if (action) {
 				const reply = await operation.requestActive(() => callCoreAction(action, version, time), scope);
@@ -385,11 +385,15 @@ return view.extend({
 				undefined, [ action ? 500 : 2000 ]);
 				state = result.snapshot;
 			}
-			if (token && (state?.token !== token || state.action !== action))
+			// Cron may already have replaced the last operation. Use the save
+			// receipt only for this request, leaving the new job's result intact.
+			const receipt = schedule && token && state?.saved_schedule_token === token;
+			outcome = receipt ? 'ok' : state?.result;
+			if (token && !receipt && (state?.token !== token || state.action !== action))
 				warning = UNCONFIRMED;
-			else if (token && state.result === 'busy')
+			else if (token && outcome === 'busy')
 				warning = RESULTS.get('busy');
-			else if (token && schedule && state.result === 'ok' &&
+			else if (token && schedule && outcome === 'ok' &&
 			         (savedPolicy(state) !== action || state.update_time !== time))
 				warning = _('The saved schedule differs from your request. Check the current settings.');
 		} catch (error) {
@@ -406,10 +410,10 @@ return view.extend({
 			this.update(state, schedule ? null : warning);
 			if (schedule) {
 				// Mobile users can be a full screen away from the operation row.
-				const saved = !warning && state?.result === 'ok';
+				const saved = !warning && outcome === 'ok';
 				this.scheduleMessage.className = saved ? 'adguardhome-help' : 'adguardhome-draft';
 				this.scheduleMessage.textContent = saved ? _('Schedule saved.')
-					: warning || RESULTS.get(state?.result) || UNCONFIRMED;
+					: warning || RESULTS.get(outcome) || UNCONFIRMED;
 			}
 		}
 	},

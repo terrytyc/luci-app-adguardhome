@@ -248,6 +248,44 @@ async function main() {
 	}
 
 	{
+		const checked = {
+			...upgrade, token: 'b'.repeat(32), saved_schedule_token: token, update_time: '12:45',
+			action: 'check', check_result: 'network', result: 'network', latest: '', available: false,
+		};
+		for (const [ override, expected ] of [
+			[ {}, /Schedule saved\./ ],
+			[ { update_time: '12:46' }, /differs/ ],
+			[ { auto_update: true }, /differs/ ],
+			[ { saved_schedule_token: '' }, /may still be running/ ],
+			[ { saved_schedule_token: 'c'.repeat(32) }, /may still be running/ ],
+		]) {
+			const { page, writes } = await loadPage([ upgrade, { ...checked, ...override } ]);
+			page.updateTime.value = '12:45';
+			page.updateTime.change();
+			await page.saveSchedule.click();
+			assert.match(page.scheduleMessage.textContent, expected);
+			assert.match(page.values.operation.textContent, /Check for updates.*network access/);
+			assert.match(page.values.checkResult.textContent, /network access/);
+			assert.deepEqual(writes(), [ [ 'core_action', 'auto_on', '', '12:45' ] ]);
+		}
+		const { page } = await loadPage([ upgrade, checked ]);
+		await page.check.click();
+		assert.match(page.notice.textContent, /may still be running/, 'save receipts never confirm other operations');
+	}
+
+	{
+		const installation = { ...current, auto_update: true, token: '', saved_schedule_token: token };
+		const { page, modals } = await loadPage([ upgrade,
+			{ ...installation, busy: true, phase: 'switching' }, { ...installation, result: 'recovered' } ]);
+		page.policy.value = 'auto_update';
+		page.policy.change();
+		page.saveSchedule.click();
+		await modals[0].confirm.click();
+		assert.equal(page.scheduleMessage.textContent, 'Schedule saved.');
+		assert.match(page.values.operation.textContent, /installation.*previous state was restored/);
+	}
+
+	{
 		const { page, writes, modals } = await loadPage([ upgrade, current ], false);
 		assertLocked(page);
 		page.install.click();

@@ -2865,6 +2865,7 @@ const MANAGER_RUN = '/var/run/luci-app-adguardhome-core';
 const MANAGER_COMMAND = '/usr/share/luci-app-adguardhome/core-manager.sh';
 let core_task = null;
 let rejected_core_job = null;
+let saved_schedule_token = '';
 function release_newer(a, b) {
 	if (!a) return false;
 	if (!b || b == 'unknown') return true;
@@ -2892,7 +2893,8 @@ function cron_installed(at) {
 	return index('\n' + (readfile(table, 262144) || '') + '\n', '\n' + line + '\n') >= 0;
 }
 function manager_worker(state) {
-	if (!match(state[0] || '', /^[1-9][0-9]*$/) || !match(state[5] || '', /^[0-9]+$/))
+	if (!state[2] || state[2] == 'idle' || !match(state[0] || '', /^[1-9][0-9]*$/) ||
+	    !match(state[5] || '', /^[0-9]+$/))
 		return false;
 	let proc = '/proc/' + state[0];
 	let fields = split(replace(readfile(proc + '/stat', 1024) || '', /^.*\) /, ''), ' ');
@@ -2905,11 +2907,17 @@ function manager_worker(state) {
 function core_state() {
 	let safe = root_private_directory(lstat(MANAGER_RUN));
 	let state = safe ? manager_record(MANAGER_RUN + '/state') : [];
+	let busy = manager_worker(state);
+	// The worker atomically publishes its terminal record before exiting.
+	// It may have finished between reading the record and observing fd 9.
+	if (state[2] && state[2] != 'idle' && !busy) {
+		state = manager_record(MANAGER_RUN + '/state');
+		busy = manager_worker(state);
+	}
 	let check = safe ? manager_record(MANAGER_RUN + '/check') : [];
 	let stamp = version_key(), installed = '', previous = '';
 	let phase = state[2] || 'idle', action = state[1] || '', result = state[3] || '';
 	let token = match(state[4] || '', /^[0-9a-f]{32}$/) ? state[4] : '';
-	let busy = phase != 'idle' && manager_worker(state);
 	if (!busy && phase != 'idle') {
 		phase = 'idle';
 		result = 'interrupted';
@@ -2957,7 +2965,7 @@ function core_state() {
 	let probe = valid && auto_check && cron_installed(update_time) ? {} : null;
 	let running = service_lookup(probe).running;
 	return {
-		installed, previous: pending ? '' : previous, latest, arch, token,
+		installed, previous: pending ? '' : previous, latest, arch, token, saved_schedule_token,
 		recovery_pending: pending,
 		checked: +check[0] || 0, check_result: check[1] || '',
 		available: !pending && !!arch && release_newer(latest, installed),
@@ -2984,6 +2992,8 @@ function core_action(action, version, update_time) {
 		let child = uloop.process('/bin/sh', [ MANAGER_COMMAND, action, version, update_time ],
 			{ PATH: '/usr/sbin:/usr/bin:/sbin:/bin', AGH_CORE_TOKEN: token }, function(code) {
 				if (code == 75) rejected_core_job = { action, token, generation };
+				// A scheduled run can replace /state before the first LuCI poll.
+				if (code == 0 && index(action, 'auto_') == 0) saved_schedule_token = token;
 				core_task = null;
 				version_cache = null;
 				overview_cache = null;

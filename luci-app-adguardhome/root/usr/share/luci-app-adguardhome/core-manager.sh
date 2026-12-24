@@ -135,9 +135,12 @@ paths() {
 		svc check_work_dir "$WD" && [ -s "$YAML" ]
 	fi
 }
-svc() {
-	AGH_CORE_TRANSACTION=1 AGH_CORE_PREFLIGHT="${AGH_CORE_PREFLIGHT:-0}" "$APP" "$@" 7>&- 8>&- 9>&- >/dev/null 2>&1
-}
+svc() (
+	# ash can temporarily move the parent's redirected descriptors while
+	# waiting. Keep fd 9 visible to the RPC observer for the entire job.
+	export AGH_CORE_TRANSACTION=1 AGH_CORE_PREFLIGHT="${AGH_CORE_PREFLIGHT:-0}"
+	exec "$APP" "$@" 7>&- 8>&- 9>&- >/dev/null 2>&1
+)
 stopped() {
 	local rc=0
 	svc isrunning || rc=$?
