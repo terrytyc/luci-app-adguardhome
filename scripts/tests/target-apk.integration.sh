@@ -56,6 +56,9 @@ esac
 # packages are requested below, so the solver must select the dependencies.
 if [[ ${AGH_SCENARIO:-} != offline && ${AGH_SCENARIO:-} != full-apk ]]; then
 	mkdir -p "$root/usr/libexec/agh-manager" "$root/etc/luci-app-adguardhome-core"
+	# Match the installer even when the signing job uses umask 077.
+	# The core runs as uid 853 and must traverse its binary directory.
+	chmod 0755 "$root/usr/libexec/agh-manager"
 	chmod 0700 "$root/etc/luci-app-adguardhome-core"
 	install -m 0755 "$runtime/root/usr/bin/AdGuardHome" "$root/usr/libexec/agh-manager/AdGuardHome"
 	sha256sum "$runtime/root/usr/bin/AdGuardHome" | awk '{print $1,"1.0.3"}' > "$root/etc/luci-app-adguardhome-core/active"

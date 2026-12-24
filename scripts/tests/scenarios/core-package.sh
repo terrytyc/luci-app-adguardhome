@@ -195,6 +195,33 @@ check_running() {
 		nslookup localhost. 127.0.0.1:53335 >/dev/null || fail "DNS failed after $1"
 }
 
+# procd's service list may already contain the new environment while
+# the old shell still holds a deleted script. Check the actual process.
+monitor_pair() {
+	local name pid script fd found
+	for name in monitor querylog_monitor; do
+		pid=$(ubus -S call service list '{"name":"AdGuardHome"}' |
+			jsonfilter -e "@.AdGuardHome.instances.$name.pid") || return 1
+		[ -n "$pid" ] && [ -d "/proc/$pid" ] || return 1
+		script=/usr/share/luci-app-adguardhome/monitor.sh
+		[ "$name" = monitor ] || script=/usr/share/luci-app-adguardhome/querylog-monitor.sh
+		tr '\0' '\n' <"/proc/$pid/cmdline" | grep -Fx "$1" >/dev/null || return 1
+		found=0
+		for fd in /proc/"$pid"/fd/*; do
+			if [ "$fd" -ef "$script" ]; then found=1; break; fi
+		done
+		[ "$found" = 1 ] || return 1
+		echo "$pid"
+	done
+}
+
+# Simulate the previous build on the first registration, then let real
+# APK reinstall the tested version file and both scripts in place.
+release_file=/usr/share/luci-app-adguardhome/version
+release_id=$(cat "$release_file")
+prior_id=4.0.3
+[ "$prior_id" != "$release_id" ] || fail 'Monitor test must cross a release boundary'
+echo "$prior_id" >"$release_file"
 uci set 'dhcp.@dnsmasq[0].port=5053'
 uci add_list 'dhcp.@dnsmasq[0].listen_address=127.0.0.1'
 uci commit dhcp
@@ -206,6 +233,7 @@ uci commit aghmanager
 "$coordinator" start || fail 'Initial RAM startup'
 saved_yaml=$(sha256sum "$yaml")
 check_running startup
+prior_pair=$(monitor_pair "$prior_id") || fail 'Initial monitor scripts'
 echo initial >"$live"
 chown 853:853 "$live"
 original=$(writer)
@@ -222,6 +250,10 @@ rm "$base/transaction"
 require_success luci-app-adguardhome-manager
 cp /test/staged-release "$release"
 check_running plugin
+current_pair=$(monitor_pair "$release_id") || fail 'Monitor still holds the previous script after APK'
+for old_pid in $prior_pair; do
+	[ ! -d "/proc/$old_pid" ] || fail 'Old monitor survived a manager version change'
+done
 logread | grep -F 'Preserved the verified running core and DNS during manager upgrade' >/dev/null ||
 	fail 'Compatible upgrade did not preserve the live writer'
 [ /proc/self/fd/173 -ef "$work/data" ] && [ "$original" = "$(writer)" ] &&
@@ -233,6 +265,8 @@ apply_luci_settings false
 [ "$(jsonfilter -s "$settings_result" -e '@.ok')" = true ] && [ "$original" = "$(writer)" ] ||
 	fail 'Plugin-only reinstall invalidated the startup fingerprint'
 
+[ "$(monitor_pair "$release_id")" = "$current_pair" ] || fail 'Ordinary Apply replaced current monitors'
+echo 'ok - hot upgrade changed both monitor scripts, ordinary Apply kept their PIDs'
 unchanged_yaml ram
 echo before >"$live"
 echo error >/test/tag

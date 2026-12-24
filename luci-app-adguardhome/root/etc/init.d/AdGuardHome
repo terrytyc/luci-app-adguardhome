@@ -8957,15 +8957,16 @@ monitor_needed() {
 
 declare_monitor_instance() {
 	local command version=""
-	# Refresh only the two shell monitors when their release changes.
-	# The separately supervised core keeps its DNS sockets and RAM writer.
+	# procd may publish new environment metadata while the previous shell
+	# still runs its unlinked script. Include the release in argv so a new
+	# manager replaces just these two instances, never the DNS writer.
 	IFS= read -r version 2>/dev/null </usr/share/luci-app-adguardhome/version || version=""
 	for command in monitor querylog_monitor; do
 		procd_open_instance "$command"
 		if [ "$command" = querylog_monitor ]; then
-			procd_set_param command /bin/sh /usr/share/luci-app-adguardhome/querylog-monitor.sh
+			procd_set_param command /bin/sh /usr/share/luci-app-adguardhome/querylog-monitor.sh "$version"
 		else
-			procd_set_param command /bin/sh /usr/share/luci-app-adguardhome/monitor.sh
+			procd_set_param command /bin/sh /usr/share/luci-app-adguardhome/monitor.sh "$version"
 		fi
 		procd_set_param stdout 1
 		procd_set_param stderr 1

@@ -53,30 +53,32 @@ apk add --upgrade luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-
 
 ### 带核心的单文件 APK
 
-[4.0.3 完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.3/luci-app-adguardhome-manager-4.0.3-r1-x86_64-full.apk) 供 **x86_64 首装** 使用。管理器、简体中文和 [AdGuard Home 官方 Linux amd64 v1.0.3](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) 在同一个包中。插件版本仍是 4.0.3，APK 修订号为 r1。固件打包使用独立的签名索引 `/firmware/packages.adb`，包含完整版及配套中文包。固件首次启动会在本机校验并释放核心。路由器只订阅上方普通源，后续升级保留受管核心。
+[4.0.4 完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.4/luci-app-adguardhome-manager-4.0.4-r1-x86_64-full.apk) 供 **x86_64 首装** 使用。管理器、简体中文和 [AdGuard Home 官方 Linux amd64 v1.0.3](https://github.com/AdguardTeam/AdGuardHome/releases/tag/v1.0.3) 在同一个包中。插件版本仍是 4.0.4，APK 修订号为 r1。固件打包使用独立的签名索引 `/firmware/packages.adb`，包含完整版及配套中文包。固件首次启动会在本机校验并释放核心。路由器只订阅上方普通源，后续升级保留受管核心。
 
-1. 在电脑上下载完整版及其 [.sha256 校验文件](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.3/luci-app-adguardhome-manager-4.0.3-r1-x86_64-full.apk.sha256)。将本项目[签名公钥](keys/public-key.pem)放到路由器的 `/etc/apk/keys/terrytyc-adguardhome.pem`。已配置本项目软件源的设备可复用原公钥。
+1. 在电脑上下载完整版及其 [.sha256 校验文件](https://github.com/terrytyc/luci-app-adguardhome/releases/download/v4.0.4/luci-app-adguardhome-manager-4.0.4-r1-x86_64-full.apk.sha256)。将本项目[签名公钥](keys/public-key.pem)放到路由器的 `/etc/apk/keys/terrytyc-adguardhome.pem`。已配置本项目软件源的设备可复用原公钥。
 2. 在 LuCI 软件包管理器上传完整 APK。安装时不从 GitHub 下载核心。系统仍须已装依赖或能使用匹配的固件软件源，包含 rsync、flock、curl、gpgv2 和 ucode-mod-digest 等。完全断网且缺少依赖时请用下方离线套件。
 3. 在「服务 → AdGuard Home」核对已安装的核心，设置密码和 DNS 集成方式后启用。受管核心和 APK 内的首装归档分开保存，后者约占 12.3 MiB。重装会保留已验证的受管核心。日后通过「核心管理」在线检查或下载新版本仍需访问 GitHub。
 
-**后续更新**　直接上传文件可能把 APK world 锁定在这个文件的摘要。按上文配置好项目软件源后，运行以下命令改为按版本更新，并为将来的轻量主包安装独立中文包。最低版本约束可防止退回较低的 4.0.3 主包。
+**后续更新**　直接上传文件可能把 APK world 锁定在这个文件的摘要。按上文配置好项目软件源后，运行以下命令改为按版本更新，并为将来的轻量主包安装独立中文包。最低版本约束可防止退回较低的 4.0.4 主包。
 
 ```sh
-apk add --upgrade 'luci-app-adguardhome-manager>=4.0.3-r1' luci-i18n-adguardhome-manager-zh-cn
+apk add --upgrade 'luci-app-adguardhome-manager>=4.0.4-r1' luci-i18n-adguardhome-manager-zh-cn
 ```
 
 ### 含官方核心的离线首装
 
-从 [4.0.3 发布页](https://github.com/terrytyc/luci-app-adguardhome/releases/tag/v4.0.3) 下载 `adguardhome-manager-4.0.3-linux-amd64-offline.tar.gz` 和同名的 `.sha256` 校验文件。将两个文件放进路由器上的独立目录，在该目录执行以下命令。
+从 [4.0.4 发布页](https://github.com/terrytyc/luci-app-adguardhome/releases/tag/v4.0.4) 下载 `adguardhome-manager-4.0.4-linux-amd64-offline.tar.gz` 和同名的 `.sha256` 校验文件。将两个文件放进路由器上的独立目录，在该目录执行以下命令。
 
 ```sh
-file=adguardhome-manager-4.0.3-linux-amd64-offline.tar.gz
+file=adguardhome-manager-4.0.4-linux-amd64-offline.tar.gz
 sha256sum -c "$file.sha256" && tar -xzf "$file" && sh "${file%.tar.gz}/install.sh"
 ```
 
 适用范围为已带 LuCI、dnsmasq、fw4 和 APK 的 OpenWrt / ImmortalWrt 25.12 x86_64 系统。套件含签名插件、中文包、固定版本的附加依赖和官方 1.0.3 核心归档。安装时仅使用套件内的签名索引，在本地复核归档摘要、官方签名及版本。系统依赖不匹配时会停止安装。脚本不会替换已有可信核心，不会自动启用全新服务，不会写入长期软件源配置。自编译固件已预置受管核心时无需重复安装。
 
 ### 更新和回滚
+
+4.0.4 在管理器版本变化时让系统重新载入两个监控脚本。满足热升级条件时，核心和 DNS 仍可持续运行。普通应用不会重复替换同版本监控。
 
 插件和中文包通过 APK 更新。核心管理页可检查最新稳定版、安装、升级及回滚。默认每天按路由器本地时间 04:00 检查一次，安装前需要手动确认。下载包校验 SHA-256，解压后再验证官方二进制签名。切换运行中的核心会短暂停服。**手动回滚同时恢复相应版本的 YAML 和 data，之后的修改可能丢失。**
 

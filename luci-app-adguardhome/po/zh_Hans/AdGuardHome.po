@@ -1,6 +1,6 @@
 msgid ""
 msgstr ""
-"Project-Id-Version: luci-app-adguardhome-manager 4.0.3\n"
+"Project-Id-Version: luci-app-adguardhome-manager 4.0.4\n"
 "PO-Revision-Date: 2026-12-24 17:00+0800\n"
 "Last-Translator: terrytyc\n"
 "Language-Team: Chinese (Simplified)\n"

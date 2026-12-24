@@ -14,10 +14,11 @@ trap 'rm -rf "$test_tmp"' EXIT HUP INT TERM
 # shellcheck disable=SC1090
 . "$script_dir/lib/function-body.sh"
 YAML_JOB_RUNTIME_DIR="$test_tmp"
+printf '4.0.4\n' > "$test_tmp/version"
 for name in official_unregistered \
 	record_ready_core_runtime monitor_needed declare_monitor_instance sync_monitor_instance installation_complete apk_preserve_manual_stop start_service \
 	finish_core_start orchestrate_core_locked reconcile_core_locked monitor_interval_locked; do
-	eval "$(function_body "$init_file" "$name")"
+	eval "$(function_body "$init_file" "$name" | sed "s|/usr/share/luci-app-adguardhome/version|$test_tmp/version|g")"
 done
 
 initscript=/etc/init.d/AdGuardHome
@@ -147,8 +148,8 @@ procd_close_service
 TEST_ENABLED=1
 orchestrate_core_locked
 read_monitor_state
-expected="monitor|command /bin/sh /usr/share/luci-app-adguardhome/monitor.sh|stdout 1|stderr 1|respawn 3600 5 0|term_timeout 5"
-expected="$expected;querylog_monitor|command /bin/sh /usr/share/luci-app-adguardhome/querylog-monitor.sh|stdout 1|stderr 1|respawn 3600 5 0|term_timeout 5"
+expected="monitor|command /bin/sh /usr/share/luci-app-adguardhome/monitor.sh 4.0.4|stdout 1|stderr 1|env AGH_MONITOR_VERSION=4.0.4|respawn 3600 5 0|term_timeout 5"
+expected="$expected;querylog_monitor|command /bin/sh /usr/share/luci-app-adguardhome/querylog-monitor.sh 4.0.4|stdout 1|stderr 1|env AGH_MONITOR_VERSION=4.0.4|respawn 3600 5 0|term_timeout 5"
 [ "$LIVE_DEFINITION" = "$expected" ]
 [ "$MONITOR_STARTS:$MONITOR_PID:$CORE_STARTS" = 1:1:1 ]
 orchestrate_core_locked
