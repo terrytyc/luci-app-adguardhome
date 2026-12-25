@@ -69,8 +69,28 @@ if [[ -n ${3:-} ]]; then
 	bash "$repo/scripts/offline/input.sh" "$runtime" "$input"
 	export APK_SIGNING_KEY_B64
 	APK_SIGNING_KEY_B64=$(base64 <"$temporary/private.pem" | tr -d '\n')
-	sh "$repo/scripts/offline/build.sh" "$apk" "$temporary/keys/public-key.pem" \
-		"$temporary/feed" "$input" "$temporary/offline" "$version"
+	# The release image can sign and verify, but its older apk cannot
+	# resolve version constraints. No second network dependency for this test.
+	cat >"$temporary/signer" <<'SH'
+#!/bin/sh
+for arg do
+	[ "$arg" != fetch ] || exit 1
+done
+exec "$TEST_APK" "$@"
+SH
+	chmod +x "$temporary/signer"
+	build_offline() {
+		TEST_APK="$apk" sh "$repo/scripts/offline/build.sh" "$temporary/signer" \
+			"$temporary/keys/public-key.pem" "$temporary/feed" "$1" "$2" "$version"
+	}
+	mkdir "$temporary/tampered"
+	cp -r "$input/." "$temporary/tampered/"
+	printf x >>"$temporary/tampered/apk-tools-static.apk"
+	if build_offline "$temporary/tampered" "$temporary/rejected" >"$temporary/tampered.log" 2>&1; then
+		echo 'FAIL: changed resolver archive accepted' >&2
+		exit 1
+	fi
+	build_offline "$input" "$temporary/offline"
 	unset APK_SIGNING_KEY_B64
 	AGH_OFFLINE_BUNDLE="$temporary/offline/adguardhome-manager-$version-linux-amd64-offline.tar.gz" \
 		AGH_SCENARIO=offline bash "$repo/scripts/tests/target-apk.integration.sh" "$runtime" "$packages"

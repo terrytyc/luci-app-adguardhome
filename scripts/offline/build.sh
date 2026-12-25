@@ -18,14 +18,17 @@ unset APK_SIGNING_KEY_B64
 cp "$pub" "$dest/keys/public-key.pem"
 cp "$feed"/luci-*-"$version".apk "$repo/"
 "$apk" --keys-dir "$dest/keys" verify "$repo/"*.apk >/dev/null
-# Re-establish trust from the pinned rootfs, never from an artifact-supplied key.
-awk '$1=="fetch" && ($2=="rootfs.tar.gz" || $2=="core.tar.gz") {
+# Re-establish trust from source pins, never from an artifact-supplied key.
+awk '$1=="fetch" && ($2=="rootfs.tar.gz" || $2=="core.tar.gz" || $2=="apk-tools-static.apk") {
 	print $3 "  " $2
 }' "$scripts/prepare-test-runtime.sh" >"$tmp/hashes"
-[ "$(wc -l <"$tmp/hashes")" -eq 2 ]
+[ "$(wc -l <"$tmp/hashes")" -eq 3 ]
 (cd "$input" && sha256sum -c "$tmp/hashes" >/dev/null)
 input=$(cd "$input" && pwd -P)
-sh "$scripts/openwrt-deps.sh" "$apk" "$tmp/deps" "$input/rootfs.tar.gz" "$input"
+# Alpine 3.23's original apk cannot fetch version constraints. Replay with
+# the exact verified resolver used in CI, independently of the signing tool.
+tar -xzf "$input/apk-tools-static.apk" -C "$tmp" sbin/apk.static
+sh "$scripts/openwrt-deps.sh" "$tmp/sbin/apk.static" "$tmp/deps" "$input/rootfs.tar.gz" "$input"
 cp "$tmp/deps/base/"*.apk "$tmp/deps/packages/"*.apk "$repo/"
 cp "$input/core.tar.gz" "$dest/AdGuardHome_linux_amd64.tar.gz"
 # System dependencies retain their original bytes. The signed index binds
