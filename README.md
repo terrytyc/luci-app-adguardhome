@@ -6,13 +6,13 @@
 
 适用于 x86_64 的 OpenWrt / ImmortalWrt 25.12 及以上（APK）。安装会停用系统自带的 AdGuard Home 服务。
 
-1. 将[签名公钥](https://terrytyc.github.io/luci-app-adguardhome/public-key.pem)保存到路由器的 `/etc/apk/keys/terrytyc-adguardhome.pem`。
+1. 下载[签名公钥](https://terrytyc.github.io/luci-app-adguardhome/public-key.pem)，改名为 `terrytyc-adguardhome.pem`，用 LuCI 文件管理器上传到 `/etc/apk/keys/`。
 2. 下载[完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/latest)（`*-full.apk`，含核心和中文），在 LuCI 软件包管理器上传安装。
 3. 打开 **服务 → AdGuard Home**，选择运行模式和 DNS 集成模式。
 
 首次使用默认模板时，AdGuard Home 管理界面的用户名和密码均为 `admin`。请先在 LuCI 中修改密码，再启用服务。已有配置沿用原账号和密码。
 
-[软件源安装](docs/install.md) · [离线安装](scripts/offline/README.md)
+[安装指南（手动上传、LuCI 软件源、SSH）](docs/install.md) · [离线安装](scripts/offline/README.md)
 
 ## DNS 集成模式
 
