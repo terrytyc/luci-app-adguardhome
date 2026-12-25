@@ -6,13 +6,44 @@
 
 适用于 x86_64 的 OpenWrt / ImmortalWrt 25.12 及以上（APK）。安装会停用系统自带的 AdGuard Home 服务。
 
-1. 下载[签名公钥](https://terrytyc.github.io/luci-app-adguardhome/public-key.pem)，改名为 `terrytyc-adguardhome.pem`，用 LuCI 文件管理器上传到 `/etc/apk/keys/`。
-2. 下载[完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/latest)（`*-full.apk`，含核心和中文），在 LuCI 软件包管理器上传安装。
-3. 打开 **服务 → AdGuard Home**，选择运行模式和 DNS 集成模式。
+已装旧插件 `luci-app-adguardhome` 的用户，请先停服回写、备份数据，再卸载旧插件和中文包。
+
+### 1. 添加签名公钥（二选一）
+
+**LuCI**　下载[公钥](https://terrytyc.github.io/luci-app-adguardhome/public-key.pem)，改名为 `terrytyc-adguardhome.pem`，在 **系统 → 文件管理器** 中上传到 `/etc/apk/keys/`。
+
+**SSH**　已添加公钥可跳过。
+
+```sh
+wget -O /etc/apk/keys/terrytyc-adguardhome.pem https://terrytyc.github.io/luci-app-adguardhome/public-key.pem
+```
+
+### 2. 安装插件（三选一）
+
+**手动上传**　下载[完整版 APK](https://github.com/terrytyc/luci-app-adguardhome/releases/latest)（`*-full.apk`，含核心和中文包），在 **系统 → 软件包 → 上传软件包** 中安装。
+
+**LuCI 软件源**　打开 **系统 → 软件包 → 配置 apk**，在 `customfeeds.list` 末尾另起一行添加以下地址。已有该地址请勿重复添加。
+
+```text
+https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb
+```
+
+保存后点击 **更新列表**，安装 `luci-app-adguardhome-manager` 和 `luci-i18n-adguardhome-manager-zh-cn`。
+
+**SSH 软件源**　已添加软件源时只执行第二行。
+
+```sh
+echo 'https://terrytyc.github.io/luci-app-adguardhome/packages/packages.adb' > /etc/apk/repositories.d/terrytyc-adguardhome.list
+apk update && apk add --upgrade luci-app-adguardhome-manager luci-i18n-adguardhome-manager-zh-cn
+```
+
+通过软件源首次安装轻量版后，请到 **服务 → AdGuard Home → 核心管理** 安装核心。
+
+打开 **服务 → AdGuard Home**，选择运行模式和 DNS 集成模式。
 
 首次使用默认模板时，AdGuard Home 管理界面的用户名和密码均为 `admin`。请先在 LuCI 中修改密码，再启用服务。已有配置沿用原账号和密码。
 
-[安装指南（手动上传、LuCI 软件源、SSH）](docs/install.md) · [离线安装](scripts/offline/README.md)
+[离线安装](scripts/offline/README.md)
 
 ## DNS 集成模式
 
