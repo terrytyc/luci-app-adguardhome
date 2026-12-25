@@ -87,9 +87,21 @@ grep -Fq -- '--name "full-apk-$TEST_ARTIFACT_ATTEMPT" --dir release/full' "$work
 	grep -Fq 'release/bundle/* release/full/*' "$workflow" &&
 	grep -Fq 'name: full-apk-${{ github.run_attempt }}' "$repo/.github/workflows/test.yml" ||
 	die 'signed bootstrap APK must come from the same passing test attempt'
-grep -Fq 'branches: [main]' "$repo/.github/workflows/test.yml" || die 'tests must run on main pushes'
-grep -Fq '  pull_request:' "$repo/.github/workflows/test.yml" || die 'tests must run on pull requests'
-! grep -Eq '^ +tags:' "$repo/.github/workflows/test.yml" || die 'release tags must not duplicate commit tests'
+python3 - "$repo/.github/workflows/test.yml" <<'PY'
+import sys
+import yaml
+
+# BaseLoader keeps the YAML key "on" as a string.
+with open(sys.argv[1], encoding="utf-8") as stream:
+    events = yaml.load(stream, Loader=yaml.BaseLoader)["on"]
+docs = ["README.md", "docs/**/*.md"]
+if events != {
+    "push": {"branches": ["main"], "paths-ignore": docs},
+    "pull_request": {"paths-ignore": docs},
+    "workflow_dispatch": "",
+}:
+    sys.exit("FAIL: only standalone documentation may skip push/PR tests; manual tests must remain available")
+PY
 ! grep -REq 'uses: [^ ]+@v[0-9]' "$repo/.github/workflows" ||
 	die 'workflow actions must use immutable commits'
 ! grep -Fq "if: github.event_name != 'pull_request'" "$repo/.github/workflows/test.yml" ||

@@ -3,7 +3,14 @@ name: Test
 on:
   push:
     branches: [main]
+    # scripts/offline/README.md ships in the bundle and must still be tested.
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**/*.md'
   pull_request:
+    paths-ignore:
+      - 'README.md'
+      - 'docs/**/*.md'
   workflow_dispatch:
 
 permissions:
