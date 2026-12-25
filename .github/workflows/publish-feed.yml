@@ -157,7 +157,7 @@ jobs:
         run: |
           set -euo pipefail
           rt="$RUNNER_TEMP/release-runtime"
-          bash scripts/prepare-test-runtime.sh "$rt"
+          bash scripts/prepare-test-runtime.sh "$rt" release/offline-input
           sudo env AGH_SCENARIO=full-apk AGH_FULL_KEY="$PWD/keys/public-key.pem" \
             bash scripts/tests/target-apk.integration.sh "$rt" "$PWD/release/full"
           (cd release/full && sha256sum -c *.sha256)

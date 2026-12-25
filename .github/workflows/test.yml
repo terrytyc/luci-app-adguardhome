@@ -51,8 +51,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install --no-install-recommends -y busybox-static python3-yaml zstd rsync nftables
 
-      - name: Prepare pinned OpenWrt and APK test tools
+      - name: Prepare pinned runtime and authenticated OpenWrt packages
         run: bash scripts/prepare-test-runtime.sh "$RUNNER_TEMP/luci-full-runtime"
+
+      - name: Replay the signed indexes offline and reject corrupt inputs
+        run: bash scripts/tests/openwrt-deps.integration.sh "$RUNNER_TEMP/luci-full-runtime"
 
       - name: Check short DNS outages in a private network namespace
         run: sudo bash scripts/tests/dns-retry.integration.sh "$RUNNER_TEMP/luci-full-runtime"

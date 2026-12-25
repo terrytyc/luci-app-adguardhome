@@ -46,14 +46,18 @@ elif [[ $fixture == core.py ]]; then
     echo 'f622682848b33677adb2b6ad08264618a2ae0a01da486a93fd8cd91186b3d153  dnsmasq-2.91.tar.xz' >>"$work/SHA256SUMS"
 fi
 if [[ -f $work/lan.sh || $fixture == core.py ]]; then
-    cp -- "$1/adguardhome.apk" "$work/"
-    # The original 1.0.1-r2 builds and current 1.0.3-r1 fixture were checked
-    # against signed OpenWrt indexes.
+    if [[ -d $1/vendor ]]; then
+        cp -- "$1/vendor"/adguardhome-*.apk "$work/adguardhome.apk"
+    else
+        cp -- "$1/adguardhome.apk" "$work/"
+    fi
+    # Historical experiments accept only the reviewed 1.0.1-r2 and 1.0.3-r1 builds.
     digest=$(sha256sum "$work/adguardhome.apk")
     case ${digest%% *} in
         f4460bec8a90903465838a2297290dfe3b05b975240e0c336f2d6fa4158da6e2|\
         f8e6d629a835f7d779b5834f49d30829fbc945f1cf2e365d13bd6a7c3eb2a78e|\
-        9dd013481881ef01a4344c5bdf8dcfeafc964fa57adb627a2b564995e736266d) ;;
+        9dd013481881ef01a4344c5bdf8dcfeafc964fa57adb627a2b564995e736266d|\
+        9243923ab696867675683390d263fc5c3c0fa4c8c935d3ea3f0ed5466b10cab1) ;;
         *) echo "unexpected test adguardhome.apk" >&2; exit 1 ;;
     esac
     printf '%s  adguardhome.apk\n' "${digest%% *}" >>"$work/SHA256SUMS"

@@ -29,7 +29,7 @@ case "${AGH_SCENARIO:-}" in
 		# available. Only the bundled, signed APK may supply the application.
 		[[ ${AGH_FULL_KEY:?} == /* && ${main[0]} == *-x86_64-full.apk ]]
 		mkdir "$root/test/deps"
-		cp "$runtime"/{digest,flock,rsync,libacl,libattr,libpopt0}.apk "$runtime"/extra/*.apk "$root/test/deps/"
+		cp "$runtime"/deps/{base,packages}/*.apk "$root/test/deps/"
 		cp "$AGH_FULL_KEY" "$root/etc/apk/keys/agh-manager.pem"
 		cp "${main[0]}" "$root/test/upload.apk"
 		sha256sum "$runtime/root/usr/bin/AdGuardHome" | awk '{print $1 "  /usr/libexec/agh-manager/AdGuardHome"}' >"$root/test/core.sha256"
@@ -52,8 +52,7 @@ case "${AGH_SCENARIO:-}" in
 		;;
 	*) echo "Unknown target APK scenario" >&2; exit 1 ;;
 esac
-# Give each pinned dependency its repository filename. Only the release
-# packages are requested below, so the solver must select the dependencies.
+# Only request the release packages below, so the solver must select the dependencies.
 if [[ ${AGH_SCENARIO:-} != offline && ${AGH_SCENARIO:-} != full-apk ]]; then
 	mkdir -p "$root/usr/libexec/agh-manager" "$root/etc/luci-app-adguardhome-core"
 	# Match the installer even when the signing job uses umask 077.
@@ -63,22 +62,13 @@ if [[ ${AGH_SCENARIO:-} != offline && ${AGH_SCENARIO:-} != full-apk ]]; then
 	install -m 0755 "$runtime/root/usr/bin/AdGuardHome" "$root/usr/libexec/agh-manager/AdGuardHome"
 	sha256sum "$runtime/root/usr/bin/AdGuardHome" | awk '{print $1,"1.0.3"}' > "$root/etc/luci-app-adguardhome-core/active"
 	chmod 0600 "$root/etc/luci-app-adguardhome-core/active"
-	cp "$runtime/extra/"*.apk "$root/test/"
-	dependencies=("$runtime"/{digest,flock,rsync,libacl,libattr,libpopt0}.apk)
+	cp "$runtime"/deps/{base,packages}/*.apk "$root/test/"
 	if [[ ${AGH_SCENARIO:-} == coexist ]]; then
-		dependencies+=("$runtime/adguardhome.apk")
+		cp "$runtime"/vendor/adguardhome-*.apk "$root/test/"
 	elif [[ ${AGH_SCENARIO:-} == core-package ]]; then
 		# Exercise both upstream executables with the same packaging and version format.
 		tar -xOzf "$runtime/oldcore.tar.gz" ./AdGuardHome/AdGuardHome >"$root/test/oldcore"
 	fi
-	for source in "${dependencies[@]}"; do
-		name=$("$apk" adbdump --format yaml "$source" | awk '
-			/^  name: / { name=$2 }
-			/^  version: / { version=$2 }
-			END { print name "-" version }')
-		[[ $name =~ ^[a-z0-9.-]+-[0-9A-Za-z.+_~-]+$ ]]
-		cp "$source" "$root/test/$name.apk"
-	done
 	cp "${main[0]}" "${locale[0]}" "$root/test/"
 	"$apk" mkndx --allow-untrusted --output "$root/test/packages.adb" "$root/test/"*.apk
 fi
@@ -204,8 +194,7 @@ if [ "${AGH_SCENARIO:-}" = coexist ]; then
 		/etc/capabilities/adguardhome.json /etc/sysctl.d/50-adguardhome.conf >/test/official.sha256
 fi
 if [ "${AGH_SCENARIO:-}" = full-apk ]; then
-	# The pinned system packages are independent of the upload and have
-	# already been hash checked by prepare-test-runtime.sh.
+	# The system packages were authenticated against the OpenWrt indexes.
 	apk --network=no --repositories-file /dev/null --allow-untrusted add /test/deps/*.apk >/tmp/deps.log 2>&1 ||
 		fail 'Could not prepare the system dependencies'
 	full_apk() { apk --network=no --repositories-file /dev/null "$@"; }

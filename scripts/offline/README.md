@@ -4,4 +4,4 @@
 
 首次安装会在本地验证并安装官方 1.0.3 核心，已有可信受管核心会保留。默认关闭服务，进入 LuCI 的“服务 → AdGuard Home”设置密码并确认 DNS 模式后启用。升级现有管理器请使用正式签名软件源。安装前请备份配置和数据，移除旧版 LuCI 插件。独立安装的旧核心服务会被停用。
 
-官方核心归档保留上游签名和许可文件。依赖的版本和来源见同版源码 scripts/prepare-test-runtime.sh，项目源码见 https://github.com/terrytyc/luci-app-adguardhome 。
+官方核心归档保留上游签名和许可文件。依赖来自 OpenWrt 签名软件源，实际版本见 `packages/` 下的文件名，最低版本见[项目](https://github.com/terrytyc/luci-app-adguardhome)同版源码中的 `scripts/openwrt-deps.sh`。

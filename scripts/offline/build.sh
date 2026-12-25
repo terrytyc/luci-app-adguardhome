@@ -18,22 +18,16 @@ unset APK_SIGNING_KEY_B64
 cp "$pub" "$dest/keys/public-key.pem"
 cp "$feed"/luci-*-"$version".apk "$repo/"
 "$apk" --keys-dir "$dest/keys" verify "$repo/"*.apk >/dev/null
-# Verify every input against this commit, even after an artifact transfer.
-awk '$1=="fetch" && ($2 ~ /^extra\// || $2 ~ /^(digest|flock|rsync|libacl|libattr|libpopt0)\.apk$/ || $2=="core.tar.gz") {
-	sub(/^extra\//,"",$2); print $3 "  " $2
+# Re-establish trust from the pinned rootfs, never from an artifact-supplied key.
+awk '$1=="fetch" && ($2=="rootfs.tar.gz" || $2=="core.tar.gz") {
+	print $3 "  " $2
 }' "$scripts/prepare-test-runtime.sh" >"$tmp/hashes"
-[ "$(wc -l <"$tmp/hashes")" -eq 19 ]
+[ "$(wc -l <"$tmp/hashes")" -eq 2 ]
 (cd "$input" && sha256sum -c "$tmp/hashes" >/dev/null)
-while read -r hash name; do
-	file=$input/$name
-	if [ "$name" = core.tar.gz ]; then
-		cp "$file" "$dest/AdGuardHome_linux_amd64.tar.gz"
-		continue
-	fi
-	pkg=$("$apk" adbdump --format yaml "$file" | awk '/^  name: / {n=$2} /^  version: / {v=$2} END{print n "-" v}')
-	case "$pkg" in ''|-*|*[!a-zA-Z0-9._+~-]*) exit 1;; esac
-	cp "$file" "$repo/$pkg.apk"
-done <"$tmp/hashes"
+input=$(cd "$input" && pwd -P)
+sh "$scripts/openwrt-deps.sh" "$apk" "$tmp/deps" "$input/rootfs.tar.gz" "$input"
+cp "$tmp/deps/base/"*.apk "$tmp/deps/packages/"*.apk "$repo/"
+cp "$input/core.tar.gz" "$dest/AdGuardHome_linux_amd64.tar.gz"
 # System dependencies retain their original bytes. The signed index binds
 # them to this isolated repository, never to the normal two-package feed.
 "$apk" mkndx --allow-untrusted --sign-key "$tmp/private.pem" --output "$repo/packages.adb" "$repo/"*.apk

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: Apache-2.0
-# Collect only the pinned, solver-tested extra packages and official archive.
+# Preserve the tested indexes for offline verification in the signing job.
 set -euo pipefail
 runtime=$1
 out=$2
 mkdir -m 0755 "$out"
-for file in "$runtime"/{digest,flock,rsync,libacl,libattr,libpopt0}.apk "$runtime"/extra/*.apk "$runtime/core.tar.gz"; do
-	cp "$file" "$out/"
-	chmod 0644 "$out/${file##*/}"
+install -m 0644 "$runtime"/{core.tar.gz,rootfs.tar.gz,apk-tools-static.apk} "$out/"
+for repo in base packages; do
+	mkdir -m 0755 "$out/$repo"
+	install -m 0644 "$runtime/deps/$repo"/{packages.adb,*.apk} "$out/$repo/"
 done

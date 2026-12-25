@@ -78,6 +78,8 @@ grep -Fq -- '--name "offline-input-$TEST_ARTIFACT_ATTEMPT" --dir release/offline
 	die 'offline inputs must come from the same successful job attempt'
 grep -Fq 'name: offline-input-${{ github.run_attempt }}' "$repo/.github/workflows/test.yml" ||
 	die 'offline inputs are missing'
+grep -Fq 'bash scripts/prepare-test-runtime.sh "$rt" release/offline-input' "$workflow" ||
+	die 'release verification must replay the tested OpenWrt packages'
 grep -Fq 'gh release upload "$CURRENT_TAG" site/packages/*.apk release/bundle/*' "$workflow" ||
 	die 'tested offline bundle and checksum are missing from the release'
 grep -Fq -- '--name "full-apk-$TEST_ARTIFACT_ATTEMPT" --dir release/full' "$workflow" &&
