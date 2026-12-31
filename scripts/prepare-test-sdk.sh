@@ -15,10 +15,10 @@ repo=$2
 archive=$(mktemp "${TMPDIR:-/tmp}/openwrt-sdk.XXXXXX")
 trap 'rm -f -- "$archive"' EXIT HUP INT TERM
 
-wget -q --https-only --timeout=30 --tries=3 -O "$archive" \
-	https://downloads.openwrt.org/releases/25.12.0/targets/x86/64/openwrt-sdk-25.12.0-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst
-printf '%s  %s\n' 9f371906ce6d2f95418f69fac06df58bf9df0ffc4abed6206c30f1b547fcfc12 "$archive" |
-	sha256sum --check --status || die 'OpenWrt SDK checksum mismatch'
+. "$repo/scripts/openwrt-download.sh"
+download_openwrt releases/25.12.0/targets/x86/64/openwrt-sdk-25.12.0-x86-64_gcc-14.3.0_musl.Linux-x86_64.tar.zst \
+	"$archive" 9f371906ce6d2f95418f69fac06df58bf9df0ffc4abed6206c30f1b547fcfc12 ||
+	die 'OpenWrt SDK download or checksum failed'
 
 mkdir -- "$sdk"
 tar --zstd -xf "$archive" --strip-components=1 -C "$sdk"

@@ -4,6 +4,9 @@
 # The caller has already checked the rootfs archive against the source pin.
 set -eu
 apk=$1 dest=$2 rootfs=$3 snapshot=${4:-}
+if [ -z "$snapshot" ]; then
+	. "$(dirname "$0")/openwrt-download.sh"
+fi
 umask 077
 mkdir "$dest"
 work=$(mktemp -d)
@@ -13,7 +16,7 @@ mkdir "$work/root" "$work/keys"
 tar -xOzf "$rootfs" ./etc/apk/keys/openwrt-25.12.pem >"$work/keys/openwrt-25.12.pem"
 
 fetch() {
-	"$apk" --root "$work/root" --arch x86_64 --keys-dir "$work/keys" \
+	timeout 120 "$apk" --root "$work/root" --arch x86_64 --keys-dir "$work/keys" \
 		--repositories-file /dev/null --timeout 30 "$@"
 }
 
@@ -29,20 +32,21 @@ feed() {
 		return
 	fi
 
-	url=https://downloads.openwrt.org/releases/25.12.0/packages/x86_64/$repo/packages.adb
-	for attempt in 1 2 3; do
-		stage=$work/$repo-$attempt
+	# Avoid retrying a broken CDN edge. Each attempt must authenticate its
+	# own index with the pinned rootfs key and fetch into an empty directory.
+	for host in $openwrt_hosts; do
+		url=https://$host/releases/25.12.0/packages/x86_64/$repo/packages.adb
+		stage=$work/$repo-${host%%/*}
 		mkdir -p "$stage/cache" "$stage/files"
+		echo "Fetching OpenWrt $repo from $host" >&2
 		if fetch --cache-dir "$stage/cache" --repository "$url" fetch -o "$stage/files" "$@"; then
 			# Keep exactly the signed index used to verify these packages.
 			cp "$stage/cache"/APKINDEX.* "$stage/files/packages.adb"
 			mv "$stage/files" "$dest/$repo"
 			return
 		fi
-		[ "$attempt" -lt 3 ] || return 1
-		echo "Refreshing OpenWrt $repo index and retrying in a clean directory" >&2
-		sleep "$((attempt * 2))"
 	done
+	return 1
 }
 
 # Minimum tested versions. Only named packages from their original feed

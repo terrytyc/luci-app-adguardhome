@@ -8,6 +8,7 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 	die 'usage: scripts/prepare-test-runtime.sh /absolute/new-directory [offline-input]'
 [[ $(uname -s) == Linux && $(uname -m) == x86_64 ]] || die 'Linux x86_64 is required'
 scripts=$(cd -- "$(dirname -- "$0")" && pwd -P)
+. "$scripts/openwrt-download.sh"
 runtime=$1
 snapshot=
 if [[ $# == 2 ]]; then
@@ -21,6 +22,10 @@ fetch() {
 	local name=$1 checksum=$2 url=$3
 	if [[ -n $snapshot ]]; then
 		cp "$snapshot/$name" "$runtime/$name"
+	elif [[ $url == https://downloads.openwrt.org/* ]]; then
+		download_openwrt "${url#https://downloads.openwrt.org/}" "$runtime/$name" "$checksum" ||
+			die "OpenWrt download or checksum failed: $name"
+		return
 	else
 		wget -q --https-only --timeout=30 --tries=3 -O "$runtime/$name" "$url" ||
 			die "download failed: $name ($url)"
