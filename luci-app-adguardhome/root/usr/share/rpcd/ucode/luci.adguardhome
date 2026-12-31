@@ -340,16 +340,16 @@ function memory_state_active(persistent_work_dir) {
 			lines[1] == `persistent_work_dir=${persistent_work_dir}` &&
 			type(backing_device) == 'int' &&
 			lines[2] == `backing_device=${backing_device}` &&
-			lines[3] == `backing_inode=${backing.inode}` &&
+			lines[3] == sprintf('backing_inode=%u', backing.inode) &&
 			type(persistent_data_device) == 'int' &&
 			lines[4] == `persistent_data_device=${persistent_data_device}` &&
-			lines[5] == `persistent_data_inode=${backing_data.inode}` &&
+			lines[5] == sprintf('persistent_data_inode=%u', backing_data.inode) &&
 			type(memory_data_device) == 'int' &&
 			memory_data_device != persistent_data_device &&
 			memory_data_device == encoded_device(runtime) &&
 			memory_data_device == encoded_device(active) &&
 			lines[6] == `memory_data_device=${memory_data_device}` &&
-			lines[7] == `memory_data_inode=${data.inode}` &&
+			lines[7] == sprintf('memory_data_inode=%u', data.inode) &&
 			lines[8] == '';
 		if (!file.close())
 			valid = false;

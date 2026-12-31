@@ -35,7 +35,7 @@ cp -P "$root"/usr/lib/*.so* "$base/lib/"
 probe() {
 	setpriv --reuid=853 --regid=853 --clear-groups \
 		"$base/lib/ld-musl-x86_64.so.1" --library-path "$base/lib" \
-		"$base/ucode" -L "$base/modules" "$base/guard.uc" "$1" "$work" "$target" "${2:-}" "${3:-}"
+		"$base/ucode" -L "$base/modules" "$base/guard.uc" "$1" "$work" "$target" "${2:-}" "${3:-}" "${4:-}"
 }
 plan() {
 	probe plan "$data" "${1:-online}"
@@ -185,6 +185,51 @@ for dir in "$data" "$target"; do
 	mount -o remount,size=8m "$dir"
 done
 echo 'ok - cache preserves largest pairs and stable ties regardless of traversal order'
+
+# A lower file occupies no space on the writable upper. Replacing three
+# such files must pay for all three, even at unchanged size and mtime.
+(
+	lower="$base/lower"
+	work="$base/merged"
+	target="$work/data"
+	mkdir "$lower" "$base/thin" "$work"
+	mount -t tmpfs -o size=8m tmpfs "$lower"
+	mkdir "$lower/data"
+	chown 853:853 "$lower/data"
+	for name in a.txt b.txt c.txt; do
+		write "$data/$name" 1024
+		cp --sparse=never -p "$data/$name" "$lower/data/"
+	done
+	write "$lower/data/$old" 1024
+	mount -t tmpfs -o size=2560k tmpfs "$base/thin"
+	mkdir "$base/thin"/{upper,work}
+	mount -t overlay -o "lowerdir=$lower,upperdir=$base/thin/upper,workdir=$base/thin/work,xino=off" overlay "$work"
+	trap 'umount "$work"; umount "$base/thin"; umount "$lower"' EXIT
+	config ''
+	sleep 2
+	[[ $(plan verify) == '0 .' && $(plan verify-online) == '0 .||a.txt b.txt c.txt' ]]
+	mount -o remount,size=8m "$base/thin"
+	pairs=$(probe plan "$data" preview restart)
+	[[ $pairs =~ ^restart:[0-9,:]+$ ]]
+	[[ $(probe plan "$data" stopped "$pairs") == *'||a.txt b.txt c.txt' ]]
+	cp --sparse=never -p "$data/a.txt" "$target/new"
+	mv "$target/new" "$target/a.txt"
+	[[ $(probe plan "$data" stopped "$pairs") == *'||b.txt c.txt' ]]
+	mount -o remount,size=3584k "$base/thin"
+	for name in a.txt b.txt c.txt; do
+		printf x | dd of="$data/$name" conv=notrunc status=none
+		touch -r "$target/$name" "$data/$name"
+	done
+	[[ $(plan preview) == shortfall && $(plan verify) == 'inodes=3 3072 .' ]]
+	if probe save "$(plan verify)" verify 2>"$base/space-error"; then exit 1; fi
+	grep -q 'Insufficient space for RAM write-back' "$base/space-error"
+	rm "$data"/{a,b,c}.txt
+	write "$data/$old" 2048
+	[[ $(probe save "$(plan verify)" verify) == '. 1' && -s "$target/$old" ]]
+	rm "$data/$old"
+)
+echo 'ok - OverlayFS copy-up budget, byte equality and layer-aware restart cache'
+
 # A growing current log takes the same atomic path as a replacement.
 write "$data/$current" 1025
 write "$target/$current" 1024

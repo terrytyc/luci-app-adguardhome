@@ -90,6 +90,13 @@ jobs:
           sudo bash scripts/tests/target-apk.integration.sh \
             "$RUNNER_TEMP/luci-full-runtime" "$RUNNER_TEMP/real-apks"
 
+      - name: Test OverlayFS disk and RAM modes with both inode layouts
+        run: |
+          for xino in off on; do
+            sudo env AGH_SCENARIO=overlay "AGH_OVERLAY_XINO=$xino" bash scripts/tests/target-apk.integration.sh \
+              "$RUNNER_TEMP/luci-full-runtime" "$RUNNER_TEMP/real-apks"
+          done
+
       - name: Check core replacement, RAM ownership, process budgets and PassWall DNS
         run: |
           for scenario in core-package coexist ram-paths profile passwall passwall2; do

@@ -18,8 +18,10 @@ locale_count=1
 	echo 'Expected the pinned runtime and one release APK set for the requested scenario' >&2
 	exit 1
 }
-root=$(mktemp -d /tmp/adguardhome-target.XXXXXX)
-trap 'rm -rf -- "$root"' EXIT
+sandbox=$(mktemp -d /tmp/adguardhome-target.XXXXXX)
+trap 'rm -rf -- "$sandbox"' EXIT
+root=$sandbox/root
+mkdir "$root"
 tar -xpzf "$runtime/rootfs.tar.gz" -C "$root"
 mkdir "$root"/{.oldroot,test}
 case "${AGH_SCENARIO:-}" in
@@ -43,8 +45,11 @@ case "${AGH_SCENARIO:-}" in
 	passwall|passwall2)
 		cp "$(dirname -- "$0")/scenarios/passwall.sh" "$root/test/scenario"
 		;;
-	core-package|ram-paths|profile|coexist)
+	core-package|ram-paths|profile|coexist|overlay)
 		cp "$(dirname -- "$0")/scenarios/$AGH_SCENARIO.sh" "$root/test/scenario"
+		if [[ $AGH_SCENARIO == overlay ]]; then
+			mkfifo "$root/test/fifo"
+		fi
 		if [[ $AGH_SCENARIO == profile && ${AGH_PROFILE_PEAKS:-0} == 1 ]]; then
 			cc -O2 -static -Wall -Wextra -Werror -o "$root/test/peak" \
 				"$(dirname -- "$0")/measure-processes.c"
@@ -1071,7 +1076,20 @@ DRIVER
 # No host services, mounts or interfaces are visible to the installed scripts.
 timeout --kill-after=3s 410s unshare --mount --pid --net --fork --kill-child bash -ec '
 	mount --make-rprivate /
-	mount --bind "$1" "$1"
+	if [[ ${AGH_SCENARIO:-} == overlay ]]; then
+		# Separate filesystems force real layer device numbers with xino off.
+		dir=${1%/*}
+		mkdir "$dir"/{lower,work,merged}
+		mount -t tmpfs -o size=4m tmpfs "$dir/lower"
+		mkdir -p "$dir/lower/etc/AdGuardHome/data"
+		echo lower >"$dir/lower/etc/AdGuardHome/data/lower.txt"
+		chown -R 853:853 "$dir/lower/etc/AdGuardHome"
+		mkdir -p -m 0700 "$dir/lower/root/.luci-app-adguardhome" "$1/root/.luci-app-adguardhome"
+		mount -t overlay -o "lowerdir=$dir/lower,upperdir=$1,workdir=$dir/work,xino=${AGH_OVERLAY_XINO:-off}" overlay "$dir/merged"
+		set -- "$dir/merged"
+	else
+		mount --bind "$1" "$1"
+	fi
 	mount -t proc proc "$1/proc"
 	mount --bind "$1/dev/null" "$1/proc/kmsg"
 	mount -t tmpfs -o mode=1777 tmpfs "$1/tmp"

@@ -10,7 +10,7 @@ function identity(s) {
 	if (s?.type != 'directory')
 		return null;
 	let major = s.dev.major, minor = s.dev.minor;
-	return sprintf('%d:%d', minor % 256 + major % 4096 * 256 +
+	return sprintf('%u:%u', minor % 256 + major % 4096 * 256 +
 		(minor - minor % 256) * 4096 + (major - major % 4096) * 4294967296, s.inode);
 }
 
@@ -89,27 +89,34 @@ function unchanged(path, before) {
 // A workdir itself can be an external volume. Nothing inside it may be
 // another mount, including same-device binds. Hash the stream for root
 // walks: sha256_file() uses st_size, which is zero for this proc file.
-function mount_stamp(tree, mode) {
+function mount_state(tree, mode, root) {
 	let mounts = open('/proc/self/mountinfo', 'r'), stamp = '';
+	let device = root.dev.major + ':' + root.dev.minor, overlay = false;
 	let hash = mode == 'writable' ? null : require('digest').sha256;
 	if (!mounts)
 		return null;
 	for (let line; (line = mounts.read('line')); ) {
-		let path = split(line, ' ')[4];
+		let fields = split(line, ' '), path = fields[4];
 		if (!path || (path == tree && mode != 'official') || index(path, tree + '/') == 0)
 			return null;
+		if (fields[2] == device && (path == '/' || path == tree || index(tree, path + '/') == 0)) {
+			let sep = index(fields, '-');
+			overlay = sep >= 6 && fields[sep + 1] == 'overlay';
+		}
 		stamp = hash ? hash(stamp + line) : true;
 	}
-	return mounts.error() || !mounts.close() ? null : stamp;
+	return mounts.error() || !mounts.close() || !stamp ? null : { stamp, overlay };
 }
 
 // Pin each directory and inspect one child at a time. Never open a regular
 // file as root. Neither chown nor in-place rsync may affect a second name.
 function scan(tree, mode, page) {
 	let root = lstat(tree), stack = [], writable = mode == 'writable';
-	let before = mount_stamp(tree, mode), blocks = 0, logical = 0;
-	if (!before || root?.type != 'directory' || realpath(tree) !== tree ||
+	if (root?.type != 'directory' || realpath(tree) !== tree ||
 	    (writable && !access(tree, 'rwx')))
+		return false;
+	let before = mount_state(tree, mode, root), blocks = 0, logical = 0;
+	if (!before)
 		return false;
 	function enter(path, s, filters) {
 		if (writable && (s.uid != 853 || s.gid != 853 || (s.mode & 0700) != 0700))
@@ -134,7 +141,10 @@ function scan(tree, mode, page) {
 		if (name == '.' || name == '..')
 			continue;
 		let path = p.base + name, s = lstat(path);
-		if (!s || s.dev.major != root.dev.major || s.dev.minor != root.dev.minor)
+		// OverlayFS directories use the overlay device. A regular file can
+		// report its layer's device, even after copy-up (xino off/overflow).
+		if (!s || ((s.dev.major != root.dev.major || s.dev.minor != root.dev.minor) &&
+		           !(before.overlay && s.type == 'file')))
 			return false;
 		if (s.type == 'directory') {
 			if (!enter(path, s, length(stack) == 1 && name == 'filters'))
@@ -148,7 +158,8 @@ function scan(tree, mode, page) {
 			logical += ((s.size + page - 1) / page) * (page / 1024);
 		}
 	}
-	if (before !== mount_stamp(tree, mode))
+	let after = mount_state(tree, mode, root);
+	if (!after || before.stamp !== after.stamp || before.overlay != after.overlay)
 		return false;
 	if (page)
 		printf('%d\n', max((blocks + 1) / 2, logical));

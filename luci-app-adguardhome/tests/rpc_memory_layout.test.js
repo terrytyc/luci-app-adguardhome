@@ -177,6 +177,9 @@ function uciCursor() {
 }
 
 const sandbox = {
+	sprintf(format, value) {
+		return format.replace('%u', BigInt.asUintN(64, BigInt(value)).toString());
+	},
 	type(value) {
 		if (Array.isArray(value))
 			return 'array';
@@ -294,6 +297,14 @@ fixture.backingDataMode = 0o555;
 assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), false,
 	'a read-only persistent data directory cannot be a write-back target');
 fixture.backingDataMode = 0o700;
+
+// With xino enabled, the kernel can encode a layer in the top inode bit.
+fixture.persistentDataInode = -9223372036854775804n;
+fixture.statePersistentDataInode = '9223372036854775812';
+assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), true);
+fixture.statePersistentDataInode = '9223372036854775813';
+assert.equal(api.memory_state_active(PERSISTENT_WORK_DIR), false);
+fixture.persistentDataInode = fixture.statePersistentDataInode = 43;
 
 const longPath = ('/' + 'a'.repeat(255)).repeat(15) + '/' + 'a'.repeat(199);
 for (const length of [ 860, 861, 4040 ]) {

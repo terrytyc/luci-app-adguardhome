@@ -3624,7 +3624,8 @@ uci_guard_snapshot_dir_valid() {
 	read -r mode links owner group remainder <<-EOF
 	$metadata
 	EOF
-	[ "$mode:$owner:$group" = "drwx------:0:0" ] && [ "$links" -ge 2 ] 2>/dev/null
+	# Merged OverlayFS directories can have a link count of one.
+	[ "$mode:$owner:$group" = "drwx------:0:0" ] && [ "$links" -ge 1 ] 2>/dev/null
 }
 
 uci_guard_file_signature() {

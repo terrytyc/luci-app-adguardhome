@@ -6,7 +6,7 @@ import { statvfs } from 'luci.core';
 import { sha256 } from 'digest';
 
 const base = '/etc/luci-app-adguardhome-core';
-const bin = '/usr/libexec/agh-manager/AdGuardHome';
+const bindir = '/usr/libexec/agh-manager';
 
 // An unlinked directory's inode can be reassigned immediately. Create a
 // generation only when starting a new switch, never when validating a copy
@@ -33,13 +33,7 @@ function generation(wd, create) {
 	return id;
 }
 
-// A mount ID is meaningful only on this boot. Across boots require the
-// filesystem identity, mount source/root, relative path and both inodes.
-function anchor(wd, expected) {
-	let w = lstat(wd), d = lstat(wd + '/data'), st = statvfs(wd);
-	if (realpath(wd) !== wd || w?.type != 'directory' || d?.type != 'directory' ||
-	    !st || w.dev.major != d.dev.major || w.dev.minor != d.dev.minor)
-		exit(1);
+function work_mount(wd) {
 	let table = open('/proc/self/mountinfo', 'r'), mount, where = '';
 	if (!table) exit(1);
 	for (let line; (line = table.read('line')); ) {
@@ -52,11 +46,23 @@ function anchor(wd, expected) {
 		}
 	}
 	if (table.error() || !table.close() || !mount) exit(1);
-	let sep = index(mount, '-'), boot = trim(readfile('/proc/sys/kernel/random/boot_id', 64) || '');
-	if (sep < 6 || !mount[sep + 2] || !boot) exit(1);
-	let id = sha256(sprintf('%J', [wd, where, mount[3], mount[sep+1], mount[sep+2],
+	let sep = index(mount, '-');
+	if (sep < 6 || !mount[sep + 2]) exit(1);
+	return { id: mount[0], where, root: mount[3], fs: mount[sep+1], source: mount[sep+2] };
+}
+
+// A mount ID is meaningful only on this boot. Across boots require the
+// filesystem identity, mount source/root, relative path and both inodes.
+function anchor(wd, expected) {
+	let w = lstat(wd), d = lstat(wd + '/data'), st = statvfs(wd);
+	if (realpath(wd) !== wd || w?.type != 'directory' || d?.type != 'directory' ||
+	    !st || w.dev.major != d.dev.major || w.dev.minor != d.dev.minor)
+		exit(1);
+	let mount = work_mount(wd), boot = trim(readfile('/proc/sys/kernel/random/boot_id', 64) || '');
+	if (!boot) exit(1);
+	let id = sha256(sprintf('%J', [wd, mount.where, mount.root, mount.fs, mount.source,
 		st.fsid, w.inode, d.inode, generation(wd, expected == null)]));
-	let live = id + ':' + boot + ':' + mount[0];
+	let live = id + ':' + boot + ':' + mount.id;
 	if (expected != null) {
 		let old = split(expected, ':');
 		if (expected !== live && (!st.fsid || length(old) != 3 || old[0] !== id || old[1] == boot))
@@ -89,9 +95,11 @@ function scan(path, depth, block, backing, work) {
 				let old = lstat(backing + '/' + name);
 				if (old && old.type != s.type) exit(1);
 				let disk = allocation(s, work.block);
-				let credit = old ? min(disk, allocation(old, work.block), old.blocks * 512) : 0;
+				// A replaced lower file frees no upper blocks or inodes.
+				let reuse = old && !(work.overlay && s.type == 'file');
+				let credit = reuse ? min(disk, allocation(old, work.block), old.blocks * 512) : 0;
 				growth += disk - credit;
-				if (!old) created++;
+				if (!reuse) created++;
 				else if (s.type == 'file') temporary = max(temporary, credit);
 			}
 		}
@@ -141,9 +149,13 @@ function reserve(v, size, files) {
 	}
 }
 function space(source, wd, rollback) {
-	let dst = volume(base), work = volume(wd), executable = volume(bin);
-	let core = lstat(bin).size;
+	// The replacement is staged beside the core. Its directory identifies
+	// the writable volume even if OverlayFS reports a layer device for files.
+	let dst = volume(base), work = volume(wd), executable = volume(bindir);
+	let core = lstat(bindir + '/AdGuardHome').size;
 	let backing = wd + '/data';
+	if (source != backing)
+		work.overlay = work_mount(wd).fs == 'overlay';
 	scan(source, 0, dst.block, backing, source != backing ? work : null);
 	// The checkpoint completes before capture. Its net growth survives
 	// across all following phases but its temporary file does not.

@@ -172,17 +172,40 @@ function memory_headroom() {
 	return int(avail[1]) - (reserve > 65536 ? 65536 : reserve);
 }
 
-function memory_volume(dir) {
+// One filesystem lookup per plan or save, never one per data file. A
+// long mount table may extend well beyond the first 64 KiB.
+function volume_type(dir) {
 	let dev = lstat(dir)?.dev;
 	if (!dev)
-		return false;
-	let id = dev.major + ':' + dev.minor;
-	for (let line in split(readfile('/proc/self/mountinfo', 65536) || '', '\n')) {
-		if (split(line, ' ')[2] == id)
-			return !!match(line, / - (tmpfs|ramfs) /);
+		return null;
+	let id = dev.major + ':' + dev.minor, table = open('/proc/self/mountinfo', 'r');
+	if (!table)
+		return null;
+	let fs = null;
+	for (let line; (line = table.read('line')); ) {
+		let fields = split(line, ' ');
+		if (fields[2] == id) {
+			let sep = index(fields, '-');
+			if (sep >= 6)
+				fs = fields[sep + 1];
+			break;
+		}
 	}
-	return false;
+	return table.error() || !table.close() ? null : fs;
 }
+
+function memory_volume(dir) {
+	let fs = volume_type(dir);
+	return fs == 'tmpfs' || fs == 'ramfs';
+}
+
+function identity(st) {
+	return sprintf('%u:%u:%u', st.dev.major, st.dev.minor, st.inode);
+}
+
+// OverlayFS does not expose which old blocks belong to its writable
+// layer. Charge each replacement until a byte comparison proves it idle.
+let backing_fs, layered = false;
 
 function on_tmp_volume(path) {
 	let a = lstat(path)?.dev, b = lstat('/tmp')?.dev;
@@ -204,7 +227,7 @@ function file_growth(src, dst, block) {
 	if (src.type == 'directory')
 		return dst ? 0 : block;
 	let size = ((src.size + block - 1) / block) * block;
-	let used = dst ? ((dst.size + block - 1) / block) * block : 0;
+	let used = dst && !layered ? ((dst.size + block - 1) / block) * block : 0;
 	if (dst && dst.blocks * 512 < used)
 		used = dst.blocks * 512;
 	return size > used ? size - used : 0;
@@ -270,17 +293,12 @@ function pair_cache(previous, source, backing, restart) {
 	let a = lstat(source), b = lstat(backing);
 	if (!a || !b)
 		return null;
-	let dev = b.dev.major + ':' + b.dev.minor, local = false;
-	for (let line in split(readfile('/proc/self/mountinfo', 65536) || '', '\n')) {
-		if (split(line, ' ')[2] == dev && match(line, / - (tmpfs|ext[234]|f2fs|btrfs|xfs|overlay|jffs2|ubifs) /)) {
-			local = true;
-			break;
-		}
-	}
+	let dev = b.dev.major + ':' + b.dev.minor;
+	let local = match(backing_fs || '', /^(tmpfs|ext[234]|f2fs|btrfs|xfs|overlay|jffs2|ubifs)$/);
 	let now = time(), up = int(split(readfile('/proc/uptime', 128) || '', '.')[0]);
 	if (!local || !up || !now)
 		return null;
-	let id = join(':', [ a.dev.major, a.dev.minor, a.inode, dev, b.inode ]);
+	let id = identity(a) + ':' + identity(b);
 	let old = split(previous, ','), last = int(old[0]), elapsed = up - int(old[1]);
 	let drift = now - last - elapsed;
 	if (old[2] != id || drift < -1 || drift > 1 ||
@@ -301,7 +319,7 @@ function remember_pair(cache, name, src, dst) {
 		return;
 	// Never exempt the active log or a database from the stopped checksum.
 	if (cache.restart && (match(name, /\.json$/) ||
-	    dst.dev.major + ':' + dst.dev.minor != cache.dev))
+	    (!layered && dst.dev.major + ':' + dst.dev.minor != cache.dev)))
 		return;
 	for (let st in [ src, dst ])
 		if (!st.ctime || st.ctime >= cache.now - 1 || st.mtime >= cache.now - 1 ||
@@ -317,7 +335,7 @@ function remember_pair(cache, name, src, dst) {
 		return;
 	if (length(rows) == 32)
 		pop(rows);
-	let pair = join(':', [ src.inode, dst.inode, src.size, src.mode,
+	let pair = join(':', [ identity(src), identity(dst), src.size, src.mode,
 	                       src.mtime, src.ctime, dst.ctime ]);
 	let row = { size: src.size, name, pair };
 	if (cache.restart) {
@@ -346,10 +364,6 @@ function compare_before_stop(cache, source, backing) {
 	}
 	if (length(cache.next) > 3)
 		print('restart:' + join(',', cache.next) + '\n');
-}
-
-function identity(st) {
-	return st.dev.major + ':' + st.dev.minor + ':' + st.inode;
 }
 
 // Only the second, low-space live pass needs this list. Keep the greatest
@@ -389,7 +403,7 @@ function verify_sparse_candidates(list, source, backing, key, block, bytes, skip
 	// to reclaim its logs. Otherwise avoid a futile full read of every pair.
 	if (free >= 0 && free < (bytes - list.savings + 1023) / 1024) {
 		let reclaim = 0;
-		if (key != '/') {
+		if (!layered && key != '/') {
 			let dest = key == '.' ? backing : backing + '/' + key;
 			for (let name in FILES)
 				reclaim += (log_stat(dest, name)?.blocks || 0) * 512;
@@ -483,7 +497,7 @@ function preview_shortfall(backing, key, bytes, entries) {
 	// Assume the most generous outcome of the real stopped log policy.
 	// Never count holes as reclaimed blocks or an unknown inode total as zero.
 	let dir = key == '.' ? backing : backing + '/' + key;
-	if (key != '/' && directory(dir)) {
+	if (!layered && key != '/' && directory(dir)) {
 		for (let name in FILES) {
 			let log = log_stat(dir, name);
 			if (!log)
@@ -556,6 +570,8 @@ function plan(source, backing, key, block, phase) {
 				if (stable && phase == 'verify-online') {
 					candidates ??= { rows: [], cost: 0, savings: 0, needed: -1 };
 					sparse_candidate(candidates, name, amount, overlap, src, dst);
+					if (layered)
+						creating++;
 					bytes += amount;
 					return;
 				}
@@ -564,7 +580,10 @@ function plan(source, backing, key, block, phase) {
 			}
 			// Even a completely unallocated destination occupies its inode.
 			temporary = max(temporary, overlap);
-			replacing = true;
+			if (layered)
+				creating++;
+			else
+				replacing = true;
 		}
 		bytes += amount;
 	});
@@ -576,7 +595,9 @@ function plan(source, backing, key, block, phase) {
 	bytes += temporary;
 	if (!conflict && candidates) {
 		bytes = verify_sparse_candidates(candidates, source, backing, key, block, bytes, skip);
-		if (candidates.needed >= 0) {
+		if (layered)
+			creating -= length(skip);
+		else if (candidates.needed >= 0) {
 			bytes += max(0, candidates.needed - temporary);
 			temporary = max(temporary, candidates.needed);
 			replacing = true;
@@ -665,11 +686,16 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 			for (let j = i; j < length(FILES); j++) {
 				let name = FILES[j], a = log_stat(from, name), b = log_stat(dir, name);
 				if (b) {
-					eligible++;
+					if (!layered)
+						eligible++;
 					if (a && reserved === null) {
 						if (a.size == b.size && a.mode == b.mode &&
 						    sparse_equal(from + '/' + name, dir + '/' + name, a, b))
 							equal[j] = true;
+						else if (layered) {
+							creating++;
+							eligible++;
+						}
 						else
 							replacing = true;
 					}
@@ -702,6 +728,13 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 			}
 			if (disk >= required + extra)
 				break;
+		}
+		// Skipping a log saves its copy-up. Unlinking the old name may
+		// only create a whiteout, so retain it unless already in distress.
+		if (from && layered && disk >= 0) {
+			require_space(available, required, new_entries);
+			skip = i + 1;
+			continue;
 		}
 		// When the disk itself still has headroom, don't sacrifice backups
 		// for a transfer that even deleting both logs cannot accommodate.
@@ -864,6 +897,10 @@ function main(mode, work, backing, arg) {
 	let block = saving ? lstat(backing)?.blksize : 0;
 	if (saving && !(block > 0))
 		die('Unable to determine write-back block size\n');
+	if (saving) {
+		backing_fs = volume_type(backing);
+		layered = backing_fs == 'overlay';
+	}
 	if (mode == 'plan') {
 		plan(arg, backing, key, block, ARGV[4]);
 		return;
@@ -894,7 +931,7 @@ function main(mode, work, backing, arg) {
 			// charged to an equal sparse pair and also needed by a new log.
 			if (internal && initial_capacity.inodes != null && initial_capacity.inodes < entries + length(FILES))
 				for (let name in FILES)
-					if (log_stat(path, name) && !log_stat(dest, name))
+					if (log_stat(path, name) && (layered || !log_stat(dest, name)))
 						entries++;
 			if (initial_capacity.free < required + logs ||
 			    (initial_capacity.inodes != null && initial_capacity.inodes < entries)) {
