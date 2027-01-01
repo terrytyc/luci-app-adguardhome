@@ -152,7 +152,33 @@ fi
 ucode "$anchor" space /test/ram /etc/AdGuardHome install ||
 	fail 'Separate checkpoint and snapshot volumes were combined'
 umount "$base"
+
+# Keep the upper filesystem and change lookup order across real remounts.
+# Substitute only the boot field, since the test shares the host kernel.
+prior_boot() {
+	local rest="${1#*:}"
+	echo "${1%%:*}:prior-boot:${rest#*:}"
+}
+merged=/test/anchor
+mkdir "$merged" /test/volume/upper /test/volume/scratch
+mkdir -p /test/lower/first /test/lower/second /test/lower/data
+layers=lowerdir=/test/lower,upperdir=/test/volume/upper,workdir=/test/volume/scratch,xino=off
+mount -t overlay -o "$layers" overlay "$merged"
+receipt=$(ucode "$anchor" anchor "$merged")
+umount "$merged"
+mount -t overlay -o "$layers" overlay "$merged"
+ls -d "$merged/first/." "$merged/second/." >/dev/null
+ucode "$anchor" anchor "$merged" "$(prior_boot "$receipt")" >/dev/null ||
+	fail 'OverlayFS rejected the original data after remount'
+token="$merged/data/.agh-core-generation"
+mv "$token" "$token.orig"
+cp -p "$token.orig" "$token"
+if ucode "$anchor" anchor "$merged" "$(prior_boot "$receipt")" >/dev/null; then
+	fail 'OverlayFS accepted a copied storage marker'
+fi
+umount "$merged"
 umount /test/volume
+echo 'ok - remounted OverlayFS retained the data identity and rejected a copy'
 
 # A staged release may pass its empty smoke test but reject this user's YAML.
 # Validate the candidate as the service account without enabling it.
@@ -331,7 +357,6 @@ rm "$base/previous/data/extra"
 wd=/etc/AdGuardHome
 tx=$(cat /proc/sys/kernel/random/uuid)
 live_id=$(cat "$base/previous/target")
-fingerprint=${live_id%%:*}
 [ ! -e "$work/data/.agh-core-generation" ] || fail 'RAM reused the persistent storage marker'
 marker="$wd/data/.agh-core-generation"
 mv "$marker" /test/marker
@@ -348,7 +373,7 @@ mv /test/marker "$marker"
 [ "$(writer)" = "$original" ] && [ "$(cat "$live")" = before ] && [ ! -e "$base/transaction" ] ||
 	fail 'Rejected rollback interrupted the running core or started a transaction'
 echo 'ok - RPC distinguishes stale choices from unusable snapshots without stopping the RAM writer'
-ucode "$anchor" anchor "$wd" "$fingerprint:prior-boot:1" >/dev/null ||
+ucode "$anchor" anchor "$wd" "$(prior_boot "$live_id")" >/dev/null ||
 	fail 'Stable volume did not survive a simulated boot'
 if ucode "$anchor" anchor "$wd" "different:prior-boot:1" >/dev/null; then
 	fail 'Accepted an unrelated volume from a prior boot'

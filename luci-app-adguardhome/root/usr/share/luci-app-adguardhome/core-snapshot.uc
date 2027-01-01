@@ -30,7 +30,7 @@ function generation(wd, create) {
 	    s.gid != 853 || (s.mode & 0777) != 0600) exit(1);
 	let id = readfile(marker, 40);
 	if (!id || !match(id, /^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\n$/)) exit(1);
-	return id;
+	return { id, inode: s.inode };
 }
 
 function work_mount(wd) {
@@ -51,8 +51,9 @@ function work_mount(wd) {
 	return { id: mount[0], where, root: mount[3], fs: mount[sep+1], source: mount[sep+2] };
 }
 
-// A mount ID is meaningful only on this boot. Across boots require the
-// filesystem identity, mount source/root, relative path and both inodes.
+// OverlayFS can number directories in lookup order on each mount. Bind
+// those numbers to this boot only and use the persistent marker's inode
+// and UUID across boots. A legacy three-field receipt stays strict.
 function anchor(wd, expected) {
 	let w = lstat(wd), d = lstat(wd + '/data'), st = statvfs(wd);
 	if (realpath(wd) !== wd || w?.type != 'directory' || d?.type != 'directory' ||
@@ -60,14 +61,19 @@ function anchor(wd, expected) {
 		exit(1);
 	let mount = work_mount(wd), boot = trim(readfile('/proc/sys/kernel/random/boot_id', 64) || '');
 	if (!boot) exit(1);
-	let id = sha256(sprintf('%J', [wd, mount.where, mount.root, mount.fs, mount.source,
-		st.fsid, w.inode, d.inode, generation(wd, expected == null)]));
-	let live = id + ':' + boot + ':' + mount.id;
-	if (expected != null) {
-		let old = split(expected, ':');
-		if (expected !== live && (!st.fsid || length(old) != 3 || old[0] !== id || old[1] == boot))
-			exit(1);
+	let gen = generation(wd, expected == null), old = expected == null ? null : split(expected, ':');
+	let disk = [wd, mount.where, mount.root, mount.fs, mount.source, st.fsid];
+	let session = [boot, mount.id];
+	if (mount.fs == 'overlay' && (!old || length(old) != 3)) {
+		push(disk, gen.inode, gen.id);
+		push(session, w.inode, d.inode);
 	}
+	else
+		push(disk, w.inode, d.inode, gen.id);
+	let id = sha256(sprintf('%J', disk)), live = id + ':' + join(':', session);
+	if (old && expected !== live && (!st.fsid || length(old) != length(session) + 1 ||
+	    old[0] !== id || old[1] == boot))
+		exit(1);
 	print(live, '\n');
 }
 
@@ -159,8 +165,12 @@ function space(source, wd, rollback) {
 	scan(source, 0, dst.block, backing, source != backing ? work : null);
 	// The checkpoint completes before capture. Its net growth survives
 	// across all following phases but its temporary file does not.
-	reserve(work, growth, created);
-	if (work.free < temporary || (work.inodes != null && work.inodes < 1)) exit(1);
+	// OverlayFS charges each file in full, with no separate overlap. Hold
+	// that estimate until all mandatory reservations on this volume are in.
+	if (!work.overlay) {
+		reserve(work, growth, created);
+		if (work.free < temporary || (work.inodes != null && work.inodes < 1)) exit(1);
+	}
 	reserve(dst, bytes + core + 8192 * 1024 + count * 128, count + 18);
 	reserve(executable, core, 1);
 	// On rollback the restored generation may be larger and on another disk.
@@ -171,6 +181,15 @@ function space(source, wd, rollback) {
 		reserve(executable, max(0, lstat(base + '/previous/core').size - core), 0);
 	}
 	reserve(work, max(largest, 524288) + 65536, 2);
+	if (work.overlay) {
+		let need = growth - work.free, entries = work.inodes == null ? 0 : created - work.inodes;
+		// Only compare on a shortfall, once, as the unprivileged writer.
+		if ((need > 0 || entries > 0) &&
+		    system(['/sbin/start-stop-daemon', '-S', '-c', '853:853', '-n', 'AGHCoreBudget',
+			'-x', '/usr/bin/ucode', '--', '/usr/share/luci-app-adguardhome/querylog.uc',
+			'checkpoint', source, backing, '' + work.block, '' + need, '' + entries], 120000) !== 0)
+			exit(1);
+	}
 }
 
 switch (ARGV[0]) {

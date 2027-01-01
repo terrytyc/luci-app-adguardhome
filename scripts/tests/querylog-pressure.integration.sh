@@ -195,7 +195,8 @@ echo 'ok - cache preserves largest pairs and stable ties regardless of traversal
 	mkdir "$lower" "$base/thin" "$work"
 	mount -t tmpfs -o size=8m tmpfs "$lower"
 	mkdir "$lower/data"
-	chown 853:853 "$lower/data"
+	mkdir "$lower/data/filters"
+	chown 853:853 "$lower/data" "$lower/data/filters"
 	for name in a.txt b.txt c.txt; do
 		write "$data/$name" 1024
 		cp --sparse=never -p "$data/$name" "$lower/data/"
@@ -216,19 +217,69 @@ echo 'ok - cache preserves largest pairs and stable ties regardless of traversal
 	mv "$target/new" "$target/a.txt"
 	[[ $(probe plan "$data" stopped "$pairs") == *'||b.txt c.txt' ]]
 	mount -o remount,size=3584k "$base/thin"
+	# rsync -tp alone can copy up a lower file, even at equal content.
+	touch -d yesterday "$data"/{a,b,c}.txt
+	[[ $(plan preview) == shortfall ]]
 	for name in a.txt b.txt c.txt; do
 		printf x | dd of="$data/$name" conv=notrunc status=none
 		touch -r "$target/$name" "$data/$name"
 	done
-	[[ $(plan preview) == shortfall && $(plan verify) == 'inodes=3 3072 .' ]]
+	[[ $(plan preview) == shortfall && $(plan verify) == 'inodes=3:1048576 3072 .' ]]
 	if probe save "$(plan verify)" verify 2>"$base/space-error"; then exit 1; fi
 	grep -q 'Insufficient space for RAM write-back' "$base/space-error"
 	rm "$data"/{a,b,c}.txt
 	write "$data/$old" 2048
 	[[ $(probe save "$(plan verify)" verify) == '. 1' && -s "$target/$old" ]]
 	rm "$data/$old"
+	# On the first write to lower-only filters, both parent and child
+	# need upper inodes. A single remaining inode cannot fit the write.
+	mkdir "$data/filters"
+	chown 853:853 "$data/filters"
+	write "$data/filters/1.txt" 4
+	[[ $(plan verify) == 'inodes=2 4 .' ]]
+	rm "$data/filters/1.txt"
+	rmdir "$data/filters"
 )
 echo 'ok - OverlayFS copy-up budget, byte equality and layer-aware restart cache'
+
+# Both previous copies occupy upper blocks. One replacement fits at a
+# time, and rsync releases its old sibling before receiving the next.
+for xino in on off; do (
+	work="$base/merged"
+	target="$work/data"
+	mount -t tmpfs -o size=4608k tmpfs "$base/thin"
+	mkdir "$base/thin"/{upper,work}
+	mount -t overlay -o "lowerdir=$base/lower,upperdir=$base/thin/upper,workdir=$base/thin/work,xino=$xino" overlay "$work"
+	trap 'umount "$work"; umount "$base/thin"' EXIT
+	mkdir "$target"
+	chown 853:853 "$target"
+	config ''
+	for name in "$old" "$current"; do
+		write "$target/$name" 1024
+		write "$data/$name" 1024
+		printf x | dd of="$data/$name" conv=notrunc status=none
+	done
+	[[ -z $(probe save "$(plan stopped)" stopped) && -z $(guard save) ]]
+	# With no spare inode, keep the existing upper logs and skip both.
+	mount -o remount,nr_inodes=32 "$base/thin"
+	for ((n=0; n<32; n++)); do
+		[[ $(stat -f -c %d "$target") -gt 0 ]] || break
+		touch "$work/pad-$n"
+	done
+	[[ $(stat -f -c %d "$target") == 0 && $(probe save "$(plan stopped)" stopped) == '. 2' ]]
+	rm "$work"/pad-*
+	for dir in "$target" "$data"; do
+		mv "$dir/$old" "$dir/stats.db"
+		mv "$dir/$current" "$dir/sessions.db"
+	done
+	[[ -z $(plan preview) ]]
+	for phase in verify verify-online; do
+		budget=$(plan "$phase")
+		[[ $budget == 'inodes=1:1048576 1024 .' && -z $(probe save "$budget" "$phase") ]]
+	done
+	rm "$data"/{stats,sessions}.db
+); done
+echo 'ok - OverlayFS upper rotations and databases share a single temporary allocation'
 
 # A growing current log takes the same atomic path as a replacement.
 write "$data/$current" 1025

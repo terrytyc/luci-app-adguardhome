@@ -593,7 +593,7 @@ recover_yaml_install_stage() {
 		*) return 1 ;;
 	esac
 	# The installer and settings preflight only inspect paths. Actual
-	# recovery happens during serialized preparation, before chown -R.
+	# recovery happens during serialized preparation, before ownership repair.
 	[ "${2:-}" = recover ] || return 0
 	rm -f "$file" || return 1
 	log_error "Removed an interrupted AdGuard Home YAML installation stage"
@@ -601,7 +601,7 @@ recover_yaml_install_stage() {
 
 official_work_tree_safe() (
 	local directory="$1"
-	# The official init recursively changes ownership of both trees.
+	# The worker repairs the persistent tree. RAM must already belong to uid 853.
 	if [ "${MEMORY_ACTIVE:-0}" = 1 ]; then
 		memory_state_load light || exit 1
 		[ "$MEMORY_STATE_PERSISTENT_WORK_DIR" = "$directory" ] || exit 1
@@ -2104,6 +2104,9 @@ memory_copy_live_data_locked() (
 		adguard_uid_process_exists && exit 1
 	fi
 	if [ -n "$QUERYLOG_SKIP_RELATIVE" ]; then
+		# An omitted rotation may still differ from its disk copy. Never
+		# let the next timer tick treat an excluded file as checksummed.
+		verified=""
 		skip_dir="${QUERYLOG_SKIP_RELATIVE}/"
 		[ "$QUERYLOG_SKIP_RELATIVE" != . ] || skip_dir=""
 		[ "$QUERYLOG_SKIP_CURRENT" = 2 ] ||
@@ -7667,7 +7670,7 @@ querylog_before_writeback() {
 		3) QUERYLOG_SKIP_CURRENT=2 ;;
 		*) return 1 ;;
 	esac
-	log_error "Continuing RAM write-back without copying reclaimed or identical sparse query logs"
+	log_error "RAM write-back skipped query logs (space limit, reclaimed or already identical)"
 }
 
 # Re-enter the normal settings parser without the pending CLI overlay. Only

@@ -252,7 +252,11 @@ run_wrapper() (
 		[ "$fault" != uid ] || { echo 0; return; }
 		case "$1" in -u|-g) echo 853 ;; -gn) echo adguardhome ;; esac
 	}
-	chown() { [ "$fault" != chown ] && [ "$1:$2" = -R:853:853 ]; }
+	find() { [ "$fault" != find ] && [ "$1" = "$fixture/work" ] && command find "$@"; }
+	xargs() {
+		cat >/dev/null
+		[ "$fault" != chown ] && [ "$*" = '-0 -r chown -h 853:853' ]
+	}
 	config_list_foreach() { echo "list:$*"; }
 	procd_open_instance() { echo "instance:$*"; }
 	procd_set_param() { echo "option:$*"; }
@@ -276,7 +280,7 @@ for action in start_disk start_ram; do
 		'list:config jail_mount procd_add_jail_mount' 'list:config jail_mount_rw procd_add_jail_mount_rw' done; do
 		grep -Fxq "$line" "$fixture/instance" || exit 1
 	done
-	for fault in untrusted invalid disabled user group directory yaml uid chown; do
+	for fault in untrusted invalid disabled user group directory yaml uid find chown; do
 		if run_wrapper "$fault" "$action"; then exit 1; fi
 	done
 	: >"$fixture/transaction"

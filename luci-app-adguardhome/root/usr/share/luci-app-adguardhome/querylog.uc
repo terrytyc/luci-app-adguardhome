@@ -2,7 +2,7 @@
 // Run as the core account, including in emergencies when /tmp cannot
 // accommodate a snapshot, watchdog marker or a second copy of the log.
 'use strict';
-import { access, error, lstat, open, opendir, readfile, stat, popen, unlink } from 'fs';
+import { access, error, lstat, open, opendir, readfile, realpath, stat, popen, unlink } from 'fs';
 import { statvfs } from 'luci.core';
 
 const FILES = [ 'querylog.json.1', 'querylog.json' ];
@@ -172,6 +172,8 @@ function memory_headroom() {
 	return int(avail[1]) - (reserve > 65536 ? 65536 : reserve);
 }
 
+let backing_fs, layered = false, upper, merged;
+
 // One filesystem lookup per plan or save, never one per data file. A
 // long mount table may extend well beyond the first 64 KiB.
 function volume_type(dir) {
@@ -188,6 +190,14 @@ function volume_type(dir) {
 			let sep = index(fields, '-');
 			if (sep >= 6)
 				fs = fields[sep + 1];
+			if (fs == 'overlay' && fields[3] == '/') {
+				let root = fields[4] == '/' ? '' : fields[4];
+				let path = match(trim(fields[sep + 3] || ''), /(^|,)upperdir=([^,]+)/);
+				if (path && safe_path(path[2]) && index(dir + '/', root + '/') == 0) {
+					merged = root;
+					upper = path[2];
+				}
+			}
 			break;
 		}
 	}
@@ -203,9 +213,20 @@ function identity(st) {
 	return sprintf('%u:%u:%u', st.dev.major, st.dev.minor, st.inode);
 }
 
-// OverlayFS does not expose which old blocks belong to its writable
-// layer. Charge each replacement until a byte comparison proves it idle.
-let backing_fs, layered = false;
+// Never credit a lower file or a metadata-only copy. The kernel may
+// remap device and inode numbers, so inspect the actual upper sibling
+// only on pressure. An inaccessible layer keeps the conservative budget.
+function reusable(path, dst) {
+	if (!layered)
+		return true;
+	if (!upper || !dst?.size || dst.blocks * 512 < dst.size)
+		return false;
+	let file = upper + substr(path, length(merged)), st = lstat(file);
+	return st?.type == 'file' && st.nlink == 1 && st.blocks == dst.blocks &&
+		st.size == dst.size && st.mode == dst.mode && st.mtime == dst.mtime &&
+		st.ctime == dst.ctime && st.uid == dst.uid && st.gid == dst.gid &&
+		realpath(file) == file;
+}
 
 function on_tmp_volume(path) {
 	let a = lstat(path)?.dev, b = lstat('/tmp')?.dev;
@@ -227,7 +248,7 @@ function file_growth(src, dst, block) {
 	if (src.type == 'directory')
 		return dst ? 0 : block;
 	let size = ((src.size + block - 1) / block) * block;
-	let used = dst && !layered ? ((dst.size + block - 1) / block) * block : 0;
+	let used = dst ? ((dst.size + block - 1) / block) * block : 0;
 	if (dst && dst.blocks * 512 < used)
 		used = dst.blocks * 512;
 	return size > used ? size - used : 0;
@@ -235,14 +256,15 @@ function file_growth(src, dst, block) {
 
 // rsync renames each sibling before receiving the next. Only the largest
 // overlap is concurrent with net growth, across ordinary files and logs.
-function growth(from, dest, first, block, equal, reserved) {
+function growth(from, dest, first, block, equal, reserved, check_upper) {
 	let bytes = 0, temporary = 0;
 	if (from) {
 		for (let i = first; i < length(FILES); i++) {
 			if (equal?.[i])
 				continue;
 			let a = log_stat(from, FILES[i]), b = log_stat(dest, FILES[i]);
-			let amount = file_growth(a, b, block);
+			let reuse = !layered || (check_upper && b && reusable(dest + '/' + FILES[i], b));
+			let amount = file_growth(a, reuse ? b : null, block);
 			if (a && b)
 				temporary = max(temporary, file_growth(a, null, block) - amount);
 			bytes += amount;
@@ -416,7 +438,8 @@ function verify_sparse_candidates(list, source, backing, key, block, bytes, skip
 		let src = lstat(from), dst = lstat(to);
 		if (src?.type != 'file' || dst?.type != 'file' || src.uid != 853 || dst.uid != 853 ||
 		    src.nlink != 1 || dst.nlink != 1 || src.size != dst.size || src.mode != dst.mode ||
-		    sparse_stamp(src, dst) != row.stamp || file_growth(src, dst, block) != row.amount)
+		    sparse_stamp(src, dst) != row.stamp ||
+		    file_growth(src, layered ? null : dst, block) != row.amount)
 			die('Sparse file changed before comparison\n');
 		if (sparse_equal(from, to, src, dst)) {
 			push(skip, row.name);
@@ -515,6 +538,7 @@ function preview_shortfall(backing, key, bytes, entries) {
 // a relative filename. Report a conflict only after a complete, safe walk.
 function plan(source, backing, key, block, phase) {
 	let verify = phase == 'verify' || phase == 'preview-verify';
+	let checking = verify || phase == 'verify-online';
 	let preview = phase == 'preview' || phase == 'preview-verify';
 	if (preview && (statvfs(backing)?.flag & 1)) {
 		print('readonly\n');
@@ -530,6 +554,8 @@ function plan(source, backing, key, block, phase) {
 		(online && ARGV[5] ? pair_cache(ARGV[5], source, backing, false) : null);
 	let skip = [], now = time();
 	let candidates = null;
+	let upper_data = layered && upper ? upper + substr(backing, length(merged)) : null;
+	let dirs = 0;
 	walk(source, backing, (name, src, dst) => {
 		if (dst && dst.type != src.type) {
 			conflict = true;
@@ -544,15 +570,21 @@ function plan(source, backing, key, block, phase) {
 			return;
 		if (!dst)
 			creating++;
-		let amount = file_growth(src, dst, block);
+		// A first write in a firmware directory can create the directory
+		// itself on the upper layer before rsync creates its sibling.
+		if (upper_data && dst && src.type == 'directory' && (!checking || !lstat(upper_data + '/' + name)))
+			dirs++;
+		let reuse = !layered || src.type == 'directory' ||
+			(checking && dst && reusable(backing + '/' + name, dst));
+		let amount = file_growth(src, reuse ? dst : null, block);
 		if (dst && src.type == 'file' && (src.size || dst.size)) {
 			// A receiver publishes one file at a time by rename. Reserve
 			// net growth plus the largest overlap with a still-live file,
 			// and one transient inode. On a tight disk, verify equal pairs
 			// before sacrificing logs for temporary space we may not need.
 			let overlap = file_growth(src, null, block) - amount;
-			if (src.size == dst.size && (verify ||
-			    (!amount && phase == 'verify-online'))) {
+			let metadata = reuse || (src.mode == dst.mode && src.mtime == dst.mtime);
+			if (src.size == dst.size && metadata && (verify || (!amount && checking))) {
 				if (sparse_equal(source + '/' + name, backing + '/' + name, src, dst))
 					return;
 			}
@@ -563,7 +595,7 @@ function plan(source, backing, key, block, phase) {
 			if (amount && src.size == dst.size) {
 				// Live: only omit a stable pair for this one copy, with an
 				// anchored rsync exclusion. Never cache sparse comparisons.
-				let stable = online && length(name) <= 160 &&
+				let stable = online && metadata && length(name) <= 160 &&
 					match(name, /^[A-Za-z0-9_./-]+$/) && src.uid == 853 && dst.uid == 853 &&
 					src.nlink == 1 && dst.nlink == 1 && src.mode == dst.mode &&
 					src.ctime && dst.ctime && src.ctime < now - 1 && dst.ctime < now - 1;
@@ -580,7 +612,7 @@ function plan(source, backing, key, block, phase) {
 			}
 			// Even a completely unallocated destination occupies its inode.
 			temporary = max(temporary, overlap);
-			if (layered)
+			if (!reuse)
 				creating++;
 			else
 				replacing = true;
@@ -605,6 +637,11 @@ function plan(source, backing, key, block, phase) {
 	}
 	if (replacing)
 		creating++;
+	if (creating && upper_data) {
+		if (!checking)
+			sparse = true;
+		creating += dirs + (!checking || !lstat(upper_data) ? 1 : 0);
+	}
 	if (preview) {
 		// tmpfs blocks do not bound sparse logical lengths. Always count
 		// metadata, but read matching-size files only on a tight volume.
@@ -688,11 +725,12 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 				if (b) {
 					if (!layered)
 						eligible++;
-					if (a && reserved === null) {
+					let reuse = reusable(dir + '/' + name, b);
+					if (a && (!reuse || reserved === null)) {
 						if (a.size == b.size && a.mode == b.mode &&
 						    sparse_equal(from + '/' + name, dir + '/' + name, a, b))
 							equal[j] = true;
-						else if (layered) {
+						else if (!reuse) {
 							creating++;
 							eligible++;
 						}
@@ -705,8 +743,13 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 					eligible++;
 				}
 			}
-			if (replacing)
+			if (replacing) {
 				creating++;
+				// All upper replacements share one transient inode. When
+				// none is available the logs can still be left in place.
+				if (layered)
+					eligible++;
+			}
 			missing = max(0, creating - available.inodes);
 			if (missing > eligible)
 				capacity_error('Insufficient inodes even after skipping query logs');
@@ -714,6 +757,9 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 		if (!missing && disk >= required && (ram == null || ram >= 0) &&
 		    !(check_inodes && available.inodes === 0 && on_tmp_volume(volume))) {
 			let extra = growth(from, dir, i, block, equal, reserved);
+			// Check upper metadata before reading potentially large logs.
+			if (from && upper && disk < required + extra)
+				extra = growth(from, dir, i, block, equal, reserved, true);
 			// Check equal sparse logs only if their worst-case allocation
 			// would otherwise force deletion. Omit each verified pair for
 			// this transfer only, so a concurrent change cannot fill a hole.
@@ -724,7 +770,7 @@ function protect(dir, memory, from, fallback, required, block, live, check_inode
 					    sparse_equal(from + '/' + name, dir + '/' + name, a, b))
 						equal[j] = true;
 				}
-				extra = growth(from, dir, i, block, equal, reserved);
+				extra = growth(from, dir, i, block, equal, reserved, true);
 			}
 			if (disk >= required + extra)
 				break;
@@ -797,7 +843,27 @@ function check_live_headroom(data, logs) {
 		capacity_error('Insufficient memory for live RAM write-back after query log cleanup');
 }
 
+// A core switch has already budgeted its snapshot and rollback. Reduce
+// only the pending RAM copy-up, stopping as soon as the deficit is covered.
+function checkpoint(source, backing, block, need, entries) {
+	if (!directory(source) || !directory(backing) || !(block > 0))
+		exit(1);
+	walk(source, backing, (name, src, dst) => {
+		if (src.type != 'file' || dst?.type != 'file' || !src.size ||
+		    src.size != dst.size || src.mode != dst.mode || src.mtime != dst.mtime ||
+		    src.uid != dst.uid || src.gid != dst.gid ||
+		    !sparse_equal(source + '/' + name, backing + '/' + name, src, dst))
+			return;
+		need -= ((src.size + block - 1) / block) * block;
+		if (--entries <= 0 && need <= 0)
+			exit(0);
+	});
+	exit(1);
+}
+
 function main(mode, work, backing, arg) {
+	if (mode == 'checkpoint')
+		checkpoint(work, backing, int(arg), int(ARGV[4]), int(ARGV[5]));
 	let saving = mode == 'save' || mode == 'plan';
 	if (!directory(work) || (saving && !directory(backing))) {
 		if (mode == 'live')

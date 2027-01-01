@@ -142,6 +142,15 @@ memory_copy_live_data_locked
 memory_copy_live_data_locked 0
 [ "$(stat_value 'Literal data')" = 0 ]
 
+# A timer may not remember an unchecked rotation after skipping its copy.
+(
+	scheduled_previous=0
+	memory_writeback_plan() { echo '0 .|1,2,3|'; }
+	[ "$(memory_copy_live_data_locked)" = 1,2,3 ]
+	TEST_SKIP_LOG=.
+	[ -z "$(memory_copy_live_data_locked)" ]
+)
+
 # Retry sparse comparisons once. Live omissions must reach rsync on this
 # transfer only, including manual copies without any scheduled cache.
 (

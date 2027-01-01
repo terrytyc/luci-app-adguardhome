@@ -29,6 +29,15 @@ start_ram() {
 	start_disk "$@"
 }
 
+repair_ownership() {
+	# Even a no-op chown can copy a firmware file into the writable layer.
+	# Preserve errors from both the walk and the batched owner changes.
+	local -
+	set -o pipefail
+	find "$1" -xdev -depth ! \( -user 853 -group 853 \) -print0 |
+		xargs -0 -r chown -h 853:853
+}
+
 start_service() {
 	local config_file work_dir user group verbose gc maxprocs memlimit enabled
 	local binary=/usr/libexec/agh-manager/AdGuardHome metadata mode links uid gid size rest
@@ -59,9 +68,8 @@ start_service() {
 		[ -f "$config_file" ] && [ ! -L "$config_file" ] || exit 1
 	[ "$action" != start_ram ] || work_dir=/tmp/luci-app-adguardhome-memory/work
 	[ -d "$work_dir" ] && [ ! -L "$work_dir" ] || exit 1
-	# Never recurse through the persistent tree twice in local mode.
-	chown -R 853:853 "$config_dir" || exit 1
-	[ "$config_dir" = "$work_dir" ] || chown -R 853:853 "$work_dir" || exit 1
+	# The coordinator already checked ownership of every RAM entry as uid 853.
+	repair_ownership "$config_dir" || exit 1
 
 	procd_open_instance adguardhome
 	procd_set_param command "$binary" --config "$config_file" --work-dir "$work_dir" \
